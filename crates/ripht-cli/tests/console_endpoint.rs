@@ -1,5 +1,5 @@
 //! The `"console"` endpoint in the shipped `ripht`: present under the default `console` feature, and
-//! unable to take a terminal from a process that doesn't have one.
+//! unable to take a terminal from a process that does not have one.
 //!
 //! Each test builds a Composer-free application in a temporary directory: the fixture script as
 //! `main.php`, the raw-floor helpers, and the shared session config the console crate keeps valid. The

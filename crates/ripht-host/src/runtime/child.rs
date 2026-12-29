@@ -512,7 +512,7 @@ pub(crate) struct RequestSinks<'a, R> {
     pub(crate) frames: mpsc::Sender<WorkerResponseFrame>,
     /// Receives the request-bound control handle once the request is written.
     pub(crate) control: Option<oneshot::Sender<WorkerRequestControl>>,
-    /// Answers the worker's host requests; `None` refuses them as unsupported.
+    /// Responds to the worker's host requests; `None` refuses them as unsupported.
     pub(crate) host_port: Option<&'a HostRequestPort>,
     /// Called with the number of prespawned PHP children the worker reports.
     pub(crate) children_ready: R,
@@ -920,11 +920,11 @@ impl ChildWorker {
     ///
     /// A caller that drops the receiver of `frames` has lost its client. A
     /// request not sent yet then stays unsent. A running script goes on to its
-    /// end, and the host discards its answer. An event stream could go on
+    /// end, and the host discards its response. An event stream could go on
     /// forever, so its worker is told that the client left.
     ///
-    /// A worker-initiated host request is not forwarded. It is answered on the
-    /// spot, through `sinks.host_port` when the request has one and with
+    /// A worker-initiated host request is not forwarded. It receives a response
+    /// on the spot, through `sinks.host_port` when the request has one and with
     /// [`HostRefusal::NotSupported`] otherwise, and the worker's next frame is
     /// read only after the reply is written. A host call is not forwarded
     /// either: its handler runs while the worker's output is still read (see
@@ -1005,7 +1005,7 @@ impl ChildWorker {
                 {
                     let decision = match host_port {
                         Some(port) => {
-                            port.answer(request_id, self.identity, *request, deadline)
+                            port.respond(request_id, self.identity, *request, deadline)
                                 .await
                         }
                         None => HostDecision::Refused {

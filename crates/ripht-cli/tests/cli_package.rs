@@ -356,7 +356,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     assert_eq!(refused["data"]["builds"]["agreement"], "different");
     assert_eq!(
         refused["error"]["message"],
-        "`ripht run`, `ripht serve` and Cargo do not use the same PHP build."
+        "`ripht run`, `ripht serve`, and Cargo do not use the same PHP build."
     );
     assert_eq!(
         refused["data"]["builds"]["cargo"]["php_version"],
@@ -644,7 +644,7 @@ fn ext_check_runs_composer_with_the_php_of_the_build() {
 }
 
 /// Composer's own `composer` is an executable PHAR that names the `php` on
-/// `PATH`. A build without `phar` can't open it, so that `php` still runs it.
+/// `PATH`. A build without `phar` cannot open it, so that `php` still runs it.
 #[cfg(unix)]
 #[test]
 fn ext_check_runs_composer_from_path_on_the_selected_build() {

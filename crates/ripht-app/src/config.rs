@@ -428,17 +428,17 @@ impl fmt::Debug for ConfigOverrides {
 pub enum ConfigError {
     /// The application root or invocation directory does not exist or is not a
     /// directory.
-    #[error("the {kind} {} can't be opened: {reason}", dunce::simplified(path).display())]
+    #[error("the {kind} {} cannot be opened: {reason}", dunce::simplified(path).display())]
     Directory {
         /// Whether the application root or invocation directory failed.
         kind: ConfigDirectory,
-        /// The directory that can't be opened.
+        /// The directory that cannot be opened.
         path: PathBuf,
         /// The I/O error category.
         reason: io::ErrorKind,
     },
     /// A `ripht.toml` file could not be read from disk.
-    #[error("{} can't be read: {reason}", dunce::simplified(file).display())]
+    #[error("{} cannot be read: {reason}", dunce::simplified(file).display())]
     ReadFile {
         /// Path to the unreadable configuration file.
         file: PathBuf,
@@ -692,10 +692,10 @@ impl ConfigKey {
                 r#"a whole number of bytes above zero, or with K, M, or G, such as "128M""#
             }
             Self::TrustedProxyNetworks => {
-                r#"a list of networks and IP addresses in quotes, such as ["10.0.0.0/8", "::1"]"#
+                r#"a list of IP addresses and networks in quotes, such as ["10.0.0.0/8", "::1"]"#
             }
             Self::TrustedProxyHeaders => {
-                r#"a list of X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto and X-Forwarded-Port in quotes, such as ["X-Forwarded-For"]"#
+                r#"a list of X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto, and X-Forwarded-Port in quotes, such as ["X-Forwarded-For"]"#
             }
         }
     }
@@ -762,7 +762,7 @@ pub enum ConfigDirectory {
 /// | Key | Default | `RIPHT_*` env override | Purpose |
 /// |---|---|---|---|
 /// | `[app] public` | the first of `public`, `web`, `htdocs` and `www` that holds an `index.php`, or `public` | `RIPHT_APP_PUBLIC` | Directory HTTP requests are served from |
-/// | `[app] front_controller` | `<public>/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script answering non-file requests |
+/// | `[app] front_controller` | `<public>/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script responding to non-file requests |
 /// | `[php] build` | none | `RIPHT_PHP_BUILD` (via [`PhpSelection::resolve`]) | Pinned PHP build name or ID |
 /// | `[php.ini]` | none | — | Startup PHP INI directives (all values must be TOML strings) |
 /// | `[build] store` | `$RIPHT_HOME/builds` | `RIPHT_BUILD_STORE` | Directory holding the project's PHP builds |
@@ -772,10 +772,10 @@ pub enum ConfigDirectory {
 /// | `[serve] write_timeout` | `60s` | `RIPHT_SERVE_WRITE_TIMEOUT` | Closes a client connection that reads no response bytes for this duration |
 /// | `[serve] max_connections` | `1024`, plus one for each held stream the server allows | `RIPHT_SERVE_MAX_CONNECTIONS` | Client connections open at once |
 /// | `[serve] request_body_limit` | `128M` | `RIPHT_SERVE_REQUEST_BODY_LIMIT` | Largest request body, at most `128M` |
-/// | `[serve] request_body_budget` | four times the limit | `RIPHT_SERVE_REQUEST_BODY_BUDGET` | Bytes all request bodies share; below the limit, it counts as the limit |
+/// | `[serve] request_body_budget` | four times the limit | `RIPHT_SERVE_REQUEST_BODY_BUDGET` | Bytes all request bodies share; if below the limit, the limit is used |
 /// | `[serve] request_body_timeout` | `60s` | `RIPHT_SERVE_REQUEST_BODY_TIMEOUT` | How long the server waits for the next bytes of a request body |
 /// | `[serve] response_buffer_limit` | `128M` | `RIPHT_SERVE_RESPONSE_BUFFER_LIMIT` | Largest buffered response, at most `128M` |
-/// | `[serve] response_buffer_budget` | four times the limit | `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET` | Bytes all buffered responses share; below the limit, it counts as the limit |
+/// | `[serve] response_buffer_budget` | four times the limit | `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET` | Bytes all buffered responses share; if below the limit, the limit is used |
 /// | `[serve.trace] include` | `[]` | `RIPHT_SERVE_TRACE_INCLUDE` (JSON array) | Ordered function patterns included in request traces |
 /// | `[serve.trace] exclude` | `[]` | `RIPHT_SERVE_TRACE_EXCLUDE` (JSON array) | Ordered function patterns excluded from request traces |
 /// | `[serve.trusted_proxies] networks` | none | `RIPHT_SERVE_TRUSTED_PROXIES_NETWORKS` (JSON array) | Addresses and networks of the reverse proxies whose forwarded headers are trusted |
@@ -1015,7 +1015,7 @@ impl Config {
     }
 
     /// Returns the names of the environment variables that start like a setting
-    /// (`RIPHT_APP_`, `RIPHT_PHP_` or `RIPHT_SERVE_`) and that Ripht doesn't read,
+    /// (`RIPHT_APP_`, `RIPHT_PHP_` or `RIPHT_SERVE_`) and that Ripht does not read,
     /// such as a misspelled `RIPHT_SERVE_WORKER`.
     ///
     /// They change nothing, so a program that reads the process environment
@@ -1389,7 +1389,7 @@ impl Settings {
             ConfigKey::TrustedProxyNetworks => {
                 self.trusted_proxy_networks = written.entries(
                     parse_network,
-                    r#"a network or an IP address in quotes, such as "10.0.0.0/8""#,
+                    r#"an IP address or network in quotes, such as "10.0.0.0/8""#,
                 )?;
             }
             ConfigKey::TrustedProxyHeaders => {

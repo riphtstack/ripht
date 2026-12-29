@@ -1,4 +1,4 @@
-//! The signals `AppServer::run` answers on macOS and Linux: `SIGHUP` replaces
+//! The signals `AppServer::run` handles on macOS and Linux: `SIGHUP` replaces
 //! its workers, and stops it when its terminal closed.
 //!
 //! The binary is its own linked worker. `--run-server <root> <address>` serves
@@ -235,10 +235,10 @@ echo getmypid();
     }
 
     fn a_program_php_starts_treats_sighup_as_the_server_was_started(root: &Path) -> Outcome {
-        for (hangup, answer) in [(libc::SIG_DFL, ""), (libc::SIG_IGN, "survived\n")] {
+        for (hangup, expected) in [(libc::SIG_DFL, ""), (libc::SIG_IGN, "survived\n")] {
             let (_window, terminal) = open_terminal()?;
             let server = Server::start(root, terminal, hangup)?;
-            assert_eq!(get(server.address, "/program.php")?, answer);
+            assert_eq!(get(server.address, "/program.php")?, expected);
             drop(server);
 
             // SAFETY: neither value is a handler, and no other thread runs yet.
@@ -251,7 +251,7 @@ echo getmypid();
                 })
                 .await??;
                 server.shutdown(ShutdownRequest::forced(None)).await?;
-                assert_eq!(reply, answer);
+                assert_eq!(reply, expected);
                 Ok::<_, Box<dyn Error>>(())
             })?;
             // SAFETY: as above.
@@ -284,7 +284,7 @@ echo getmypid();
                 terminal,
                 hangup,
             )?;
-            server.wait_until_answering()?;
+            server.wait_until_responding()?;
             Ok(server)
         }
 
@@ -306,7 +306,7 @@ echo getmypid();
                 Ok(true)
             })?;
             fs::remove_file(&job)?;
-            server.wait_until_answering()?;
+            server.wait_until_responding()?;
             Ok(server)
         }
 
@@ -343,8 +343,8 @@ echo getmypid();
             })
         }
 
-        fn wait_until_answering(&self) -> Outcome {
-            wait_until("the server answers", || Ok(get(self.address, "/").is_ok()))
+        fn wait_until_responding(&self) -> Outcome {
+            wait_until("the server responds", || Ok(get(self.address, "/").is_ok()))
         }
 
         fn signal(&self, signal: libc::c_int) -> io::Result<()> {
@@ -378,7 +378,7 @@ echo getmypid();
             })
         }
 
-        /// Starts a request that a worker answers after [`release`].
+        /// Starts a request that a worker responds to after [`release`].
         fn hold(&self, root: &Path) -> Outcome<thread::JoinHandle<Result<String, String>>> {
             let address = self.address;
             let held =

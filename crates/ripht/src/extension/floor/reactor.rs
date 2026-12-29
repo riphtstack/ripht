@@ -187,7 +187,7 @@ pub struct Readiness {
 
 /// Locks a floor mutex. A poisoned lock is recovered, not propagated: every
 /// critical section leaves its state consistent before any call that could panic,
-/// and a native must answer with a value rather than unwind.
+/// and a native must return a value rather than unwind.
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -425,7 +425,7 @@ impl Reactor {
 
     /// Reports the outcome of a connect initiated by [`connect`](Self::connect): `Ok(())` once
     /// connected, and `Err(reason)` with every address and why it failed. Call it
-    /// after [`poll`](Self::poll) reported the handle writable; before that the answer is
+    /// after [`poll`](Self::poll) reported the handle writable; before that it returns
     /// `connect_pending`.
     pub fn connect_result(&self, id: u64) -> Result<(), String> {
         self.with_handles(|reactor| match reactor.connecting.get(&id) {

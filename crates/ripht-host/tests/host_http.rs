@@ -50,7 +50,7 @@ struct AccessCapture(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
 type AccessEvents = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
 type FactEvents = Arc<Mutex<Vec<HostFact>>>;
 
-/// The body the fixture worker answers `/ordinary-disconnect` with.
+/// The body the fixture worker returns for `/ordinary-disconnect`.
 const HELD_BODY: usize = 2 * 1024 * 1024;
 
 /// The kernel buffer each end of a held-response connection is pinned to.
@@ -624,7 +624,7 @@ fn signal_marker(marker: &Path, suffix: &str) {
     std::fs::write(format!("{}.{}", marker.display(), suffix), b"ready").expect("worker signal");
 }
 
-/// Only the development server answers a miss with php's error page.
+/// Only the development server responds to a miss with php's error page.
 #[tokio::test]
 async fn a_missing_script_is_a_plain_not_found() {
     let temp = TempDir::new().expect("tempdir");
@@ -2057,11 +2057,11 @@ async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
         .expect("runtime shutdown");
 }
 
-/// `HEAD` has its whole answer once the worker sent the headers. An ordinary
+/// `HEAD` has its whole response once the worker sent the headers. An ordinary
 /// script runs on, but an event stream may never end, so it stops as if its
 /// client had left.
 #[tokio::test]
-async fn a_head_request_is_answered_by_the_headers() {
+async fn a_head_request_returns_its_response_from_the_headers() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
@@ -2247,7 +2247,7 @@ impl RuntimeAdapter<&'static str> for EventLog {
 }
 
 /// Runs one fixture request whose worker asks the host something, and returns
-/// the decisions the worker was answered with, in the order it asked.
+/// the decisions the worker received, in the order it asked.
 async fn host_request_decisions(
     runtime: &HostRuntime<TestInit, TestPayload>,
     path: &'static str,
@@ -2282,10 +2282,11 @@ async fn host_request_runtime(
     (runtime, marker)
 }
 
-/// A worker that asks the host for its status is answered while it is blocked,
-/// the request completes on the same worker, and no adapter sees the request.
+/// A worker that asks the host for its status receives a response while it is
+/// blocked, the request completes on the same worker, and no adapter sees the
+/// request.
 #[tokio::test]
-async fn a_host_status_request_is_answered_and_never_reaches_the_adapter() {
+async fn a_host_status_request_receives_a_response_and_never_reaches_the_adapter() {
     let temp = TempDir::new().expect("tempdir");
     let (runtime, _marker) = host_request_runtime(config(1, 1), &temp).await;
     let before = runtime.snapshot().expect("host snapshot").workers()[0].clone();
@@ -2343,7 +2344,7 @@ async fn a_recycle_request_replaces_the_asking_worker_after_the_request_complete
     assert_eq!(decisions, [HostDecision::Accepted]);
     assert!(
         started.elapsed() < LIMIT,
-        "the reducer answered a recycle without waiting on the busy slot"
+        "the reducer responded to a recycle without waiting on the busy slot"
     );
 
     wait_for_worker_idle(&runtime).await;
@@ -2479,15 +2480,15 @@ async fn request_frame_server(
     (address, shutdown, task)
 }
 
-/// The frame of a request, as its worker answered it, and the body after it.
-fn request_frame(answer: &str) -> (PhpRequestFrame, &str) {
-    let mut frames = serde_json::Deserializer::from_str(answer).into_iter();
+/// The frame of a request, as its worker returned it, and the body after it.
+fn request_frame(body: &str) -> (PhpRequestFrame, &str) {
+    let mut frames = serde_json::Deserializer::from_str(body).into_iter();
     let frame = frames
         .next()
         .expect("request frame response")
         .expect("request frame");
 
-    (frame, &answer[frames.byte_offset()..])
+    (frame, &body[frames.byte_offset()..])
 }
 
 #[tokio::test]
@@ -3353,7 +3354,7 @@ async fn a_held_stream_frees_its_worker_and_carries_published_events() {
 }
 
 /// A server without held streams warns once about the first valid grant it
-/// drops, each server for itself; a malformed grant doesn't use up the warning,
+/// drops, each server for itself; a malformed grant does not use up the warning,
 /// and a server with held streams never logs it.
 #[tokio::test]
 async fn a_server_without_held_streams_warns_once_about_a_grant() {
@@ -3622,9 +3623,9 @@ fn content_length(head: &str) -> Option<usize> {
         .map(|length| length.parse().expect("numeric content length"))
 }
 
-/// The next request on the connection is answered by the bytes right after the
-/// first response, so a response that sends a body it may not, or a length
-/// that isn't its own, fails here.
+/// The next request on the connection receives a response from the bytes right
+/// after the first response, so a response that sends a body it may not, or a
+/// length that is not its own, fails here.
 #[tokio::test]
 async fn every_response_leaves_its_connection_ready_for_the_next_request() {
     let temp = TempDir::new().expect("tempdir");
@@ -3734,7 +3735,7 @@ async fn every_request_body_leaves_its_connection_ready_for_the_next_request() {
             b"5\r\nhello\r\n0\r\n\r\n".to_vec(),
             200,
         ),
-        // Refused by its length, and answered while the client still sends.
+        // Refused by its length, and returned while the client still sends.
         (
             "/upload",
             "Content-Length: 4194304",
@@ -3876,16 +3877,16 @@ async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
         .expect("runtime"),
     );
     let upload = NonZeroUsize::new(1024).expect("body limit");
-    let answer = NonZeroUsize::new(b"ordinary".len()).expect("response limit");
+    let response_limit = NonZeroUsize::new(b"ordinary".len()).expect("response limit");
     let (address, shutdown, task) = server_with_config(
         Arc::clone(&runtime),
         HostRouterConfig::new(upload)
             .request_body_budget(upload)
-            .response_buffer_limit(answer)
-            .response_buffer_budget(answer),
+            .response_buffer_limit(response_limit)
+            .response_buffer_budget(response_limit),
     )
     .await;
-    let answered = async |status: u16| {
+    let responded = async |status: u16| {
         tokio::time::timeout(LIMIT, async {
             while !request_body(address, "POST", "/ordinary", &[b'x'; 1024])
                 .await
@@ -3893,7 +3894,7 @@ async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
             {}
         })
         .await
-        .unwrap_or_else(|_| panic!("no request was answered {status}"));
+        .unwrap_or_else(|_| panic!("no request returned {status}"));
     };
     let states = || {
         let snapshot = runtime.snapshot().expect("host snapshot");
@@ -3915,10 +3916,10 @@ async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
         .expect("request");
     client.write_all(&[b'x'; 1024]).await.expect("request body");
     wait_for_marker(&marker, "ordinary_body").await;
-    answered(503).await;
+    responded(503).await;
 
     drop(client);
-    answered(201).await;
+    responded(201).await;
     assert!(
         states().contains(&(ripht_host::WorkerState::Leased, 1)),
         "{:?}",
@@ -3981,7 +3982,7 @@ async fn uploads_share_a_byte_budget() {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("no upload was answered {status}"))
+        .unwrap_or_else(|_| panic!("no upload returned {status}"))
     };
 
     // An upload in the queue still holds its bytes.
@@ -4121,7 +4122,7 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
     upload
         .send_data(axum::body::Bytes::from_static(b"abc"), false)
         .expect("send data");
-    // Its answer comes after the server has the upload's first bytes.
+    // Its response comes after the server has the upload's first bytes.
     let (next, _) = client
         .send_request(
             axum::http::Request::get("http://localhost/_ripht/status")
@@ -4130,7 +4131,7 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
             true,
         )
         .expect("send request");
-    next.await.expect("next answer");
+    next.await.expect("next response");
     upload.send_reset(h2::Reason::CANCEL);
 
     for path in [
@@ -4233,7 +4234,7 @@ async fn unfinished_uploads_leave_the_queue_and_the_request_timeout_alone() {
         .expect("runtime shutdown");
 }
 
-/// The connection belongs to the server, so a script can't close it or
+/// The connection belongs to the server, so a script cannot close it or
 /// describe it.
 #[tokio::test]
 async fn a_scripts_connection_headers_are_not_sent() {
@@ -4541,7 +4542,7 @@ async fn a_stalled_http2_connection_is_closed() {
 }
 
 /// One HTTP/2 stream stalled on its own flow-control window leaves its
-/// connection open past the timeout while the client takes the answers to its
+/// connection open past the timeout while the client takes the responses to its
 /// other requests.
 #[tokio::test]
 async fn an_isolated_http2_stream_stall_is_not_closed() {

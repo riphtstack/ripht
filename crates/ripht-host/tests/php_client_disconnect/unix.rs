@@ -533,10 +533,10 @@ async fn runtime(
     ))
 }
 
-/// One request the host has neither answered nor dropped.
-struct Unanswered(Arc<AtomicUsize>);
+/// One request the host has neither responded to nor dropped.
+struct PendingRequest(Arc<AtomicUsize>);
 
-impl Drop for Unanswered {
+impl Drop for PendingRequest {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -558,7 +558,7 @@ async fn server(
     .layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             unanswered.fetch_add(1, Ordering::Relaxed);
-            let request_held = Unanswered(Arc::clone(&unanswered));
+            let request_held = PendingRequest(Arc::clone(&unanswered));
 
             async move {
                 let response = next.run(request).await;

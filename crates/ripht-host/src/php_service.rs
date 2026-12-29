@@ -34,7 +34,7 @@ use crate::{FactSubscriber, HostControl, RuntimeError, ShutdownOutcome, Shutdown
 /// requests to a [`PhpPool`].
 ///
 /// Obtain one via [`PhpPool::service`]. Once its owning [`PhpPool`] is dropped,
-/// every request to this service answers `503 Service Unavailable`.
+/// every request to this service returns `503 Service Unavailable`.
 #[derive(Clone)]
 pub struct PhpService(Router);
 
@@ -121,7 +121,7 @@ where
 ///    worker process has exited.
 ///
 /// Dropping `PhpPool` without shutting down first immediately stops its
-/// workers and causes any remaining [`PhpService`] clones to answer `503`.
+/// workers and causes any remaining [`PhpService`] clones to return `503`.
 #[must_use]
 pub struct PhpPool {
     control: HostControl,
@@ -157,7 +157,7 @@ impl PhpPool {
 
     /// Returns a cloneable [`PhpService`] backed by this pool.
     ///
-    /// Answers `503 Service Unavailable` once this [`PhpPool`] is dropped.
+    /// Returns `503 Service Unavailable` once this [`PhpPool`] is dropped.
     #[must_use]
     pub fn service(&self) -> PhpService {
         self.service.clone()

@@ -65,7 +65,7 @@ impl Session {
 
     fn archive_error(&self, path: &Path, error: io::Error) -> Box<dyn Error> {
         let code = crate::problem::CliProblemCode::BuildLoadFailed.as_str();
-        let message = format!("Ripht couldn't open '{}' as a PHP build.", path.display());
+        let message = format!("Ripht could not open '{}' as a PHP build.", path.display());
         let problem = if error.kind() == io::ErrorKind::InvalidData {
             Problem::reported(ProblemCode::Library(code), message).debug(error)
         } else {

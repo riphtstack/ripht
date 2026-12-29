@@ -90,7 +90,7 @@ impl ProxyNetwork {
     /// # Errors
     ///
     /// When the prefix is longer than the address, or when an IPv4-mapped
-    /// address has a prefix under 96, which would take in addresses that aren't
+    /// address has a prefix under 96, which would take in addresses that are not
     /// IPv4.
     pub fn new(addr: IpAddr, prefix: u8) -> Result<Self, ProxyNetworkError> {
         let allowed = allowed_prefixes(addr);
@@ -139,7 +139,7 @@ impl ProxyNetwork {
     }
 }
 
-/// A prefix length its address can't have.
+/// A prefix length its address cannot have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProxyNetworkError {
     addr: IpAddr,
@@ -285,13 +285,13 @@ impl TrustedProxies {
     /// Rewrites a request to reflect what a trusted proxy reports.
     ///
     /// A no-op unless the immediate peer is trusted, so an untrusted client
-    /// sending these headers is answered from the address it actually holds.
+    /// sending these headers gets a response from the address it actually holds.
     ///
     /// # Errors
     ///
     /// When a trusted proxy sends a header this cannot parse. That is a
     /// misconfigured proxy rather than a hostile client — the peer already
-    /// passed the trust gate — and answering the request as though the header
+    /// passed the trust gate — and responding to the request as though the header
     /// were absent would silently attribute it to the wrong client.
     pub(crate) fn project(
         &self,
@@ -568,7 +568,7 @@ fn set_authority(
     Ok(())
 }
 
-/// A trusted proxy sent a header that can't be read.
+/// A trusted proxy sent a header that cannot be read.
 #[derive(Debug)]
 pub(crate) struct ForwardedHeaderError(String);
 

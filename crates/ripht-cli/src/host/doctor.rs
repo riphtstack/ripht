@@ -210,7 +210,7 @@ pub(crate) fn run(
             )
         )
     });
-    let healthy = builds.disagreement().is_none() && composer.is_satisfied() && probe.is_ok();
+    let healthy = builds.mismatch().is_none() && composer.is_satisfied() && probe.is_ok();
     let worker_startup = match probe.as_ref() {
         Ok(_) => WorkerStartupStatus::Ok,
         Err(error) if matches!(error.phase, ProbePhase::WorkerStartup) => {
@@ -266,7 +266,7 @@ pub(crate) fn run(
         Some(problem.saying(message))
     } else {
         builds
-            .disagreement()
+            .mismatch()
             .map(|message| Problem::reported(CliProblemCode::DoctorFailed, message))
     };
     if args.json {
@@ -287,7 +287,7 @@ pub(crate) fn run(
             writeln!(stdout, "{}", builds.text())?;
             writeln!(
                 stdout,
-                "OK. PHP started and the application answered the test request."
+                "OK. PHP started and the application responded to the test request."
             )?;
             if let Some(cleanup_time) = delayed_cleanup {
                 writeln!(
@@ -371,7 +371,7 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
         .map_err(|error| {
             ProbeFailure::new(
                 ProbePhase::WorkerCommand,
-                format!("Ripht couldn't start the application check. [os] {error}"),
+                format!("Ripht could not start the application check. [os] {error}"),
             )
         })?;
     let _stdout = RedirectedStdout::new().map_err(|error| {
@@ -492,7 +492,7 @@ async fn probe_exchange(address: SocketAddr, probe_path: &str) -> Result<u16, Pr
     let request_failed = |error: std::io::Error| {
         ProbeFailure::new(
             ProbePhase::Request,
-            format!("Ripht couldn't send the test request. [os] {error}"),
+            format!("Ripht could not send the test request. [os] {error}"),
         )
     };
     let mut stream = tokio::net::TcpStream::connect(address)
@@ -510,7 +510,7 @@ async fn probe_exchange(address: SocketAddr, probe_path: &str) -> Result<u16, Pr
     stream.read_to_end(&mut reply).await.map_err(|error| {
         ProbeFailure::new(
             ProbePhase::Response,
-            format!("Ripht couldn't read the test response. [os] {error}"),
+            format!("Ripht could not read the test response. [os] {error}"),
         )
     })?;
 

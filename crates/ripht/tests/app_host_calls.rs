@@ -38,7 +38,7 @@ const PARENT_PID_ENV: &str = "RIPHT_TEST_HOST_CALLS_PARENT";
 /// How long one HTTP exchange may take.
 const EXCHANGE: Duration = Duration::from_secs(20);
 
-/// Every call `count` answered.
+/// Every call `count` responded to.
 static COUNTED: AtomicUsize = AtomicUsize::new(0);
 
 /// Every `sleep` handler the host started.
@@ -326,7 +326,7 @@ async fn a_client_close_aborts_the_handler_and_keeps_the_worker(address: SocketA
 }
 
 /// A page works on after `fastcgi_finish_request()` while its client leaves
-/// during the download: host control and host calls still answer.
+/// during the download: host control and host calls still respond.
 async fn a_finished_page_calls_the_host_after_its_client_left(
     root: &Path,
     address: SocketAddr,

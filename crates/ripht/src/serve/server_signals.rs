@@ -70,7 +70,7 @@ pub enum ServerSignal {
     Reload,
 }
 
-/// Listens for every signal a running HTTP server answers.
+/// Listens for every signal a running HTTP server handles.
 ///
 /// `SIGHUP` asks for a reload, and is also what closing the server's terminal
 /// sends. A closed terminal stops the server once, however many `SIGHUP`s it
@@ -182,18 +182,18 @@ impl ServerSignals {
                 _ = self.interrupt.recv() => return ServerSignal::Stop(StopSignal::Interrupt),
                 _ = self.terminate.recv() => return ServerSignal::Stop(StopSignal::Terminate),
                 _ = self.hangup.recv(), if self.hangup_settles.is_none() => {
-                    leave_closed_terminal();
+                    detach_closed_terminal();
                     self.hangup_settles = Some(Instant::now() + HANGUP_SETTLES);
                 }
                 () = sleep_until(self.hangup_settles), if self.hangup_settles.is_some() => {
                     self.hangup_settles = None;
-                    if !leave_closed_terminal() || !self.hangup_may_stop {
+                    if !detach_closed_terminal() || !self.hangup_may_stop {
                         return ServerSignal::Reload;
                     }
                     return ServerSignal::Stop(StopSignal::TerminalClosed);
                 }
                 _ = self.terminal_looks.tick(), if self.hangup_may_stop && self.hangup_settles.is_none() => {
-                    let closed = leave_closed_terminal();
+                    let closed = detach_closed_terminal();
                     self.hangup_may_stop = !(closed && self.looked_closed);
                     self.looked_closed = closed;
                 }
@@ -264,7 +264,7 @@ fn terminal_is_closed() -> bool {
 /// closed one lead to `/dev/null` from then on, because `println!` and most
 /// loggers panic when a write fails.
 #[cfg(unix)]
-fn leave_closed_terminal() -> bool {
+fn detach_closed_terminal() -> bool {
     if !terminal_is_closed() {
         return false;
     }

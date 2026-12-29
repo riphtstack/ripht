@@ -84,7 +84,7 @@ where
         Err(error) => {
             // The template exits on the bootstrap error either way; the event
             // only lets the host name it.
-            let _ = control.answer(&TemplateEvent::StartupFailed {
+            let _ = control.send_versioned(&TemplateEvent::StartupFailed {
                 protocol: PROTOCOL_VERSION,
                 startup_failure: error.to_string(),
             });
@@ -93,7 +93,7 @@ where
     };
     let template = Template::open(control, engine.runtime).map_err(template_error)?;
 
-    template.control.answer(&TemplateEvent::Ready {
+    template.control.send_versioned(&TemplateEvent::Ready {
         protocol: PROTOCOL_VERSION,
         pid: own_pid()?,
     })?;
@@ -109,7 +109,7 @@ struct Control {
 impl Control {
     /// Sends the first event, which the host reads before it knows this
     /// template's protocol version.
-    fn answer(&self, event: &TemplateEvent) -> Result<(), WorkerError> {
+    fn send_versioned(&self, event: &TemplateEvent) -> Result<(), WorkerError> {
         write_versioned_frame(&mut &self.socket, event).map_err(WorkerError::Template)
     }
 

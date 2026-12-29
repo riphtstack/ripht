@@ -364,7 +364,7 @@ fn a_service_launches_on_a_runtime_that_is_not_running_yet() {
 
     let service = launch
         .recv_timeout(LIMIT)
-        .expect("the launch answers")
+        .expect("the launch responds")
         .expect("launch managed service");
 
     let completion = runtime.block_on(async {

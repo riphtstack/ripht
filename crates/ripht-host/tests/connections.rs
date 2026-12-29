@@ -141,8 +141,8 @@ fn server(temp: &TempDir) -> Builder<ServerListener> {
 
 /// PHP with one worker. Its Rust routes are:
 ///
-/// - `/slow` answers after three idle limits.
-/// - `/whole` answers what `/large.bin` does, in one piece.
+/// - `/slow` responds after three idle limits.
+/// - `/whole` returns what `/large.bin` does, in one piece.
 /// - `/events` is an event stream that sends one event and never ends.
 /// - `/upgrade` upgrades its connection, or over HTTP/2 its stream, which echoes
 ///   one byte and ends.
@@ -254,17 +254,17 @@ async fn until_closed(client: &mut TcpStream) -> Vec<u8> {
     }
 }
 
-/// Sends one request on a kept-alive connection and returns its whole answer.
+/// Sends one request on a kept-alive connection and returns its whole response.
 async fn exchange(client: &mut TcpStream, path: &str) -> String {
     client
         .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
         .await
         .expect("request");
 
-    answer(client).await
+    read_response(client).await
 }
 
-async fn answer(client: &mut TcpStream) -> String {
+async fn read_response(client: &mut TcpStream) -> String {
     let mut received = String::from_utf8(read_until(client, "\r\n\r\n").await).expect("text");
     let end = received.find("\r\n\r\n").expect("head end") + 4;
     let length = received
@@ -353,7 +353,7 @@ async fn an_answered_connection_is_closed_once_idle() {
     stop(server).await;
 }
 
-/// Its pings are answered, and are no requests.
+/// Its pings receive responses, and are no requests.
 #[tokio::test]
 async fn an_idle_http2_connection_is_closed() {
     let temp = TempDir::new().expect("tempdir");
@@ -383,7 +383,7 @@ async fn an_idle_http2_connection_is_closed() {
     stop(server).await;
 }
 
-/// The start of an HTTP/2 connection whose client gives its answers no room.
+/// The start of an HTTP/2 connection whose client gives its responses no room.
 fn http2_start() -> Vec<u8> {
     const INITIAL_WINDOW_OF_ZERO: [u8; 6] = [0, 4, 0, 0, 0, 0];
 
@@ -415,7 +415,7 @@ fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
     [&head, payload].concat()
 }
 
-/// The server answers them, whether or not its client takes anything else.
+/// The server responds to them, whether or not its client takes anything else.
 #[tokio::test]
 async fn pings_keep_no_http2_connection_open() {
     let temp = TempDir::new().expect("tempdir");
@@ -430,7 +430,7 @@ async fn pings_keep_no_http2_connection_open() {
     for (phase, request) in [
         ("without a request", Vec::new()),
         (
-            "with an answer it takes nothing of",
+            "with a response it takes nothing of",
             http2_get("/large.bin"),
         ),
     ] {
@@ -535,7 +535,7 @@ async fn php_and_files_refuse_connect() {
         .await
         .expect("request");
 
-    let refused = answer(&mut client).await;
+    let refused = read_response(&mut client).await;
 
     assert!(refused.starts_with("HTTP/1.1 405 "), "{refused}");
     assert!(
@@ -775,14 +775,14 @@ async fn a_new_connection_waits_while_none_is_idle() {
     busy.write_all(SLOW).await.expect("request");
 
     let mut waiting = connect(&server).await;
-    let (first, second) =
-        tokio::join!(async { (answer(&mut busy).await, Instant::now()) }, async {
-            (exchange(&mut waiting, "/asset.txt").await, Instant::now())
-        });
+    let (first, second) = tokio::join!(
+        async { (read_response(&mut busy).await, Instant::now()) },
+        async { (exchange(&mut waiting, "/asset.txt").await, Instant::now()) }
+    );
 
     assert!(first.0.ends_with("slow"), "{}", first.0);
     assert!(second.0.ends_with("static"), "{}", second.0);
-    assert!(first.1 < second.1, "answered while no place was free");
+    assert!(first.1 < second.1, "responded while no place was free");
 
     stop(server).await;
 }
@@ -836,7 +836,7 @@ async fn a_client_that_is_sending_its_first_request_is_not_closed_to_make_room()
                 .write_all(b"Host: localhost\r\n\r\n")
                 .await
                 .expect("the other half");
-            answer(&mut first).await
+            read_response(&mut first).await
         },
         exchange(&mut second, "/asset.txt")
     );
@@ -876,19 +876,19 @@ async fn an_upgraded_connection_keeps_its_place() {
     assert_eq!(
         waiting.try_read(&mut [0; 1]).map_err(|error| error.kind()),
         Err(std::io::ErrorKind::WouldBlock),
-        "answered without a place"
+        "responded without a place"
     );
 
     upgraded.write_all(b"x").await.expect("a byte to echo");
     assert_eq!(read_until(&mut upgraded, "x").await, b"x");
-    assert!(answer(&mut waiting).await.ends_with("static"));
+    assert!(read_response(&mut waiting).await.ends_with("static"));
 
     stop(server).await;
 }
 
 #[cfg(unix)]
 #[test]
-fn a_server_without_open_files_keeps_answering() {
+fn a_server_without_open_files_keeps_responding() {
     run_alone("exhausted_open_files");
 }
 
@@ -912,7 +912,7 @@ fn run_alone(test: &str) {
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "run by a_server_without_open_files_keeps_answering"]
+#[ignore = "run by a_server_without_open_files_keeps_responding"]
 async fn exhausted_open_files() {
     set_open_file_limit(256, 256);
 
@@ -931,25 +931,25 @@ async fn exhausted_open_files() {
     let mut files = Vec::new();
 
     take_all_files_but_one(&mut files);
-    assert!(ask_until_answered(&server).await.ends_with("slow"));
+    assert!(ask_until_responded(&server).await.ends_with("slow"));
     assert!(is_closed(&idle_longest));
     // Linux reports a missing file even when no client waits for one, which
     // closes the spare one too.
     assert!(!is_closed(&other));
     drop(spare);
 
-    // No connection is idle until this one has its answer.
+    // No connection is idle until this one has its response.
     other.write_all(SLOW).await.expect("request");
     take_all_files_but_one(&mut files);
 
     let before = processor_time();
 
-    assert!(ask_until_answered(&server).await.ends_with("slow"));
+    assert!(ask_until_responded(&server).await.ends_with("slow"));
 
     let spent = processor_time() - before;
 
     assert!(spent < IDLE / 4, "waiting took {spent:?} of processor time");
-    assert!(answer(&mut other).await.ends_with("slow"));
+    assert!(read_response(&mut other).await.ends_with("slow"));
     assert_eq!(
         events.logged("connection.accept_failed"),
         [
@@ -973,16 +973,16 @@ fn take_all_files_but_one(files: &mut Vec<std::fs::File>) {
     files.pop();
 }
 
-/// The answer to `/slow` on a new connection. macOS closes a connection it has
+/// The response to `/slow` on a new connection. macOS closes a connection it has
 /// no file for, and its client tries again.
 #[cfg(unix)]
-async fn ask_until_answered(server: &RunningServer) -> String {
+async fn ask_until_responded(server: &RunningServer) -> String {
     loop {
         let mut client = connect(server).await;
         let _ = client.write_all(SLOW).await;
 
         if matches!(client.peek(&mut [0; 1]).await, Ok(1)) {
-            return answer(&mut client).await;
+            return read_response(&mut client).await;
         }
 
         drop(client);
@@ -1174,12 +1174,16 @@ async fn a_graceful_stop_answers_every_request_that_began() {
     until_closed(&mut idle).await;
     assert!(TcpStream::connect(address).await.is_err());
 
-    let answered = answer(&mut slow).await;
+    let responded = read_response(&mut slow).await;
 
-    assert!(answered.contains("connection: close"), "{answered}");
-    assert!(answered.ends_with("slow"), "{answered}");
+    assert!(responded.contains("connection: close"), "{responded}");
+    assert!(responded.ends_with("slow"), "{responded}");
     upload.write_all(b" half").await.expect("the other half");
-    assert!(answer(&mut upload).await.ends_with("generation-1:/upload"));
+    assert!(
+        read_response(&mut upload)
+            .await
+            .ends_with("generation-1:/upload")
+    );
     assert!(!stopping.is_finished(), "stopped before the download ended");
 
     let rest = until_closed(&mut download).await;
@@ -1247,7 +1251,7 @@ async fn read_http2(client: &mut TcpStream, pause: Duration) -> (u64, bool) {
         if client.read_exact(&mut payload).await.is_err() {
             break;
         }
-        // The server may be gone by the time it is answered.
+        // The server may be gone by the time it receives a response.
         if kind == PING && flags & END_STREAM_OR_ACK == 0 {
             let _ = client
                 .write_all(&frame(PING, END_STREAM_OR_ACK, 0, &payload))
@@ -1277,10 +1281,10 @@ async fn read_http2(client: &mut TcpStream, pause: Duration) -> (u64, bool) {
     (received, ended)
 }
 
-/// The server is done with the answer while the end of it still waits in the
+/// The server is done with the response while the end of it still waits in the
 /// system's buffers, and the client goes on sending as it reads.
 #[tokio::test]
-async fn a_graceful_stop_sends_the_end_of_an_http2_answer() {
+async fn a_graceful_stop_sends_the_end_of_an_http2_response() {
     let temp = TempDir::new().expect("tempdir");
 
     let download = async |beside_events: bool, pause: Duration| {
@@ -1295,15 +1299,15 @@ async fn a_graceful_stop_sends_the_end_of_an_http2_answer() {
             tokio::time::sleep(IDLE / 4).await;
         }
 
-        let (stopped, answer) = tokio::join!(server.shutdown(drain()), async {
-            let answer = read_http2(&mut client, pause).await;
+        let (stopped, response) = tokio::join!(server.shutdown(drain()), async {
+            let response = read_http2(&mut client, pause).await;
 
             drop(client);
-            answer
+            response
         });
 
         stopped.expect("shutdown");
-        assert_eq!(answer, (LARGE, true), "beside events: {beside_events}");
+        assert_eq!(response, (LARGE, true), "beside events: {beside_events}");
     };
 
     tokio::join!(
@@ -1324,12 +1328,12 @@ async fn a_connection_whose_client_does_not_close_it_gives_its_place_back() {
     let mut next = connect(&server).await;
     let started = Instant::now();
 
-    let (answer, _) = tokio::join!(
+    let (response, _) = tokio::join!(
         read_http2(&mut client, Duration::ZERO),
         exchange(&mut next, "/asset.txt"),
     );
 
-    assert_eq!(answer, (6, true));
+    assert_eq!(response, (6, true));
     assert!(
         started.elapsed() < Duration::from_secs(4),
         "the next client waited {:?}",
@@ -1358,15 +1362,16 @@ async fn a_graceful_stop_reads_the_request_of_a_new_connection() {
             .await
             .expect("request");
 
-        let (stopped, answered) = tokio::join!(server.shutdown(drain()), answer(&mut client));
+        let (stopped, response) =
+            tokio::join!(server.shutdown(drain()), read_response(&mut client));
 
         stopped.expect("shutdown");
-        assert!(answered.ends_with("static"), "{answered}");
+        assert!(response.ends_with("static"), "{response}");
     }
 }
 
 #[tokio::test]
-async fn a_graceful_stop_answers_a_first_request_that_is_half_sent() {
+async fn a_graceful_stop_responds_to_a_first_request_that_is_half_sent() {
     let temp = TempDir::new().expect("tempdir");
     let server = server(&temp).start().await.expect("server");
     let mut client = connect(&server).await;
@@ -1377,17 +1382,17 @@ async fn a_graceful_stop_answers_a_first_request_that_is_half_sent() {
         .expect("half a request");
     tokio::time::sleep(IDLE / 2).await;
 
-    let (stopped, answered) = tokio::join!(server.shutdown(drain()), async {
+    let (stopped, response) = tokio::join!(server.shutdown(drain()), async {
         tokio::time::sleep(IDLE / 2).await;
         client
             .write_all(b"Host: localhost\r\n\r\n")
             .await
             .expect("the other half");
-        answer(&mut client).await
+        read_response(&mut client).await
     });
 
     stopped.expect("shutdown");
-    assert!(answered.ends_with("static"), "{answered}");
+    assert!(response.ends_with("static"), "{response}");
 }
 
 #[tokio::test]
@@ -1400,7 +1405,7 @@ async fn an_http2_client_without_a_request_is_told_to_send_none() {
 
     client.write_all(&http2_start()).await.expect("send");
     // The server's settings.
-    client.peek(&mut [0; 1]).await.expect("an answer");
+    client.peek(&mut [0; 1]).await.expect("a response");
 
     let (stopped, received) = tokio::join!(server.shutdown(drain()), until_closed(&mut client));
 
@@ -1588,11 +1593,11 @@ async fn an_answer_php_gives_up_says_why() {
         ("/host-abort", "503"),
         ("/response-abort", "502"),
     ] {
-        let answered = exchange(&mut connect(&server).await, path).await;
+        let response = exchange(&mut connect(&server).await, path).await;
 
         assert!(
-            answered.starts_with(&format!("HTTP/1.1 {status}")),
-            "{path}: {answered}"
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{path}: {response}"
         );
     }
 
@@ -1615,12 +1620,12 @@ async fn a_stopping_pool_takes_uploads_that_began_and_refuses_new_ones() {
     let pool = php(&temp).start_pool().await.expect("pool");
     let request = |path: &str, body: Body| {
         let request = Request::post(path).body(body).expect("request");
-        let answer = pool.service().oneshot(request);
+        let response = pool.service().oneshot(request);
 
         async move {
-            let answer = answer.await.expect("an answer");
-            let status = answer.status();
-            let body = axum::body::to_bytes(answer.into_body(), 1024)
+            let response = response.await.expect("a response");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024)
                 .await
                 .expect("body");
 
@@ -1693,7 +1698,7 @@ async fn a_graceful_stop_ends_at_its_deadline() {
     );
 
     for client in [&mut upload, &mut page] {
-        let refused = answer(client).await;
+        let refused = read_response(client).await;
 
         assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
     }

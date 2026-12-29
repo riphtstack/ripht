@@ -284,7 +284,7 @@ pub struct RouterPlan {
     /// The request path resolved to a file; php names the router as
     /// `SCRIPT_FILENAME` when it did not.
     pub target_found: bool,
-    /// What answers the request when the router returns `false`.
+    /// What responds to the request when the router returns `false`.
     pub declined: RouterDecline,
 }
 
@@ -297,7 +297,7 @@ impl RouterPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// What answers a request whose router returned `false`, as php's
+/// What responds to a request whose router returned `false`, as php's
 /// `php_cli_server_dispatch` decides.
 pub enum RouterDecline {
     /// The request's PHP script, which the worker runs next.
@@ -321,7 +321,7 @@ struct Entry {
 
 const HIDDEN_PATH: &str = "hidden path segments are denied";
 
-/// How a file under the public root answers a request.
+/// How a file under the public root responds to a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileAccess {
     Php,
@@ -841,8 +841,8 @@ impl ServeResolver {
                 (TryFile::Path, Some(file)) if file.is_file() => {
                     return self.file_plan(file.clone(), segments, request_path, request);
                 }
-                (TryFile::Directory, Some(folder)) if folder.is_dir() => {
-                    return self.folder_plan(folder, request_path, request);
+                (TryFile::Directory, Some(directory)) if directory.is_dir() => {
+                    return self.directory_plan(directory, request_path, request);
                 }
                 (TryFile::Path | TryFile::Directory, _) => {}
                 (TryFile::FrontController, _) => break,
@@ -863,8 +863,8 @@ impl ServeResolver {
             Ok(Some(file)) if file.is_file() => {
                 return self.file_plan(file, segments, request_path, request);
             }
-            Ok(Some(folder)) if folder.is_dir() => {
-                return self.folder_plan(&folder, request_path, request);
+            Ok(Some(directory)) if directory.is_dir() => {
+                return self.directory_plan(&directory, request_path, request);
             }
             Ok(_) => {}
             Err(refusal) => return *refusal,
@@ -921,14 +921,14 @@ impl ServeResolver {
         Ok(target)
     }
 
-    fn folder_plan(
+    fn directory_plan(
         &self,
-        folder: &StrictPath<PublicRoot>,
+        directory: &StrictPath<PublicRoot>,
         request_path: &RequestPath,
         request: &ServeRequest,
     ) -> ServePlan {
         let relative = segments_to_relative(&request_path.segments);
-        if self.is_hidden(Path::new(folder.interop_path()), &relative) {
+        if self.is_hidden(Path::new(directory.interop_path()), &relative) {
             return ServePlan::Forbidden(HIDDEN_PATH.to_string());
         }
 
@@ -939,7 +939,7 @@ impl ServeResolver {
             };
         }
 
-        self.resolve_directory_index(folder, request_path, request)
+        self.resolve_directory_index(directory, request_path, request)
     }
 
     fn resolve_directory_index(
@@ -1033,7 +1033,7 @@ impl ServeResolver {
         path.strip_prefix(self.public_root_path()).unwrap_or(path)
     }
 
-    /// Decides how the file at `canonical` answers a request for `segments`. The
+    /// Decides how the file at `canonical` responds to a request for `segments`. The
     /// canonical path names the file as the disk does, past links, letter case
     /// and Windows short names. The configured entry script runs wherever it is.
     fn file_access(&self, canonical: &Path, segments: &[String]) -> FileAccess {
@@ -1079,7 +1079,7 @@ impl ServeResolver {
 
     /// Whether `canonical`, which a request reached as `requested`, has a hidden
     /// segment below the public root. The root itself may lie inside a hidden
-    /// folder, and a link may lead to a name that starts with `..`, as in a
+    /// directory, and a link may lead to a name that starts with `..`, as in a
     /// mounted Kubernetes volume.
     fn is_hidden(&self, canonical: &Path, requested: &Path) -> bool {
         self.hidden_files == HiddenFiles::Deny
@@ -1459,7 +1459,7 @@ fn is_hidden_name(depth: usize, name: &[u8]) -> bool {
 }
 
 /// The path a request names below the public root, or `None` when a segment
-/// can't be a file's name on this platform.
+/// cannot be a file's name on this platform.
 fn requested_path(segments: &[String]) -> Option<PathBuf> {
     segments
         .iter()
@@ -1685,7 +1685,7 @@ mod tests {
         }
     }
 
-    /// Links `link` to the file `target`, a path relative to the link's folder.
+    /// Links `link` to the file `target`, a path relative to the link's directory.
     fn link_file(target: &str, link: &Path) {
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).expect("file link");
@@ -1694,11 +1694,11 @@ mod tests {
         std::os::windows::fs::symlink_file(target.replace('/', r"\"), link).expect("file link");
     }
 
-    fn link_folder(target: &str, link: &Path) {
+    fn link_directory(target: &str, link: &Path) {
         #[cfg(unix)]
-        std::os::unix::fs::symlink(target, link).expect("folder link");
+        std::os::unix::fs::symlink(target, link).expect("directory link");
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(target.replace('/', r"\"), link).expect("folder link");
+        std::os::windows::fs::symlink_dir(target.replace('/', r"\"), link).expect("directory link");
     }
 
     const MODES: [ServeMode; 3] = [
@@ -1846,7 +1846,7 @@ mod tests {
         fs::write(storage.join("run.php"), "<?php").expect("script");
         fs::write(temp.path().join("outside-secret.txt"), "secret").expect("outside");
 
-        link_folder("../storage/app/public", &public.join("storage"));
+        link_directory("../storage/app/public", &public.join("storage"));
         link_file("../outside-secret.txt", &public.join("secret.txt"));
         link_file(
             "../../storage/app/public/run.php",
@@ -1931,7 +1931,7 @@ mod tests {
     fn deny_refuses_a_link_inside_the_root_in_development_mode() {
         let (temp, _public, resolver) = linked_development(SymlinkPolicy::Deny);
         fs::write(temp.path().join("public/docs/index.html"), "<h1>docs</h1>").expect("index");
-        link_folder("docs", &temp.path().join("public/inside"));
+        link_directory("docs", &temp.path().join("public/inside"));
 
         // The linked `index.php` is passed over for the plain `index.html`.
         let ServePlan::StaticFile(plan) = resolver.resolve(&ServeRequest::get("/docs/")) else {
@@ -1996,7 +1996,7 @@ mod tests {
         );
     }
 
-    // Windows renames no folder that is held open.
+    // Windows renames no directory that is held open.
     #[cfg(unix)]
     #[test]
     fn the_development_router_runs_after_the_public_root_is_replaced() {
@@ -2012,7 +2012,7 @@ mod tests {
         let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
         let root = public.canonicalize().expect("canonical root");
         fs::rename(&public, temp.path().join("moved")).expect("move the root");
-        link_folder("moved", &public);
+        link_directory("moved", &public);
 
         let plan = php(resolver.resolve(&ServeRequest::get("/a/b")));
 
@@ -2021,7 +2021,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_is_served_only_where_try_files_asks_for_one() {
+    fn a_directory_is_served_only_where_try_files_asks_for_one() {
         for (try_files, served) in [
             (vec![TryFile::Path, TryFile::Directory], true),
             (vec![TryFile::Directory, TryFile::Path], true),
@@ -2465,16 +2465,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_path_below_an_unreadable_folder_is_forbidden() {
+    fn a_path_below_an_unreadable_directory_is_forbidden() {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = Fixture::front_controller();
         let docs = fixture.public().join("docs");
-        fs::set_permissions(&docs, fs::Permissions::from_mode(0o000)).expect("close the folder");
+        fs::set_permissions(&docs, fs::Permissions::from_mode(0o000)).expect("close the directory");
         // Root reads it anyway.
         let readable = docs.join("index.html").exists();
         let plan = fixture.get("/docs/index.html");
-        fs::set_permissions(&docs, fs::Permissions::from_mode(0o755)).expect("open the folder");
+        fs::set_permissions(&docs, fs::Permissions::from_mode(0o755)).expect("open the directory");
 
         match plan {
             ServePlan::Forbidden(_) => {}
@@ -2498,8 +2498,8 @@ mod tests {
         for mode in [ServeMode::FrontController, ServeMode::ScriptFile] {
             let fixture = Fixture::in_mode(mode);
             let public = fixture.public();
-            fs::create_dir_all(public.join(".well-known/.private")).expect("folder");
-            fs::create_dir_all(public.join("docs/.well-known")).expect("folder");
+            fs::create_dir_all(public.join(".well-known/.private")).expect("directory");
+            fs::create_dir_all(public.join("docs/.well-known")).expect("directory");
             for file in [
                 ".well-known/security.txt",
                 ".well-known/.env",
@@ -2552,9 +2552,9 @@ mod tests {
             );
         }
 
-        fs::create_dir(fixture.public().join(".git")).expect("folder");
+        fs::create_dir(fixture.public().join(".git")).expect("directory");
         fs::write(fixture.public().join(".git/config"), "[core]").expect("file");
-        link_folder(".git", &fixture.public().join(".well-known"));
+        link_directory(".git", &fixture.public().join(".well-known"));
         assert_eq!(
             fixture.get("/.well-known/config"),
             ServePlan::Forbidden(HIDDEN_PATH.to_string())
@@ -2598,7 +2598,7 @@ mod tests {
             }
         }
 
-        // The front controller answers a path below a script, whatever its case.
+        // The front controller responds to a path below a script, whatever its case.
         let fixture = Fixture::front_controller();
         for uri in ["/foo/bar.php/x", "/foo/bar.PHP/x", "/legacy.PHP/x"] {
             assert!(
@@ -2668,12 +2668,12 @@ mod tests {
         for mode in MODES {
             let fixture = Fixture::in_mode(mode);
             let public = fixture.public();
-            fs::create_dir_all(public.join(".git/objects")).expect("hidden folder");
+            fs::create_dir_all(public.join(".git/objects")).expect("hidden directory");
             fs::write(public.join(".git/config"), "[core]").expect("hidden file");
             fs::write(public.join("foo/.draft.html"), "draft").expect("hidden page");
             link_file(".env", &public.join("note.txt"));
             link_file(".draft.html", &public.join("foo/index.html"));
-            link_folder(".git", &public.join("history"));
+            link_directory(".git", &public.join("history"));
 
             for (uri, hidden) in [
                 ("/note.txt", "/.env"),
@@ -2722,13 +2722,13 @@ mod tests {
     }
 
     /// Kubernetes mounts a ConfigMap as `env.js -> ..data/env.js`, where
-    /// `..data` leads to a folder named `..2026_12_28`.
+    /// `..data` leads to a directory named `..2026_12_28`.
     #[test]
-    fn a_link_through_a_folder_with_two_leading_dots_is_served() {
+    fn a_link_through_a_directory_with_two_leading_dots_is_served() {
         for mode in [ServeMode::FrontController, ServeMode::ScriptFile] {
             let fixture = Fixture::in_mode(mode);
             let conf = fixture.public().join("conf");
-            fs::create_dir_all(conf.join("..2026_12_28")).expect("mounted folder");
+            fs::create_dir_all(conf.join("..2026_12_28")).expect("mounted directory");
             fs::write(conf.join("..2026_12_28/env.js"), "content").expect("file");
             fs::write(conf.join("..2026_12_28/.env"), "hidden").expect("hidden file");
             link_file("..2026_12_28/env.js", &conf.join("env.js"));
@@ -2756,7 +2756,7 @@ mod tests {
         let public = fixture.public();
         fs::write(public.join(".settings.local"), "hidden").expect("hidden file");
         fs::write(public.join("configuration.php"), "<?php").expect("script");
-        fs::create_dir(public.join("..mounted_volume")).expect("mounted folder");
+        fs::create_dir(public.join("..mounted_volume")).expect("mounted directory");
         fs::write(public.join("..mounted_volume/env.js"), "content").expect("mounted file");
 
         let hidden = fixture.get("/SETTIN~1.LOC");
@@ -2862,11 +2862,11 @@ mod tests {
     }
 
     #[test]
-    fn the_entry_script_runs_from_a_hidden_folder() {
+    fn the_entry_script_runs_from_a_hidden_directory() {
         for mode in [ServeMode::FrontController, ServeMode::ScriptFile] {
             let temp = TempDir::new().expect("tempdir");
             let public = temp.path().join("public");
-            fs::create_dir_all(public.join(".app")).expect("hidden folder");
+            fs::create_dir_all(public.join(".app")).expect("hidden directory");
             for script in ["front.php", "other.php"] {
                 fs::write(public.join(".app").join(script), "<?php").expect("script");
             }
@@ -2907,7 +2907,7 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         fs::create_dir_all(temp.path().join("releases/5/public")).expect("release");
         fs::write(temp.path().join("releases/5/public/index.php"), "<?php").expect("entry");
-        link_folder("releases/5", &temp.path().join("current"));
+        link_directory("releases/5", &temp.path().join("current"));
 
         for front_controller in [
             "releases/5/public/index.php",
@@ -2947,7 +2947,7 @@ mod tests {
     }
 
     #[test]
-    fn a_public_root_inside_a_hidden_folder_is_served() {
+    fn a_public_root_inside_a_hidden_directory_is_served() {
         for mode in MODES {
             let temp = TempDir::new().expect("tempdir");
             let project = temp.path().join(".releases/app");

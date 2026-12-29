@@ -108,7 +108,7 @@ const KEPT: [(&str, &str, &str); 55] = [
     ("ripht-php-worker/src/worker.rs", "CONSOLE_CLOSING", MIRRORS),
     (
         "ripht-php-worker/src/worker.rs",
-        "DEFERRING_PROCESS",
+        "DEFERRED_SHUTDOWN_PID",
         MIRRORS,
     ),
     (

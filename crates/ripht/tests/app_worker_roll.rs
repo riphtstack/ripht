@@ -98,7 +98,7 @@ fn main() -> Outcome {
 async fn verify(root: &Path) -> Outcome {
     every_worker_is_replaced_while_requests_run(root).await?;
     a_busy_worker_finishes_its_request_before_it_is_replaced(root).await?;
-    a_failed_replacement_ends_the_roll_and_the_old_workers_answer(root).await?;
+    a_failed_replacement_ends_the_roll_and_the_old_workers_respond(root).await?;
     for model in [
         #[cfg(unix)]
         ProcessModel::Fork,
@@ -398,7 +398,7 @@ async fn a_busy_worker_finishes_its_request_before_it_is_replaced(root: &Path) -
     Ok(())
 }
 
-async fn a_failed_replacement_ends_the_roll_and_the_old_workers_answer(root: &Path) -> Outcome {
+async fn a_failed_replacement_ends_the_roll_and_the_old_workers_respond(root: &Path) -> Outcome {
     let refuse = root.join("refuse");
     let server = App::discover(root)?
         .serve("127.0.0.1:0")
@@ -498,11 +498,11 @@ async fn a_roll_serves_the_release_its_link_names(model: ProcessModel) -> Outcom
         .process_model(model)
         .start()
         .await?;
-    let answer =
+    let expected =
         |release: &str| format!("{0}|{0}|{0}", root.join(release).join("public").display());
     assert_eq!(
         body(server.local_address(), "/").await?,
-        answer("release-a")
+        expected("release-a")
     );
 
     let next = root.join("next");
@@ -517,7 +517,7 @@ async fn a_roll_serves_the_release_its_link_names(model: ProcessModel) -> Outcom
     for _ in 0..4 {
         assert_eq!(
             body(server.local_address(), "/").await?,
-            answer("release-b")
+            expected("release-b")
         );
     }
     server.shutdown(ShutdownRequest::forced(None)).await?;

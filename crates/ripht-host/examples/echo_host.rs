@@ -94,7 +94,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // is what tells the child which of the two it is.
     let command = WorkerCommand::new(std::env::current_exe()?)?
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN);
-    // The echo worker answers an executed worker's handshake on its own stdin
+    // The echo worker responds to an executed worker's handshake on its own stdin
     // and stdout.
     let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
         .process_model(ProcessModel::Exec)

@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use super::ConnectionLimits;
 use crate::access::ClosedByServer;
 
-/// The most an answer hands to HTTP/2 at once, so that a large frame shows
+/// The most a response hands to HTTP/2 at once, so that a large frame shows
 /// whether its client takes it.
 const PIECE: usize = 16 * 1024;
 
@@ -30,7 +30,7 @@ const FIRST_REQUEST: Duration = Duration::from_secs(1);
 /// an HTTP/2 client to confirm that it sends no more of them.
 const GOODBYE: Duration = Duration::from_secs(1);
 
-/// How long the end of an answer may take to reach an HTTP/2 client that opens
+/// How long the end of a response may take to reach an HTTP/2 client that opens
 /// its window no further, once the connection is closing.
 pub(super) const LAST_BYTES: Duration = Duration::from_secs(5);
 
@@ -44,9 +44,9 @@ pub(super) struct Activity {
 struct State {
     /// The protocol of its requests, once one has arrived.
     version: Option<Version>,
-    /// Requests whose answer has not ended.
+    /// Requests whose response has not ended.
     open: usize,
-    /// Those of them that are answered with an event stream.
+    /// Those of them that return an event stream.
     event_streams: usize,
     /// Those of them whose client has not made room for all they have. Only
     /// HTTP/2 counts them: over HTTP/1.1 the transport holds the bytes back.
@@ -79,7 +79,7 @@ impl State {
         self.open > 0 || self.writing
     }
 
-    /// When its client has taken no bytes for the write limit, if every answer
+    /// When its client has taken no bytes for the write limit, if every response
     /// waits for it. A tunnel may still be in use.
     fn stalls_at(&self, limits: &ConnectionLimits) -> Option<Instant> {
         (self.open > 0 && self.unread == self.open && self.tunnels == 0)
@@ -87,7 +87,7 @@ impl State {
     }
 
     /// When a connection that closes since `closing_at` is dropped, unless it
-    /// ends by itself. One with an answer under way is not.
+    /// ends by itself. One with a response under way is not.
     fn ends_at(&self, closing_at: Instant) -> Option<Instant> {
         let endless = self.event_streams + self.tunnels > 0;
 
@@ -126,7 +126,7 @@ impl Activity {
         }
     }
 
-    /// Asks the connection to end once its open requests have their answers.
+    /// Asks the connection to end once its open requests have their responses.
     pub(super) fn close(&self) {
         self.lock().closing_at.get_or_insert_with(Instant::now);
         self.closing.notify_one();
@@ -138,7 +138,7 @@ impl Activity {
     }
 
     /// When the last request of an HTTP/2 connection moved on or ended.
-    pub(super) fn http2_answered_at(&self) -> Option<Instant> {
+    pub(super) fn http2_responded_at(&self) -> Option<Instant> {
         let state = self.lock();
 
         (state.version == Some(Version::HTTP_2)).then_some(state.active_at)
@@ -151,7 +151,7 @@ impl Activity {
 
     /// What the connection's task does now. The first rule that applies counts:
     ///
-    /// 1. Every answer has waited for its client for the write limit: the client
+    /// 1. Every response has waited for its client for the write limit: the client
     ///    takes nothing, and the connection is dropped. An open tunnel keeps it.
     /// 2. It is not closing and something is open: it stays.
     /// 3. It is not closing and nothing has been open for the idle limit: it
@@ -159,12 +159,12 @@ impl Activity {
     ///    with the last of them.
     /// 4. It is closing:
     ///    - A new connection waits [`RECENT`] for its first request to be read.
-    ///    - Answers under way are finished, however long they take.
+    ///    - Responses under way are finished, however long they take.
     ///    - Event streams and tunnels, which may never end, are not waited for.
     ///      HTTP/1.1 has nothing else open then and is dropped. HTTP/2 has
     ///      [`GOODBYE`] for requests that were on their way.
     ///    - With nothing open it ends by itself, or is dropped after [`GOODBYE`],
-    ///      and over HTTP/2 no sooner than [`LAST_BYTES`] after its last answer.
+    ///      and over HTTP/2 no sooner than [`LAST_BYTES`] after its last response.
     ///
     /// Requests begin and end without waking the task. It looks again after the
     /// shorter of both limits, so a limit that begins to run after one look is
@@ -238,7 +238,7 @@ impl Activity {
     }
 }
 
-/// One request, from its head to the end of its answer.
+/// One request, from its head to the end of its response.
 pub(super) struct OpenRequest {
     activity: Arc<Activity>,
     http2: bool,
@@ -276,7 +276,7 @@ impl OpenRequest {
         self.activity.lock().tunnels += 1;
     }
 
-    /// HTTP/2 asked for more of the answer, which it does once the client has
+    /// HTTP/2 asked for more of the response, which it does once the client has
     /// room for it, and `unread` says whether it got some.
     fn polled(&mut self, unread: bool) {
         if !self.unread && !unread {
@@ -306,15 +306,15 @@ impl Drop for OpenRequest {
     }
 }
 
-/// An answer's body, whose end is the end of its request.
-pub(super) struct AnswerBody {
+/// A response's body, whose end is the end of its request.
+pub(super) struct ResponseBody {
     body: Body,
     /// What is left of a frame larger than [`PIECE`].
     rest: Bytes,
     request: OpenRequest,
 }
 
-impl AnswerBody {
+impl ResponseBody {
     pub(super) fn new(body: Body, request: OpenRequest) -> Self {
         Self {
             body,
@@ -324,7 +324,7 @@ impl AnswerBody {
     }
 }
 
-impl HttpBody for AnswerBody {
+impl HttpBody for ResponseBody {
     type Data = Bytes;
     type Error = axum::Error;
 
@@ -378,7 +378,7 @@ mod tests {
 
     use http_body_util::BodyExt;
 
-    use Open::{Answer, Answered, EventStream, Tunnel, Unread};
+    use Open::{EventStream, PendingResponse, Responded, Tunnel, Unread};
 
     const HTTP1: Version = Version::HTTP_11;
     const HTTP2: Version = Version::HTTP_2;
@@ -387,13 +387,13 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Open {
         /// It waits for PHP.
-        Answer,
-        /// Its client has not made room for the answer.
+        PendingResponse,
+        /// Its client has not made room for the response.
         Unread,
         EventStream,
         Tunnel,
-        /// Its answer has ended.
-        Answered,
+        /// Its response has ended.
+        Responded,
     }
 
     impl Open {
@@ -401,14 +401,14 @@ mod tests {
             let mut request = OpenRequest::begin(activity, version);
 
             match self {
-                Self::Answer => {}
+                Self::PendingResponse => {}
                 Self::Unread => request.polled(true),
                 Self::EventStream => request.becomes_event_stream(),
                 Self::Tunnel => {
                     request.becomes_tunnel();
                     return None;
                 }
-                Self::Answered => return None,
+                Self::Responded => return None,
             }
 
             Some(request)
@@ -495,21 +495,25 @@ mod tests {
             (new, 0.0, Wait(60.0)),
             (new, 60.0, Wait(75.0)),
             (new, 75.0, Finish(76.0)),
-            (connection(HTTP1, &[Answered]), 60.0, Wait(75.0)),
-            (connection(HTTP1, &[Answered]), 75.0, Finish(76.0)),
-            (connection(HTTP2, &[Answered]), 75.0, Finish(76.0)),
+            (connection(HTTP1, &[Responded]), 60.0, Wait(75.0)),
+            (connection(HTTP1, &[Responded]), 75.0, Finish(76.0)),
+            (connection(HTTP2, &[Responded]), 75.0, Finish(76.0)),
             // Something is open.
-            (connection(HTTP1, &[Answer]), 1000.0, Wait(1060.0)),
+            (connection(HTTP1, &[PendingResponse]), 1000.0, Wait(1060.0)),
             (connection(HTTP2, &[EventStream]), 1000.0, Wait(1060.0)),
             (
-                writing(connection(HTTP1, &[Answered])),
+                writing(connection(HTTP1, &[Responded])),
                 1000.0,
                 Wait(1060.0),
             ),
             // Its client takes no bytes.
             (connection(HTTP2, &[Unread]), 10.0, Wait(60.0)),
             (connection(HTTP2, &[Unread, Unread]), 60.0, Stalled),
-            (connection(HTTP2, &[Unread, Answer]), 60.0, Wait(120.0)),
+            (
+                connection(HTTP2, &[Unread, PendingResponse]),
+                60.0,
+                Wait(120.0),
+            ),
             (connection(HTTP2, &[Unread, Tunnel]), 60.0, Wait(120.0)),
             (closed(10.0, connection(HTTP2, &[Unread])), 60.0, Stalled),
             // HTTP/2 ends it with its last tunnel.
@@ -522,36 +526,39 @@ mod tests {
             (closed(10.0, new), 11.0, End),
             // Nothing is open.
             (
-                closed(10.0, connection(HTTP1, &[Answered])),
+                closed(10.0, connection(HTTP1, &[Responded])),
                 10.0,
                 Finish(11.0),
             ),
             (
-                closed(10.0, connection(HTTP2, &[Answered])),
+                closed(10.0, connection(HTTP2, &[Responded])),
                 10.0,
                 Finish(11.0),
             ),
-            (closed(10.0, connection(HTTP2, &[Answered])), 11.0, End),
-            // The end of its last answer may be on its way.
+            (closed(10.0, connection(HTTP2, &[Responded])), 11.0, End),
+            // The end of its last response may be on its way.
             (
-                closed(1.0, connection(HTTP2, &[Answered])),
+                closed(1.0, connection(HTTP2, &[Responded])),
                 1.0,
                 Finish(5.0),
             ),
-            (closed(1.0, connection(HTTP2, &[Answered])), 5.0, End),
-            // An answer is under way.
+            (closed(1.0, connection(HTTP2, &[Responded])), 5.0, End),
+            // A response is under way.
             (
-                closed(10.0, connection(HTTP1, &[Answer])),
+                closed(10.0, connection(HTTP1, &[PendingResponse])),
                 20.0,
                 Finish(21.0),
             ),
             (
-                closed(10.0, connection(HTTP2, &[Answer, EventStream, Tunnel])),
+                closed(
+                    10.0,
+                    connection(HTTP2, &[PendingResponse, EventStream, Tunnel]),
+                ),
                 20.0,
                 Finish(21.0),
             ),
             (
-                closed(10.0, writing(connection(HTTP1, &[Answered]))),
+                closed(10.0, writing(connection(HTTP1, &[Responded]))),
                 20.0,
                 Finish(21.0),
             ),
@@ -592,15 +599,15 @@ mod tests {
             // Its next request may be on its way.
             (new, 0.9, false),
             (new, 1.0, true),
-            (connection(HTTP1, &[Answered]), 0.05, false),
-            (connection(HTTP1, &[Answered]), 0.1, true),
-            (connection(HTTP1, &[Answer]), 100.0, false),
+            (connection(HTTP1, &[Responded]), 0.05, false),
+            (connection(HTTP1, &[Responded]), 0.1, true),
+            (connection(HTTP1, &[PendingResponse]), 100.0, false),
             (connection(HTTP2, &[Unread]), 100.0, false),
             (connection(HTTP2, &[EventStream]), 100.0, false),
             (connection(HTTP2, &[Tunnel]), 100.0, false),
-            (writing(connection(HTTP1, &[Answered])), 100.0, false),
+            (writing(connection(HTTP1, &[Responded])), 100.0, false),
             // It makes room already.
-            (closed(10.0, connection(HTTP2, &[Answered])), 10.5, false),
+            (closed(10.0, connection(HTTP2, &[Responded])), 10.5, false),
         ] {
             let idle = case.look(at, |activity| activity.idle_since().is_some());
 
@@ -650,7 +657,7 @@ mod tests {
     async fn an_event_stream_that_goes_on_does_not_delay_a_close() {
         let limits = ConnectionLimits::default();
         let activity = Arc::new(Activity::new());
-        let answer = Answer.begin(&activity, HTTP2);
+        let pending = PendingResponse.begin(&activity, HTTP2);
         let mut events = EventStream.begin(&activity, HTTP2).expect("open");
 
         activity.close();
@@ -659,7 +666,7 @@ mod tests {
             ends = until_end(&activity, &limits) => ends,
             () = async {
                 tokio::time::sleep(seconds(20.0)).await;
-                drop(answer);
+                drop(pending);
                 for _ in 0..100 {
                     events.polled(true);
                     tokio::time::sleep(seconds(0.3)).await;
@@ -676,14 +683,14 @@ mod tests {
         for (version, sizes) in [(HTTP2, vec![PIECE, PIECE, 1]), (HTTP1, vec![2 * PIECE + 1])] {
             let activity = Arc::new(Activity::new());
             let open = OpenRequest::begin(&activity, version);
-            let mut answer = AnswerBody::new(Body::from(vec![0; 2 * PIECE + 1]), open);
+            let mut response = ResponseBody::new(Body::from(vec![0; 2 * PIECE + 1]), open);
             let mut left = 2 * PIECE + 1;
             let mut taken = Vec::new();
 
-            while !answer.is_end_stream() {
-                assert_eq!(answer.size_hint().exact(), Some(left as u64));
+            while !response.is_end_stream() {
+                assert_eq!(response.size_hint().exact(), Some(left as u64));
 
-                let frame = answer.frame().await.expect("a frame").expect("data");
+                let frame = response.frame().await.expect("a frame").expect("data");
                 let size = frame.into_data().expect("data").len();
 
                 left -= size;

@@ -98,9 +98,9 @@ impl HostRouterConfig {
     /// until a worker has it (default: four times the size limit).
     ///
     /// A request is read whole before it takes a worker or a place in the
-    /// queue. One whose next bytes don't fit gets `503 Service Unavailable` with
+    /// queue. One whose next bytes do not fit gets `503 Service Unavailable` with
     /// `Retry-After`, so the uploads already here can finish. Each such refusal
-    /// also ends every upload that hasn't received another hundredth of the size
+    /// also ends every upload that has not received another hundredth of the size
     /// limit within five times [`Self::request_body_timeout`] with
     /// `408 Request Timeout`, so the next one finds room. A budget under the size
     /// limit counts as the size limit.
@@ -111,11 +111,11 @@ impl HostRouterConfig {
     }
 
     /// Sets how long the server waits for the next bytes of a request body
-    /// (default 60 seconds) before it answers `408 Request Timeout`.
+    /// (default 60 seconds) before it returns `408 Request Timeout`.
     ///
     /// An upload that keeps sending may take any time while
     /// [`Self::request_body_budget`] has room. When another upload is refused for
-    /// lack of budget, one that hasn't received another hundredth of the size
+    /// lack of budget, one that has not received another hundredth of the size
     /// limit within five times this timeout ends with `408`.
     ///
     /// The time PHP takes counts from the end of the body, against
@@ -214,7 +214,7 @@ impl HostRouterConfig {
     ///
     /// For a request from one of them, PHP sees the client the headers name in
     /// `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` instead of the
-    /// proxy. A header that can't be read, such as `X-Forwarded-Proto: gopher`,
+    /// proxy. A header that cannot be read, such as `X-Forwarded-Proto: gopher`,
     /// gets `400 Bad Request`, because the request would otherwise count as the
     /// proxy's own.
     #[must_use]
@@ -231,7 +231,7 @@ impl HostRouterConfig {
 
     /// Exposes a JSON health/status endpoint at `path` (for example `"/_ripht/status"`).
     ///
-    /// Answered directly by the host without taking a worker slot or queue
+    /// Handled directly by the host without taking a worker slot or queue
     /// permit, so monitoring still gets a response when the PHP pool is busy.
     ///
     /// # Errors

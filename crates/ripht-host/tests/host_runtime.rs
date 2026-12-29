@@ -1315,7 +1315,7 @@ impl Releases {
     }
 }
 
-/// The script the runtime answers `/` with.
+/// The script the runtime responds to `/` with.
 #[cfg(unix)]
 fn served_entry(runtime: &HostRuntime<TestInit, TestRequest>) -> PathBuf {
     match runtime.resolve(&ripht_host::ServeRequest::get("/")) {
@@ -1592,8 +1592,8 @@ async fn a_drain_answers_the_requests_queued_behind_its_only_worker() {
     release(&marker);
 
     for request in [held].into_iter().chain(queued) {
-        let answer = request.await.expect("request task");
-        assert!(answer.is_ok(), "{answer:?}");
+        let response = request.await.expect("request task");
+        assert!(response.is_ok(), "{response:?}");
     }
     stop(&runtime).await;
     assert_all_reaped(&marker);
@@ -1861,8 +1861,8 @@ async fn a_drain_replaces_a_crashed_worker_while_requests_are_queued() {
 
     assert!(held.await.expect("request task").is_ok());
     assert!(crash.await.expect("request task").is_err());
-    let answer = queued.await.expect("request task");
-    assert!(answer.is_ok(), "{answer:?}");
+    let response = queued.await.expect("request task");
+    assert!(response.is_ok(), "{response:?}");
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }

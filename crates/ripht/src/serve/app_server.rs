@@ -308,7 +308,7 @@ pub struct AppServer {
 ///   graceful-shutdown future so in-flight PHP requests drain while Axum stops
 ///   accepting, then call `pool.wait().await?` so every worker exits cleanly.
 ///   Dropping `PhpPool` without draining stops workers immediately and causes
-///   the service to answer `503`.
+///   the service to return `503`.
 #[must_use]
 pub struct AppPool {
     app: App,
@@ -611,7 +611,7 @@ impl AppServer {
     }
 
     /// Sets how long the server waits for the next bytes of a request body
-    /// before it answers `408` (default: 60 seconds, or `[serve]
+    /// before it returns `408` (default: 60 seconds, or `[serve]
     /// request_body_timeout`). See [`HostRouterConfig::request_body_timeout`].
     ///
     /// [`HostRouterConfig::request_body_timeout`]: crate::advanced::serve::HostRouterConfig::request_body_timeout
@@ -986,7 +986,7 @@ impl AppPool {
 }
 
 /// Replaces every worker one at a time in a task of its own, so the caller
-/// keeps answering signals, and logs how the roll ended.
+/// keeps handling signals, and logs how the roll ended.
 fn roll_in_background(control: &super::HostControl) {
     let control = control.clone();
     tokio::spawn(async move {

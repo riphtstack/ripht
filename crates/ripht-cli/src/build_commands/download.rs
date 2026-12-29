@@ -39,7 +39,7 @@ impl Session {
                         Some(ProblemPhase::Inputs),
                         Problem::io(
                             CliProblemCode::PhpExecutableMissing,
-                            "Ripht couldn't find its running executable.",
+                            "Ripht could not find its running executable.",
                             &error,
                         ),
                     )
@@ -66,7 +66,7 @@ impl Session {
         };
         let fail = |error: io::Error| {
             let code = CliProblemCode::PhpDownloadFailed;
-            let what = format!("Ripht couldn't download PHP {name}.");
+            let what = format!("Ripht could not download PHP {name}.");
             let explained = error.kind() == io::ErrorKind::InvalidData
                 || error.kind() == io::ErrorKind::NotFound && error.raw_os_error().is_none();
             let problem = if explained {

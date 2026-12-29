@@ -160,8 +160,8 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             project,
         )?;
         scenario(
-            "closing_the_console_answers_the_request_in_flight",
-            closing_the_console_answers_the_request_in_flight,
+            "closing_the_console_responds_to_the_request_in_flight",
+            closing_the_console_responds_to_the_request_in_flight,
             project,
         )?;
         scenario(
@@ -241,7 +241,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         host.ensure(status.code() == Some(0), &format!("exit: {status:?}"))
     }
 
-    fn closing_the_console_answers_the_request_in_flight(project: &Path) -> Outcome {
+    fn closing_the_console_responds_to_the_request_in_flight(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
         host.wait_until_ready()?;
         let held = host.hold("/?hold")?;
@@ -428,12 +428,12 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         fn wait_until_ready(&mut self) -> Outcome {
             let deadline = Instant::now() + DEADLINE;
             loop {
-                let answer = self.get("/");
-                if answer.as_deref().is_ok_and(|body| body == "ready") {
+                let response = self.get("/");
+                if response.as_deref().is_ok_and(|body| body == "ready") {
                     return Ok(());
                 }
                 if self.child.try_wait()?.is_some() || Instant::now() >= deadline {
-                    return self.fail(&format!("the host never served: {answer:?}"));
+                    return self.fail(&format!("the host never served: {response:?}"));
                 }
                 thread::sleep(Duration::from_millis(50));
             }

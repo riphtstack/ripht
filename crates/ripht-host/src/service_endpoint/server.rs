@@ -523,7 +523,7 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
         tokio::pin!(response);
         let response = tokio::select! {
             // A client that has only closed its sending side still gets an
-            // answer that is ready.
+            // response that is ready.
             biased;
             response = &mut response => response,
             _ = shutdown.changed() => return,

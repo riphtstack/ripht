@@ -29,7 +29,7 @@ const SIZES: [usize; 5] = [1, 8 * MIB, 31 * MIB, 33 * MIB, MAX_BODY_BYTES.get()]
 
 const BOUNDARY: &str = "between-the-parts";
 
-/// Answers with the digest of the upload, or with the upload itself, in one
+/// Responds with the digest of the upload, or with the upload itself, in one
 /// piece at the end or flushed piece by piece.
 const SCRIPT: &str = r#"<?php
 
@@ -185,7 +185,7 @@ async fn bodies_and_headers_arrive_whole() -> TestResult {
 
     // Every byte an HTTP header value may hold, most of which are not UTF-8.
     let value: Vec<u8> = (b'!'..=b'~').chain(0x80..=0xff).collect();
-    let answered = exchange(
+    let response = exchange(
         address,
         &[
             b"GET /header HTTP/1.0\r\nHost: localhost\r\nX-Bytes: ",
@@ -196,9 +196,9 @@ async fn bodies_and_headers_arrive_whole() -> TestResult {
         &[],
     )
     .await?;
-    assert_eq!(String::from_utf8(answered.body)?, hex(&value));
+    assert_eq!(String::from_utf8(response.body)?, hex(&value));
     let line = [b"x-bytes: ", value.as_slice(), b"\r\n"].concat();
-    assert!(answered.head.windows(line.len()).any(|part| part == line));
+    assert!(response.head.windows(line.len()).any(|part| part == line));
 
     server
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
@@ -255,7 +255,7 @@ async fn send(
     exchange(address, head.as_bytes(), parts).await
 }
 
-/// Sends one HTTP/1.0 request, whose answer is never chunked and ends with the
+/// Sends one HTTP/1.0 request, whose response is never chunked and ends with the
 /// connection.
 async fn exchange(address: SocketAddr, head: &[u8], parts: &[&[u8]]) -> TestResult<Response> {
     let mut stream = TcpStream::connect(address).await?;
@@ -264,19 +264,19 @@ async fn exchange(address: SocketAddr, head: &[u8], parts: &[&[u8]]) -> TestResu
         stream.write_all(part).await?;
     }
 
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).await?;
-    let end = answer
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let end = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .ok_or("the answer has no head")?
+        .ok_or("the response has no head")?
         + 4;
-    let body = answer.split_off(end);
-    let status = std::str::from_utf8(answer.get(9..12).ok_or("the answer has no status")?)?;
+    let body = response.split_off(end);
+    let status = std::str::from_utf8(response.get(9..12).ok_or("the response has no status")?)?;
 
     Ok(Response {
         status: status.parse()?,
-        head: answer,
+        head: response,
         body,
     })
 }

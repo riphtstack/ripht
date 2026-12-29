@@ -385,7 +385,7 @@ async fn an_http2_reset_releases_its_permit(server: &RunningServer) -> TestResul
     wait_for("no stream is held", || held(server) == 0).await
 }
 
-/// A grant past `max_streams` is answered 503 with `Retry-After` and counted,
+/// A grant past `max_streams` returns 503 with `Retry-After` and is counted,
 /// and a publish past `max_buffered_bytes` is `Full` and delivers
 /// nothing, from Rust and from PHP.
 async fn limits_refuse_visibly(root: &Path) -> TestResult {

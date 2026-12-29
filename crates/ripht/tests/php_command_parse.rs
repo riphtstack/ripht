@@ -542,7 +542,7 @@ fn a_server_option_reads_the_rest_as_php_s_development_server_does() {
 }
 
 #[test]
-fn an_option_that_answers_at_once_starts_no_server() {
+fn an_option_that_returns_at_once_starts_no_server() {
     for (option, action) in [
         ("-h", CommandAction::Help),
         ("-i", CommandAction::Info),

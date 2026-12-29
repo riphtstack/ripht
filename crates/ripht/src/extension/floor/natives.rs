@@ -27,7 +27,7 @@
 //!   the worker-local thread pool and streams its status-prefixed reply back on
 //!   a reactor handle ([`super::offload`]).
 //!
-//! Every function answers with a structured PHP array value (`['ok' => true, ...]`
+//! Every function returns a structured PHP array value (`['ok' => true, ...]`
 //! or `['protocol' => 1, 'kind' => 'refused', 'reason' => ...]`). An argument of the
 //! wrong type or number throws what PHP throws for its own functions, a name that is
 //! not UTF-8 throws `ValueError`, and a Rust panic throws `Error`. All names and Zend
@@ -189,7 +189,7 @@ static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
 ];
 
 /// How long a wait outlasts the run's time: long enough that PHP's timer has fired, so
-/// PHP raises its error when the native returns, and that the host answered the client
+/// PHP raises its error when the native returns, and that the host responded to the client
 /// itself, and far shorter than the hard timeout that ends the process.
 const TIMER_MARGIN: Duration = Duration::from_millis(50);
 
@@ -736,7 +736,7 @@ fn name_arg<'frame>(call: &'frame Call<'frame>, n: usize) -> PhpResult<&'frame s
 }
 
 /// Reads argument `n`, a token or a fingerprint to check. Bytes that are not UTF-8
-/// become U+FFFD, which none contains, so the answer is the one any wrong value gets.
+/// become U+FFFD, which none contains, so the return value is the one any wrong value gets.
 fn checked_arg<'frame>(call: &'frame Call<'frame>, n: usize) -> NativeResult<Cow<'frame, str>> {
     Ok(String::from_utf8_lossy(call.arg_value(n)?.bytes()?))
 }
@@ -749,7 +749,7 @@ fn handle_arg(call: &Call<'_>, n: usize) -> NativeResult<Result<u64, PhpValue>> 
 }
 
 /// `Ok(())` as `{ok}`, a refusal reason as its refusal value.
-fn answered(result: Result<(), String>) -> PhpValue {
+fn unit_value(result: Result<(), String>) -> PhpValue {
     match result {
         Ok(()) => protocol::ok_value([]),
         Err(reason) => protocol::refused_value(&reason),
@@ -766,7 +766,7 @@ fn handle_value(result: Result<u64, String>) -> PhpValue {
 
 /// `ripht_fd_open(): array` — opens the floor's poller (idempotent).
 fn fd_open(reactor: &Reactor, _call: &Call<'_>) -> PhpResult<PhpValue> {
-    Ok(answered(reactor.open()))
+    Ok(unit_value(reactor.open()))
 }
 
 /// `ripht_fd_socketpair(): array` → `{ok, read, write}` opaque int handles.
@@ -787,7 +787,7 @@ fn fd_arm(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     let writable = call.arg_value(3)?.bool()?;
 
     Ok(match handle {
-        Ok(id) => answered(reactor.arm(id, readable, writable)),
+        Ok(id) => unit_value(reactor.arm(id, readable, writable)),
         Err(refused) => refused,
     })
 }
@@ -795,7 +795,7 @@ fn fd_arm(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
 /// `ripht_fd_disarm(int $handle): array`
 fn fd_disarm(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
-        Ok(id) => answered(reactor.disarm(id)),
+        Ok(id) => unit_value(reactor.disarm(id)),
         Err(refused) => refused,
     })
 }
@@ -868,7 +868,7 @@ fn fd_write(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
 /// `ripht_fd_close(int $handle): array`
 fn fd_close(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
-        Ok(id) => answered(reactor.close(id)),
+        Ok(id) => unit_value(reactor.close(id)),
         Err(refused) => refused,
     })
 }
@@ -879,7 +879,7 @@ fn fd_close(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
 /// `not_socket`.
 fn fd_shutdown_write(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
-        Ok(id) => answered(reactor.shutdown_write(id)),
+        Ok(id) => unit_value(reactor.shutdown_write(id)),
         Err(refused) => refused,
     })
 }
@@ -906,7 +906,7 @@ fn std_stream(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
 ///
 /// Opens a non-blocking outbound TCP connection in Rust and returns an opaque
 /// reactor handle. The addresses of `$host` are tried one after another while PHP
-/// polls ([`Reactor::connect`]). An address that does not answer is given up only
+/// polls ([`Reactor::connect`]). An address that does not respond is given up only
 /// after the system's own connect timeout. TLS is not supported and is refused with
 /// `tls_unsupported`; an out-of-range port is refused with `bad_port`.
 fn net_connect(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
@@ -933,7 +933,7 @@ fn net_connect(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
 /// address and why it failed. A bad handle is refused with `bad_handle`.
 fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
-        Ok(id) => answered(reactor.connect_result(id)),
+        Ok(id) => unit_value(reactor.connect_result(id)),
         Err(refused) => refused,
     })
 }
@@ -1030,7 +1030,7 @@ fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> PhpRe
 ///
 /// Ends exactly `$pid` when it is a child `ripht_process_run` spawned and this
 /// process has not reaped: `SIGKILL` on Unix, `TerminateProcess` through the
-/// child's process handle on Windows (exit code 1). A pid reaped here is answered
+/// child's process handle on Windows (exit code 1). A pid reaped here returns
 /// `{ok: true}` without a signal, since the pid may now belong to another
 /// process. Any other pid is refused `unknown_process`.
 ///
@@ -1041,7 +1041,7 @@ fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> PhpRe
 fn process_kill(call: &Call<'_>) -> PhpResult<PhpValue> {
     let pid = call.arg_value(1)?.int()?;
 
-    Ok(answered(super::process_kill(pid)))
+    Ok(unit_value(super::process_kill(pid)))
 }
 
 /// `ripht_process_reap(int $pid): array` → `{ok: true, exit: int}`,
@@ -1138,7 +1138,7 @@ mod tests {
     #[cfg(unix)]
     use crate::extension::floor::test_globals;
 
-    /// Every refusal code the capability layer can answer a foreign token with.
+    /// Every refusal code the capability layer can return for a foreign token.
     #[cfg(unix)]
     const REFUSALS: [&str; 7] = [
         "wrong_thread",
@@ -1150,13 +1150,13 @@ mod tests {
         "reentrant_call",
     ];
 
-    /// Names the refusal `answer` carries, or `answered` when it is not a refusal.
+    /// Names the refusal `response` carries, or `responded` when it is not a refusal.
     #[cfg(unix)]
-    fn refusal_of(answer: &PhpValue) -> &'static str {
+    fn refusal_of(response: &PhpValue) -> &'static str {
         REFUSALS
             .into_iter()
-            .find(|reason| *answer == protocol::refused_value(reason))
-            .unwrap_or("answered")
+            .find(|reason| *response == protocol::refused_value(reason))
+            .unwrap_or("responded")
     }
 
     /// Every reactor native that takes a waiter (plus `notify`, handed the waiter in
@@ -1165,7 +1165,7 @@ mod tests {
     fn every_reactor_native(runtime: &CapabilityRuntime, waiter: &str) -> String {
         let clock = protocol::ProtocolClock::default();
         let pid = i64::from(std::process::id());
-        let answers = [
+        let responses = [
             ("wait", reactor_wait(runtime, &clock, waiter, Some(0))),
             ("watch", reactor_watch(runtime, waiter, pid)),
             ("unwatch", reactor_unwatch(runtime, waiter, "token")),
@@ -1177,9 +1177,9 @@ mod tests {
             ("close", reactor_close(runtime, waiter)),
         ];
 
-        answers
+        responses
             .iter()
-            .map(|(name, answer)| format!("{name}={}\n", refusal_of(answer)))
+            .map(|(name, response)| format!("{name}={}\n", refusal_of(response)))
             .collect()
     }
 
@@ -1288,7 +1288,7 @@ mod tests {
         .expect("thread A");
 
         let expected = [
-            "own_thread_wait=answered",
+            "own_thread_wait=responded",
             "[no_scope]",
             "wait=wrong_thread",
             "watch=wrong_thread",

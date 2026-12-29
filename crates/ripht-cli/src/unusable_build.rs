@@ -47,7 +47,7 @@ impl UnusableBuild {
                 store: store.to_path_buf(),
             },
             BuildStoreError::BuildMissing { .. } => {
-                Self::Damaged(Box::new(problem.saying("Its files are gone.")))
+                Self::Damaged(Box::new(problem.saying("Its files are missing.")))
             }
             BuildStoreError::BuildNotReady { .. } => {
                 Self::Damaged(Box::new(problem.saying("Its files have changed.")))

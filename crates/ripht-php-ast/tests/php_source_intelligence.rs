@@ -366,7 +366,7 @@ fn a_file_whose_name_isnt_utf_8_is_an_error_beside_the_rest_of_the_index() {
     assert_eq!(index.types().len(), 1);
     assert_eq!(index.errors().len(), 1);
     assert_eq!(index.errors()[0].file.as_deref(), Some("caf\u{fffd}.php"));
-    assert_eq!(index.errors()[0].message, "the file name isn't UTF-8");
+    assert_eq!(index.errors()[0].message, "the file name is not UTF-8");
 }
 
 #[test]

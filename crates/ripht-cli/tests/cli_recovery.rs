@@ -126,7 +126,7 @@ fn global_selection_uses_home_or_the_environment_store() {
         report["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("absolute directory")
+            .contains("absolute path")
     );
 }
 

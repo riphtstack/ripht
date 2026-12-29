@@ -1,4 +1,4 @@
-//! Answers the requests a PHP native function makes of the host.
+//! Responds to the requests a PHP native function makes of the host.
 //!
 //! A worker that is blocked inside a request writes a
 //! [`WorkerResponseFrame::HostRequest`](ripht_php_protocol::WorkerResponseFrame)
@@ -13,7 +13,7 @@
 //! recycle  ControlCommand::RecycleWorker   ──► supervisor  (flag only, no await there)
 //! ```
 //!
-//! Every wait on the supervisor is bounded by `min(ANSWER_BOUND, remaining
+//! Every wait on the supervisor is bounded by `min(RESPONSE_BOUND, remaining
 //! request time / 2)`, so a busy supervisor turns into a typed deferral the
 //! worker can show to PHP instead of a request that runs out its deadline.
 //!
@@ -48,13 +48,13 @@ use crate::{HostSnapshot, ShutdownPhase, ShutdownRequest, WorkerState};
 /// Longest the port waits on the supervisor for one host request.
 ///
 /// A fixed bound, not configuration: it exists so a worker blocked on the
-/// answer is released well inside its own request deadline.
-const ANSWER_BOUND: Duration = Duration::from_secs(1);
+/// response is released well inside its own request deadline.
+const RESPONSE_BOUND: Duration = Duration::from_secs(1);
 
 /// Shutdown reason recorded for a drain requested through the port.
 const DRAIN_REASON: &str = "php host drain";
 
-/// Answers worker-initiated host requests for one host.
+/// Responds to worker-initiated host requests for one host.
 ///
 /// One port serves every request of a host, which is what lets a drain
 /// requested from PHP be idempotent across requests. It holds only weak
@@ -69,7 +69,7 @@ struct Inner {
     control: mpsc::WeakSender<ControlCommand>,
     listener_stop: Weak<Mutex<Option<ListenerStop>>>,
     status: watch::Receiver<HostSnapshotPublication>,
-    /// First terminal answer to a drain request.
+    /// First terminal response to a drain request.
     ///
     /// Only an accepted or refused drain is stored. A deferral leaves the cell
     /// empty, so the next request tries again.
@@ -138,12 +138,12 @@ impl HostRequestPort {
             Some(end) if end < deadline => (
                 end,
                 HostCallFailure::Timeout,
-                "the handler did not answer within the call's wait",
+                "the handler did not respond within the call's wait",
             ),
             _ => (
                 deadline,
                 HostCallFailure::DeadlineExceeded,
-                "the request's deadline passed before the handler answered",
+                "the request's deadline passed before the handler responded",
             ),
         };
         // The handler is called inside the task, so a panic before it returns
@@ -188,12 +188,12 @@ impl HostRequestPort {
         }
     }
 
-    /// Answers one host request from the request that owns the lease.
+    /// Responds to one host request from the request that owns the lease.
     ///
     /// `request_id` and `identity` are the lease's own values, taken from the
     /// validated frame and never from PHP. `deadline` is the request's
     /// deadline; the wait on the supervisor ends well before it.
-    pub(crate) async fn answer(
+    pub(crate) async fn respond(
         &self,
         request_id: u64,
         identity: WorkerIdentity,
@@ -202,9 +202,9 @@ impl HostRequestPort {
     ) -> HostDecision {
         match request {
             HostRequestKind::Status => self.status(),
-            HostRequestKind::Drain => self.drain(answer_bound(deadline)).await,
+            HostRequestKind::Drain => self.drain(response_bound(deadline)).await,
             HostRequestKind::RecycleWorker => {
-                self.recycle(request_id, identity, answer_bound(deadline))
+                self.recycle(request_id, identity, response_bound(deadline))
                     .await
             }
         }
@@ -235,12 +235,12 @@ impl HostRequestPort {
 
     /// Starts the host's graceful shutdown, or reports why it could not.
     ///
-    /// `Ok` is an answer worth remembering; `Err` is a deferral that leaves the
+    /// `Ok` is a response worth remembering; `Err` is a deferral that leaves the
     /// cell empty. Nothing is changed on a deferral for a full control
     /// channel: the listener keeps accepting until the shutdown is queued.
     ///
     /// Only a running host is sent a shutdown. A host that is already draining
-    /// answers `Accepted` and a host past draining answers `ShuttingDown`,
+    /// returns `Accepted` and a host past draining returns `ShuttingDown`,
     /// without a command, so the operator's reason and deadlines are never
     /// replaced. A shutdown that begins between the read and the send is
     /// stopped by [`ShutdownScope::WhileRunning`] in the supervisor.
@@ -318,8 +318,8 @@ impl HostRequestPort {
 
     /// Queues one command without waiting for channel capacity.
     ///
-    /// The strong sender exists only for this call, so a port waiting on an
-    /// answer never keeps the control channel open.
+    /// The strong sender exists only for this call, so a port waiting on a
+    /// response never keeps the control channel open.
     fn send(&self, command: ControlCommand) -> Result<(), HostDecision> {
         let Some(control) = self.inner.control.upgrade() else {
             return Err(refused(HostRefusal::ShuttingDown));
@@ -341,8 +341,8 @@ impl Drop for AbortOnDrop {
     }
 }
 
-fn answer_bound(deadline: Instant) -> Duration {
-    ANSWER_BOUND.min(deadline.saturating_duration_since(Instant::now()) / 2)
+fn response_bound(deadline: Instant) -> Duration {
+    RESPONSE_BOUND.min(deadline.saturating_duration_since(Instant::now()) / 2)
 }
 
 fn refused(reason: HostRefusal) -> HostDecision {
@@ -353,7 +353,7 @@ fn deferred(reason: HostDeferral) -> HostDecision {
     HostDecision::Deferred { reason }
 }
 
-/// Maps the phase a drain left the host in to its answer.
+/// Maps the phase a drain left the host in to its response.
 ///
 /// `Draining` is the only phase a drain can accept: the host is now draining
 /// on this request's behalf or already was. Every later phase means shutdown
@@ -496,7 +496,7 @@ mod tests {
         }
     }
 
-    /// Answers every shutdown request with `phase` and counts them.
+    /// Responds to every shutdown request with `phase` and counts them.
     fn shutdown_supervisor(
         mut commands: mpsc::Receiver<ControlCommand>,
         phase: ShutdownPhase,
@@ -653,12 +653,15 @@ mod tests {
     async fn the_wait_is_bounded_by_half_the_remaining_request_time() {
         let now = Instant::now();
 
-        assert_eq!(answer_bound(now + Duration::from_secs(60)), ANSWER_BOUND);
         assert_eq!(
-            answer_bound(now + Duration::from_millis(600)),
+            response_bound(now + Duration::from_secs(60)),
+            RESPONSE_BOUND
+        );
+        assert_eq!(
+            response_bound(now + Duration::from_millis(600)),
             Duration::from_millis(300)
         );
-        assert_eq!(answer_bound(now), Duration::ZERO);
+        assert_eq!(response_bound(now), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
@@ -674,7 +677,7 @@ mod tests {
 
         let decision = harness
             .port
-            .answer(1, identity(), HostRequestKind::Status, far_deadline())
+            .respond(1, identity(), HostRequestKind::Status, far_deadline())
             .await;
 
         assert!(matches!(
@@ -700,7 +703,7 @@ mod tests {
             ));
 
         assert_eq!(
-            port.answer(1, identity(), HostRequestKind::Status, far_deadline())
+            port.respond(1, identity(), HostRequestKind::Status, far_deadline())
                 .await,
             deferred(HostDeferral::Busy)
         );
@@ -708,7 +711,7 @@ mod tests {
         drop(harness.status);
 
         assert_eq!(
-            port.answer(1, identity(), HostRequestKind::Status, far_deadline())
+            port.respond(1, identity(), HostRequestKind::Status, far_deadline())
                 .await,
             refused(HostRefusal::ShuttingDown)
         );
@@ -726,7 +729,7 @@ mod tests {
             assert_eq!(
                 harness
                     .port
-                    .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                    .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                     .await,
                 HostDecision::Accepted
             );
@@ -741,7 +744,7 @@ mod tests {
         assert_eq!(
             requests.len(),
             1,
-            "the repeats were answered from the cache"
+            "the repeats were returned from the cache"
         );
         assert_eq!(
             requests[0],
@@ -765,7 +768,7 @@ mod tests {
 
         harness
             .port
-            .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+            .respond(1, identity(), HostRequestKind::Drain, far_deadline())
             .await;
         drop(harness.control.take());
         drop(harness.port);
@@ -792,11 +795,11 @@ mod tests {
         assert_eq!(
             harness
                 .port
-                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                 .await,
             deferred(HostDeferral::TimedOut)
         );
-        assert_eq!(started.elapsed(), ANSWER_BOUND);
+        assert_eq!(started.elapsed(), RESPONSE_BOUND);
         assert!(
             matches!(
                 harness.commands.try_recv(),
@@ -813,7 +816,7 @@ mod tests {
         assert_eq!(
             harness
                 .port
-                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                 .await,
             HostDecision::Accepted,
             "the timeout was not cached"
@@ -821,7 +824,7 @@ mod tests {
         assert_eq!(
             harness
                 .port
-                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                 .await,
             HostDecision::Accepted
         );
@@ -832,7 +835,7 @@ mod tests {
         assert_eq!(
             supervisor.await.expect("supervisor task").len(),
             1,
-            "the accepted answer is now remembered"
+            "the accepted response is now remembered"
         );
     }
 
@@ -857,7 +860,7 @@ mod tests {
             assert_eq!(
                 harness
                     .port
-                    .answer(1, identity(), request, far_deadline())
+                    .respond(1, identity(), request, far_deadline())
                     .await,
                 deferred(HostDeferral::Busy),
                 "{request:?}"
@@ -878,7 +881,7 @@ mod tests {
         assert_eq!(
             harness
                 .port
-                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                 .await,
             HostDecision::Accepted,
             "a busy deferral was not cached"
@@ -911,14 +914,14 @@ mod tests {
         assert_eq!(
             harness
                 .port
-                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                 .await,
             refused(HostRefusal::ShuttingDown)
         );
         assert_eq!(
             harness
                 .port
-                .answer(
+                .respond(
                     1,
                     identity(),
                     HostRequestKind::RecycleWorker,
@@ -934,7 +937,7 @@ mod tests {
         let mut harness = harness(2, GRACE);
         let port = harness.port.clone();
         let asked = tokio::spawn(async move {
-            port.answer(
+            port.respond(
                 5,
                 identity(),
                 HostRequestKind::RecycleWorker,
@@ -953,7 +956,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(1), harness.commands.recv())
                 .await
                 .is_ok_and(|command| command.is_none()),
-            "the port waiting for its answer kept a strong sender alive"
+            "the port waiting for its response kept a strong sender alive"
         );
 
         result.send(HostDecision::Accepted).expect("waiting port");
@@ -962,11 +965,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_recycle_carries_the_leases_own_identity_and_returns_the_reducers_answer() {
+    async fn a_recycle_carries_the_leases_own_identity_and_returns_the_reducers_response() {
         let mut harness = harness(2, GRACE);
         let port = harness.port.clone();
         let asked = tokio::spawn(async move {
-            port.answer(
+            port.respond(
                 5,
                 identity(),
                 HostRequestKind::RecycleWorker,
@@ -997,14 +1000,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_recycle_the_reducer_never_answers_is_deferred_and_one_that_is_dropped_is_refused() {
+    async fn a_recycle_the_reducer_never_responds_is_deferred_and_one_that_is_dropped_is_refused() {
         let mut harness = harness(2, GRACE);
         let started = Instant::now();
 
         assert_eq!(
             harness
                 .port
-                .answer(
+                .respond(
                     1,
                     identity(),
                     HostRequestKind::RecycleWorker,
@@ -1013,7 +1016,7 @@ mod tests {
                 .await,
             deferred(HostDeferral::TimedOut)
         );
-        assert_eq!(started.elapsed(), ANSWER_BOUND);
+        assert_eq!(started.elapsed(), RESPONSE_BOUND);
 
         let Some(ControlCommand::RecycleWorker { result, .. }) = harness.commands.recv().await
         else {
@@ -1024,7 +1027,7 @@ mod tests {
 
         let port = harness.port.clone();
         let asked = tokio::spawn(async move {
-            port.answer(
+            port.respond(
                 1,
                 identity(),
                 HostRequestKind::RecycleWorker,
@@ -1062,7 +1065,7 @@ mod tests {
             assert_eq!(
                 harness
                     .port
-                    .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                    .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                     .await,
                 expected,
                 "{phase:?}"
@@ -1080,7 +1083,7 @@ mod tests {
         let mut harness = harness(2, GRACE);
         let port = harness.port.clone();
         let asked = tokio::spawn(async move {
-            port.answer(
+            port.respond(
                 1,
                 identity(),
                 HostRequestKind::Drain,
@@ -1107,7 +1110,7 @@ mod tests {
         let mut harness = self::harness(2, GRACE);
         let port = harness.port.clone();
         let asked = tokio::spawn(async move {
-            port.answer(
+            port.respond(
                 1,
                 identity(),
                 HostRequestKind::Drain,
@@ -1146,7 +1149,7 @@ mod tests {
         assert_eq!(
             harness
                 .port
-                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                 .await,
             HostDecision::Accepted
         );
@@ -1161,7 +1164,7 @@ mod tests {
         responder.await.expect("supervisor task");
     }
 
-    /// A drain that finds the host already shutting down is answered from the
+    /// A drain that finds the host already shutting down receives a response from the
     /// published phase. No command is sent, so the operator's reason and
     /// deadlines are untouched and the listener is not stopped a second time.
     #[tokio::test(start_paused = true)]
@@ -1181,7 +1184,7 @@ mod tests {
         assert_eq!(
             harness
                 .port
-                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                 .await,
             HostDecision::Accepted
         );
@@ -1212,7 +1215,7 @@ mod tests {
             assert_eq!(
                 harness
                     .port
-                    .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                    .respond(1, identity(), HostRequestKind::Drain, far_deadline())
                     .await,
                 refused(HostRefusal::ShuttingDown),
                 "{phase:?}"

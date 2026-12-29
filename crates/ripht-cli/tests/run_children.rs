@@ -4,7 +4,7 @@
 //!
 //! Each test builds a Composer-free application in a temporary directory: a
 //! `composer.json` of `{}` and a hand-written `vendor/autoload.php` whose fake
-//! `TestChild\Entry` answers one init frame. The floor exists on Linux
+//! `TestChild\Entry` responds to one init frame. The floor exists on Linux
 //! and macOS only.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]

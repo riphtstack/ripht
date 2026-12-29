@@ -17,7 +17,7 @@ use tempfile::TempDir;
 const DEADLINE: Duration = Duration::from_secs(60);
 const ENTRY: &str = "App\\Task::run";
 
-/// Its child waits for one message and answers with its application's directory.
+/// Its child waits for one message and responds with its application's directory.
 const AUTOLOAD: &str = r#"<?php
 namespace App;
 final class Task
@@ -296,7 +296,7 @@ fn get_json(address: &str) -> Value {
     let mut response = String::new();
     stream
         .read_to_string(&mut response)
-        .expect("the server answers");
+        .expect("the server responds");
     let (_, body) = response
         .split_once("\r\n\r\n")
         .unwrap_or_else(|| panic!("no response body: {response}"));

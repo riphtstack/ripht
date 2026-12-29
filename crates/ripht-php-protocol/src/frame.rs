@@ -91,9 +91,9 @@
 //! # Mid-request host requests and host calls
 //!
 //! While PHP is blocked inside a native Rust function, the worker may send a
-//! [`WorkerResponseFrame::HostRequest`] (answered by
+//! [`WorkerResponseFrame::HostRequest`] (responded to by
 //! [`WorkerInputFrame::HostReply`]) or a [`WorkerResponseFrame::HostCall`]
-//! (answered by [`WorkerInputFrame::HostCallReply`]). Both sit outside the
+//! (responded to by [`WorkerInputFrame::HostCallReply`]). Both sit outside the
 //! HTTP response state machine: they may appear between any two response
 //! frames before `RequestDone` and do not advance response ordering.
 //!
@@ -202,7 +202,7 @@ pub const WORKER_TEMPLATE_ENV: &str = "RIPHT_WORKER_TEMPLATE";
 /// Name of the Windows event a worker sets when the console it shares with its
 /// host, the process `host`, starts closing.
 ///
-/// Windows tells one process on a console at a time that it's closing, and
+/// Windows tells one process on a console at a time that it is closing, and
 /// waits for that process to end before it tells the next.
 #[must_use]
 pub fn console_closing_event(host: u32) -> String {
@@ -775,32 +775,32 @@ pub enum WorkerInputFrame<T> {
         /// Action applied to the request-scoped execution control.
         action: WorkerControlAction,
     },
-    /// Answers one worker-initiated host request.
+    /// Responds to one worker-initiated host request.
     ///
     /// Addressed to the request whose native function asked. `call_id` echoes
-    /// the [`WorkerResponseFrame::HostRequest`] being answered, so a reply that
-    /// arrives after its call has ended cannot be taken for the answer to a
-    /// later one.
+    /// the [`WorkerResponseFrame::HostRequest`] being responded to, so a reply
+    /// that arrives after its call has ended cannot be taken as the response to
+    /// a later one.
     HostReply {
         /// Request whose native function asked.
         request_id: u64,
         /// Worker generation the reply is addressed to.
         identity: WorkerIdentity,
-        /// The `call_id` of the host request being answered.
+        /// The `call_id` of the host request being responded to.
         call_id: u64,
         /// The host's decision.
         decision: HostDecision,
     },
-    /// Answers one worker-initiated host call.
+    /// Responds to one worker-initiated host call.
     ///
     /// Addressed like [`HostReply`](Self::HostReply), and echoing the
-    /// `call_id` of the [`WorkerResponseFrame::HostCall`] being answered.
+    /// `call_id` of the [`WorkerResponseFrame::HostCall`] being responded to.
     HostCallReply {
         /// Request whose native function called.
         request_id: u64,
         /// Worker generation the reply is addressed to.
         identity: WorkerIdentity,
-        /// The `call_id` of the host call being answered.
+        /// The `call_id` of the host call being responded to.
         call_id: u64,
         /// How the call ended.
         result: HostCallResult,
@@ -863,7 +863,7 @@ impl<T> WorkerInputFrame<T> {
         }
     }
 
-    /// Creates a reply frame answering one host request.
+    /// Creates a reply frame responding to one host request.
     pub fn host_reply(
         request_id: u64,
         identity: WorkerIdentity,
@@ -878,7 +878,7 @@ impl<T> WorkerInputFrame<T> {
         }
     }
 
-    /// Creates a reply frame answering one host call.
+    /// Creates a reply frame responding to one host call.
     pub fn host_call_reply(
         request_id: u64,
         identity: WorkerIdentity,
@@ -1068,7 +1068,7 @@ impl WorkerExecutionReport {
         }
     }
 
-    /// Creates the report for a request answered without running PHP.
+    /// Creates the report for a request that returned a response without running PHP.
     ///
     /// `aborted` stays false: the response was delivered in full, PHP simply
     /// never produced it. Marking it aborted would tell a host the client got
@@ -1256,7 +1256,7 @@ pub enum WorkerResponseFrame {
         identity: WorkerIdentity,
     },
     /// A router declined the request before any response began: the host
-    /// answers it itself (php's development server serves the file). Ends
+    /// responds itself (php's development server serves the file). Ends
     /// response delivery like [`ResponseEnd`](Self::ResponseEnd).
     RouterDeclined {
         /// Request owning the response.
@@ -1278,7 +1278,7 @@ pub enum WorkerResponseFrame {
     ///
     /// Not part of the response lifecycle: it may fall between any two response
     /// frames of its request before `RequestDone` and does not advance the
-    /// sequence. The host answers with one [`WorkerInputFrame::HostReply`].
+    /// sequence. The host responds with one [`WorkerInputFrame::HostReply`].
     HostRequest {
         /// Request whose native function is asking.
         request_id: u64,
@@ -1300,7 +1300,7 @@ pub enum WorkerResponseFrame {
     /// native function that is blocked inside the request.
     ///
     /// Outside the response lifecycle, as [`HostRequest`](Self::HostRequest)
-    /// is. The host answers with one [`WorkerInputFrame::HostCallReply`].
+    /// is. The host responds with one [`WorkerInputFrame::HostCallReply`].
     HostCall {
         /// Request whose native function is calling.
         request_id: u64,

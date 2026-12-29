@@ -9,7 +9,7 @@ use crate::records::{
 /// A JSON command accepted by [`JsonSourceAdapter`](crate::JsonSourceAdapter).
 ///
 /// Serializes with an `"op"` tag in `snake_case` (for example, `{"op": "parse_source", ...}` or
-/// `{"op": "query_declarations", ...}`). A field that isn't listed here is refused with an error
+/// `{"op": "query_declarations", ...}`). A field that is not listed here is refused with an error
 /// that names it and lists the ones that exist.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]

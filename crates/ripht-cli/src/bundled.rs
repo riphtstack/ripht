@@ -227,7 +227,7 @@ pub(crate) fn verify(
             Problem::reported(
                 CliProblemCode::BundledPhpFailed,
                 format!(
-                    "Ripht couldn't verify the PHP build at '{}'. {reinstall}",
+                    "Ripht could not verify the PHP build at '{}'. {reinstall}",
                     php_path(runtime).display()
                 ),
             )
@@ -268,7 +268,7 @@ fn path_exists(path: &Path) -> Result<bool, Box<Problem>> {
 fn failure(error: &dyn std::error::Error) -> Box<Problem> {
     Problem::with_debug(
         CliProblemCode::BundledPhpFailed,
-        "Ripht couldn't set up the PHP build that came with it.",
+        "Ripht could not set up the PHP build that came with it.",
         error,
     )
 }

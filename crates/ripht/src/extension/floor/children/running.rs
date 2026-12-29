@@ -784,7 +784,7 @@ mod tests {
     }
 
     /// After a reap the pid may belong to another process, so a kill naming it
-    /// sends nothing: the record answers before any syscall.
+    /// sends nothing: the record returns before any syscall.
     #[test]
     fn a_kill_after_the_reap_sends_nothing() {
         let _globals = test_globals();

@@ -112,7 +112,7 @@ pub enum SourceError {
         root: PathBuf,
     },
 
-    /// The project root could not be opened or listed. A directory or file below it that can't be
+    /// The project root could not be opened or listed. A directory or file below it that cannot be
     /// read is listed in `ProjectIndex::errors()` instead.
     #[error("{operation} {}: {source}", path.display())]
     Io {

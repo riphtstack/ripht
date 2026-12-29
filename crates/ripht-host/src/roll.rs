@@ -71,7 +71,7 @@ impl RollRequest {
     /// its handshake. Whenever two or more workers can serve, the roll always
     /// keeps at least one serving worker in service regardless of this value.
     /// On a single-worker server, incoming requests queue while that worker
-    /// restarts (answering `503` if the queue fills).
+    /// restarts (returning `503` if the queue fills).
     pub fn max_unavailable(mut self, workers: NonZeroU32) -> Self {
         self.max_unavailable = workers;
         self
@@ -129,7 +129,7 @@ pub enum RollError {
         /// callers receive its message in [`RuntimeError::WorkerStartupFailed`].
         source: RuntimeError,
     },
-    /// The host supervisor closed before answering the roll request.
+    /// The host supervisor closed before responding to the roll request.
     Runtime(RuntimeError),
 }
 

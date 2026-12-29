@@ -172,18 +172,18 @@ impl Extension for Mounting {
     }
 }
 
-/// Answers one host call.
-struct Answering;
+/// Responds to one host call.
+struct Responding;
 
-impl Extension for Answering {
+impl Extension for Responding {
     fn descriptor(&self) -> ExtensionDescriptor {
-        ExtensionDescriptor::new(extension_name("answering"), ONE).declares(Capability::HostCall)
+        ExtensionDescriptor::new(extension_name("responding"), ONE).declares(Capability::HostCall)
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         registry
             .host_calls()?
-            .register("answer", |call| async move { Ok(call.payload().clone()) })
+            .register("respond", |call| async move { Ok(call.payload().clone()) })
     }
 }
 
@@ -302,8 +302,8 @@ async fn logs_no_php_message_the_development_server_prints() -> Result<(), Box<d
 async fn refuses_routes_and_host_calls_on_the_development_server(
     fixture: &Fixture,
 ) -> Result<(), Box<dyn Error>> {
-    let answering = ExtensionSet::new().add(Answering).build()?;
-    for (registered, refused) in [(hello_extensions()?, "hello"), (answering, "answering")] {
+    let responding = ExtensionSet::new().add(Responding).build()?;
+    for (registered, refused) in [(hello_extensions()?, "hello"), (responding, "responding")] {
         let server = DevelopmentServer::new(
             loopback(),
             &fixture.application_root,
@@ -602,7 +602,7 @@ fn expect_reply(what: &str, reply: &[u8], body: &str) -> Result<(), Box<dyn Erro
     }
 
     Err(format!(
-        "{what} did not answer 200 with {body:?}: {}",
+        "{what} did not return 200 with {body:?}: {}",
         String::from_utf8_lossy(reply)
     )
     .into())

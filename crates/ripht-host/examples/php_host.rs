@@ -8,7 +8,7 @@
 //! reachable as a file. Beside them sits one classic single-file endpoint, the
 //! classic shape the same host also serves.
 //!
-//! Static files never reach PHP; the host answers them in-process, before
+//! Static files never reach PHP; the host serves them in-process, before
 //! reserving a worker.
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:

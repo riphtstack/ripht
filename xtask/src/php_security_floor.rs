@@ -33,7 +33,7 @@ pub(crate) struct PhpSecurityFloor {
     /// Raise the floor, every pin and each tracked file that names them.
     #[arg(long, conflicts_with = "check")]
     update: bool,
-    /// Read php.net's answers from a JSON file keyed by branch, not from php.net.
+    /// Read php.net's responses from a JSON file keyed by branch, not from php.net.
     #[arg(long, value_name = "FILE")]
     releases: Option<PathBuf>,
 }
@@ -112,11 +112,11 @@ fn pending_raises(
     let mut raises = BTreeMap::new();
     for (branch, floor) in PHP_SECURITY_FLOOR {
         let floor = PhpRelease::parse(floor).expect("floor release");
-        let answer = announcement(branch, releases)?;
-        let Some(latest) = announced_release(&answer, branch) else {
+        let response = announcement(branch, releases)?;
+        let Some(latest) = announced_release(&response, branch) else {
             if floor.is_general_availability() {
                 return Err(io::Error::other(format!(
-                    "php.net's answer names no release of PHP {branch}"
+                    "php.net's response names no release of PHP {branch}"
                 ))
                 .into());
             }
@@ -135,7 +135,7 @@ fn pending_raises(
                 .filter_map(|id| PhpRelease::parse(&format!("{branch}.{}", id % 100))),
         );
 
-        let checksum = announced_checksum(&answer, latest).ok_or_else(|| {
+        let checksum = announced_checksum(&response, latest).ok_or_else(|| {
             io::Error::other(format!(
                 "php.net announces no sha256 for php-{latest}.tar.gz"
             ))
@@ -268,19 +268,19 @@ fn latest_release(branch: &str, releases: Option<&Path>) -> DynResult<PhpRelease
         .ok_or_else(|| io::Error::other(format!("no php-{branch}.* release tag")).into())
 }
 
-/// php.net's answer about `branch`, or the one the `releases` file holds.
+/// php.net's response about `branch`, or the one the `releases` file holds.
 fn announcement(branch: &str, releases: Option<&Path>) -> DynResult<String> {
     let Some(file) = releases else {
         return fetch(&format!("{RELEASES_URL}{branch}"));
     };
-    let answers: serde_json::Value = serde_json::from_str(&fs::read_to_string(file)?)?;
-    let answer = answers.get(branch).ok_or_else(|| {
+    let responses: serde_json::Value = serde_json::from_str(&fs::read_to_string(file)?)?;
+    let response = responses.get(branch).ok_or_else(|| {
         io::Error::other(format!(
-            "{} holds no answer about PHP {branch}",
+            "{} holds no response about PHP {branch}",
             file.display()
         ))
     })?;
-    Ok(answer.to_string())
+    Ok(response.to_string())
 }
 
 fn fetch(url: &str) -> DynResult<String> {
@@ -297,7 +297,7 @@ fn fetch(url: &str) -> DynResult<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// The general release of `branch` that php.net's answer names.
+/// The general release of `branch` that php.net's response names.
 fn announced_release(json: &str, branch: &str) -> Option<PhpRelease> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     PhpRelease::parse(value.get("version")?.as_str()?)
@@ -381,8 +381,8 @@ mod tests {
         PhpRelease::parse(version).unwrap()
     }
 
-    /// php.net's answer about a branch whose newest release is `version`.
-    fn answer(version: &str, sha256: &str) -> String {
+    /// php.net's response about a branch whose newest release is `version`.
+    fn response(version: &str, sha256: &str) -> String {
         format!(
             r#"{{"version":"{version}","source":[{{"filename":"php-{version}.tar.bz2","sha256":"0"}},{{"filename":"php-{version}.tar.gz","sha256":"{sha256}"}}]}}"#
         )
@@ -505,16 +505,16 @@ f\trefs/tags/php-8.6.0-dev
         let sum = "b".repeat(64);
 
         assert_eq!(
-            announced_checksum(&answer("8.5.3", &sum), release("8.5.3")),
+            announced_checksum(&response("8.5.3", &sum), release("8.5.3")),
             Some(sum.clone())
         );
         assert_eq!(
-            announced_checksum(&answer("8.5.3", &sum), release("8.5.4")),
+            announced_checksum(&response("8.5.3", &sum), release("8.5.4")),
             None
         );
         for malformed in ["", &sum[1..], &"z".repeat(64)] {
             assert_eq!(
-                announced_checksum(&answer("8.5.3", malformed), release("8.5.3")),
+                announced_checksum(&response("8.5.3", malformed), release("8.5.3")),
                 None,
                 "{malformed:?}"
             );
@@ -559,14 +559,14 @@ f\trefs/tags/php-8.6.0-dev
         release(&format!("8.5.{}", floor.version_id() % 100 + patches))
     }
 
-    /// A file of php.net's answers, where only PHP 8.5's differs from the floor.
-    fn answers(root: &Path, php_8_5: &str) -> PathBuf {
-        let answers = PHP_SECURITY_FLOOR.map(|(branch, floor)| match branch {
+    /// A file of php.net's responses, where only PHP 8.5's differs from the floor.
+    fn responses(root: &Path, php_8_5: &str) -> PathBuf {
+        let responses = PHP_SECURITY_FLOOR.map(|(branch, floor)| match branch {
             "8.5" => format!(r#""8.5":{php_8_5}"#),
-            _ => format!(r#""{branch}":{}"#, answer(floor, &"a".repeat(64))),
+            _ => format!(r#""{branch}":{}"#, response(floor, &"a".repeat(64))),
         });
         let file = root.join("releases.json");
-        fs::write(&file, format!("{{{}}}", answers.join(","))).unwrap();
+        fs::write(&file, format!("{{{}}}", responses.join(","))).unwrap();
         file
     }
 
@@ -619,7 +619,7 @@ f\trefs/tags/php-8.6.0-dev
         let (old_sum, new_sum) = ("a".repeat(64), "b".repeat(64));
         let workspace = workspace(floor);
         let root = workspace.path();
-        let releases = answers(root, &answer(&next.to_string(), &new_sum));
+        let releases = responses(root, &response(&next.to_string(), &new_sum));
 
         update(root, Some(&releases)).unwrap();
 
@@ -642,9 +642,9 @@ f\trefs/tags/php-8.6.0-dev
     fn a_release_the_raised_floor_refuses_is_raised_too() {
         let workspace = workspace(after_floor(0));
         let (skipped, latest) = (after_floor(1), after_floor(2));
-        let releases = answers(
+        let releases = responses(
             workspace.path(),
-            &answer(&latest.to_string(), &"b".repeat(64)),
+            &response(&latest.to_string(), &"b".repeat(64)),
         );
 
         let raises = pending_raises(workspace.path(), Some(&releases)).unwrap();
@@ -654,13 +654,13 @@ f\trefs/tags/php-8.6.0-dev
     }
 
     #[test]
-    fn an_update_refuses_an_answer_it_cannot_use() {
+    fn an_update_refuses_a_response_it_cannot_use() {
         let workspace = workspace(after_floor(0));
         for unusable in [
             r#"{"error":"Unknown version"}"#.to_string(),
-            answer(&after_floor(1).to_string(), ""),
+            response(&after_floor(1).to_string(), ""),
         ] {
-            let releases = answers(workspace.path(), &unusable);
+            let releases = responses(workspace.path(), &unusable);
             let error = update(workspace.path(), Some(&releases)).unwrap_err();
             assert!(error.to_string().contains("8.5"), "{unusable}: {error}");
         }

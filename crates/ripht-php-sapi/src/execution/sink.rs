@@ -123,7 +123,7 @@ pub trait ResponseSink {
     /// Called right after a [`ScriptRouter`](crate::ScriptRouter) returns
     /// `false` with [`runs_script_on_decline`](crate::ScriptRouter::runs_script_on_decline) disabled.
     ///
-    /// Signals that the host should answer the request itself (for example by
+    /// Signals that the host should respond to the request itself (for example by
     /// serving a static file) rather than sending whatever the router emitted.
     /// Runs before [`finish`](Self::finish); defaults to a no-op.
     fn decline(&mut self) {}

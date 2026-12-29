@@ -122,7 +122,7 @@ fn reports_a_missing_or_unstartable_executable() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(stderr.contains("couldn't find spc"), "{stderr}");
+    assert!(stderr.contains("could not find spc"), "{stderr}");
     assert!(stderr.contains("Install static-php-cli 3.x"), "{stderr}");
     assert!(!root.path().join("home").exists());
 
@@ -143,7 +143,7 @@ fn reports_a_missing_or_unstartable_executable() {
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr.contains("couldn't start spc"), "{stderr}");
+    assert!(stderr.contains("could not start spc"), "{stderr}");
     assert!(stderr.contains("missing"), "{stderr}");
 }
 

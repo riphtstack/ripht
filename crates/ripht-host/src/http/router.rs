@@ -8,9 +8,9 @@ use super::*;
 /// `Content-Length` header once PHP finishes (or calls `fastcgi_finish_request()`).
 /// Responses with `Content-Type: text/event-stream` stream chunks as PHP
 /// calls `flush()`, and can be handed off to [`StreamHub`] when
-/// [`HostRouterConfig::held_streams`] is enabled. `HEAD` on an event stream is
-/// answered as soon as PHP has sent its headers, and the script stops as if its
-/// client had left. An ordinary page answers `HEAD` when it would answer `GET`.
+/// [`HostRouterConfig::held_streams`] is enabled. `HEAD` on an event stream
+/// receives its response as soon as PHP has sent its headers, and the script stops as if its
+/// client had left. An ordinary page responds to `HEAD` when it would respond to `GET`.
 ///
 /// Pool and routing errors map to clean HTTP status codes: full queue or
 /// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
@@ -456,7 +456,7 @@ pub fn php_log_time() -> String {
             let now = libc::time(std::ptr::null_mut());
             let mut local = std::mem::MaybeUninit::<libc::tm>::zeroed();
             if libc::localtime_r(&now, local.as_mut_ptr()).is_null() {
-                return "unknown time, can't be fetched".to_string();
+                return "unknown time, cannot be fetched".to_string();
             }
             let mut buffer = [0u8; 64];
             let written = libc::strftime(
@@ -481,7 +481,7 @@ pub fn php_log_time() -> String {
         // SAFETY: `_ctime64_s` reads `now` and writes at most `buffer.len()`
         // bytes, NUL included, into `buffer`.
         if unsafe { _ctime64_s(buffer.as_mut_ptr().cast(), buffer.len(), &now) } != 0 {
-            return "unknown time, can't be fetched".to_string();
+            return "unknown time, cannot be fetched".to_string();
         }
         std::ffi::CStr::from_bytes_until_nul(&buffer)
             .unwrap_or_default()
@@ -503,7 +503,7 @@ pub(super) struct ProjectedHead {
 enum BufferedResponseError {
     Projection(RuntimeError),
     Aborted(WorkerAbortReason),
-    /// The worker stopped before the end of its answer.
+    /// The worker stopped before the end of its response.
     Unfinished,
 }
 
@@ -690,7 +690,7 @@ where
             WorkerResponseFrame::ResponseAbort { reason, .. } => {
                 return Err(BufferedResponseError::Aborted(reason));
             }
-            // The worker transport answers a `HostRequest` or a `HostCall` and never forwards
+            // The worker transport handles a `HostRequest` or a `HostCall` and never forwards
             // it, and `emit` above refuses one that arrives anyway; the arm
             // keeps the match exhaustive and fails the response like any other
             // out-of-sequence frame.
@@ -710,7 +710,7 @@ where
 
 /// The channel `head` grants a hold on, or `None` when it grants none.
 ///
-/// Logs a grant it refuses for its headers; a status that can't hold is refused
+/// Logs a grant it refuses for its headers; a status that cannot hold is refused
 /// silently.
 pub(super) fn granted_channel(head: &ProjectedHead) -> Option<String> {
     let refused = |reason: &str| {
@@ -750,7 +750,7 @@ pub(super) fn granted_channel(head: &ProjectedHead) -> Option<String> {
     channel.map(str::to_owned)
 }
 
-/// The answer to a grant past `max_streams`, in place of PHP's response.
+/// The response to a grant past `max_streams`, in place of PHP's response.
 fn held_stream_refused_response() -> Response {
     let mut response = text_response(StatusCode::SERVICE_UNAVAILABLE, "too many held streams\n");
 
@@ -942,7 +942,7 @@ pub(super) fn project_response_head(
                 target: "ripht::server",
                 event = "response.header_dropped",
                 header = %name,
-                "PHP response header isn't sent; the server manages the connection",
+                "PHP response header is not sent; the server manages the connection",
             );
             continue;
         }
@@ -1006,7 +1006,7 @@ fn response_from_head(head: ProjectedHead, body: Body) -> Response {
     response
 }
 
-/// Answers for a worker that gave its answer up.
+/// Returns a response for a worker that aborted delivery.
 fn aborted_response(reason: WorkerAbortReason) -> Response {
     runtime_error_response(match reason {
         WorkerAbortReason::DeadlineExceeded => RuntimeError::RequestTimeout,
@@ -1017,7 +1017,7 @@ fn aborted_response(reason: WorkerAbortReason) -> Response {
     })
 }
 
-/// Answers for a worker whose frames ended too early, with why it stopped.
+/// Returns a response for a worker whose frames ended too early, with why it stopped.
 async fn unfinished_response<Request, A>(dispatch: OwnedDispatch<Request, A>) -> Response
 where
     A: RuntimeAdapter<Request>,
