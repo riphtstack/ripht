@@ -298,13 +298,6 @@ impl PhpTrace {
         }
     }
 
-    /// The trace with its functions' argument and return types.
-    #[must_use]
-    pub fn with_types(mut self, types: Vec<TraceFunctionTypes>) -> Self {
-        self.types = types;
-        self
-    }
-
     /// The name of a node, or `"<unknown>"` if its index is out of range.
     #[must_use]
     pub fn name_of(&self, node: &PhpTraceNode) -> &str {
