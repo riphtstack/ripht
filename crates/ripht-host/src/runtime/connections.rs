@@ -419,8 +419,9 @@ impl ConnectionService {
     }
 }
 
-/// Reads on for [`LINGER`], or until the client closes the connection or has
-/// been silent for [`LAST_BYTES`] since its last answer ended at `answered_at`.
+/// Shuts `returned` down and reads on for [`LINGER`], or until the client closes
+/// the connection or has been silent for [`LAST_BYTES`] since its last answer
+/// ended at `answered_at`.
 ///
 /// A client sends HTTP/2 frames while it reads. A closed socket answers them with
 /// a reset, and the system drops what it has not sent of the last answer.
@@ -428,20 +429,28 @@ async fn linger<S>(returned: Returned<S>, answered_at: Instant)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut stream = returned.stream;
+    let (mut reader, mut writer) = tokio::io::split(returned.stream);
     let mut heard_at = returned.heard_at.max(answered_at);
     let mut discarded = vec![0; 4096];
-
-    let _ = tokio::time::timeout(LINGER, async {
-        let _ = stream.shutdown().await;
-
+    let silence = async {
         while let Ok(Ok(1..)) =
-            tokio::time::timeout_at(heard_at + LAST_BYTES, stream.read(&mut discarded)).await
+            tokio::time::timeout_at(heard_at + LAST_BYTES, reader.read(&mut discarded)).await
         {
             heard_at = Instant::now();
         }
-    })
-    .await;
+    };
+    // Over TLS this waits until the client has taken what is still to be sent.
+    let shutdown = async {
+        let _ = writer.shutdown().await;
+        std::future::pending::<()>().await
+    };
+
+    tokio::select! {
+        biased;
+        () = shutdown => {}
+        () = silence => {}
+        () = tokio::time::sleep(LINGER) => {}
+    }
 }
 
 fn is_event_stream(headers: &HeaderMap) -> bool {
@@ -465,6 +474,8 @@ fn is_out_of_files(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::BufWriter;
+
     use super::*;
 
     fn connections() -> Connections {
@@ -544,6 +555,50 @@ mod tests {
             assert!(
                 (lingers..=lingers + Duration::from_millis(1)).contains(&lingered),
                 "{client:?} {answered:?} after its answer: {lingered:?}"
+            );
+        }
+    }
+
+    /// As TLS does, the stream sends what it still holds before it shuts down.
+    #[tokio::test(start_paused = true)]
+    async fn a_lingering_connection_sends_its_end_only_to_a_client_that_is_heard() {
+        const ANSWER: [u8; 100] = [b'x'; 100];
+        const READS_AFTER: Duration = Duration::from_secs(8);
+
+        for sends in [false, true] {
+            let (stream, mut client) = tokio::io::duplex(64);
+            let mut stream = BufWriter::new(stream);
+            let ended_at = Instant::now();
+
+            stream.write_all(&ANSWER).await.expect("buffered");
+
+            let lingering = tokio::spawn(linger(
+                Returned {
+                    stream,
+                    heard_at: ended_at,
+                },
+                ended_at,
+            ));
+
+            while sends && ended_at.elapsed() < READS_AFTER {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                client.write_all(b"frame").await.expect("frame");
+            }
+            if sends {
+                let mut received = Vec::new();
+
+                client.read_to_end(&mut received).await.expect("answer");
+                assert_eq!(received, ANSWER);
+                drop(client);
+            }
+            lingering.await.expect("connection");
+
+            let lingered = ended_at.elapsed();
+            let expected = if sends { READS_AFTER } else { LAST_BYTES };
+
+            assert!(
+                (expected..=expected + Duration::from_millis(1)).contains(&lingered),
+                "{lingered:?}"
             );
         }
     }

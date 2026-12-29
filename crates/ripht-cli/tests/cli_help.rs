@@ -112,7 +112,11 @@ fn usage_explains_typos_and_bad_values_without_debug() {
         ),
         (
             &["--config", "doctor", "serve", "--workers", "abc"][..],
-            &["'abc'", "invalid digit", "next: ripht serve --help"][..],
+            &[
+                "'abc'",
+                "a whole number, 1 or higher",
+                "next: ripht serve --help",
+            ][..],
         ),
         (
             &["serve", "--log-format", "xml"][..],
@@ -132,7 +136,26 @@ fn usage_explains_typos_and_bad_values_without_debug() {
         ),
         (
             &["serve", "--max-connections", "0"][..],
-            &["'0'", "--max-connections"][..],
+            &["'0'", "--max-connections", "a whole number, 1 or higher"][..],
+        ),
+        (
+            &["serve", "--request-body-limit", "1G"][..],
+            &[
+                "`--request-body-limit` must be 128M or less, not '1G'.",
+                "next: ripht serve --help",
+            ][..],
+        ),
+        (
+            &["serve", "--response-buffer-limit", "134217729"][..],
+            &["`--response-buffer-limit` must be 128M or less, not '134217729'."][..],
+        ),
+        (
+            &["serve", "--workers", "4294967296"][..],
+            &["`--workers` must be 4294967295 or less, not '4294967296'."][..],
+        ),
+        (
+            &["serve", "--write-timeout", "1000001h"][..],
+            &["`--write-timeout` must be 1000000h or less, not '1000001h'."][..],
         ),
         (
             &["serve", "--trusted-proxy", "10.0.0.0/33"][..],

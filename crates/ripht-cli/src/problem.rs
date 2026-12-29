@@ -24,7 +24,7 @@ use ripht::advanced::build::{
     BuildPublicationStoreError, BuildStoreError, LINK_PLAN_SCHEMA_VERSION,
 };
 use ripht::advanced::execution::php_path;
-use ripht::config::{ConfigError, ConfigKey, ConfigSource};
+use ripht::config::{ConfigError, ConfigKey, ConfigSource, ValueError};
 
 use crate::Cli;
 
@@ -579,6 +579,10 @@ impl Problem {
 
         let mut problem = Self::reported(CliProblemCode::UsageInvalid, what);
         problem.why = (!why.is_empty()).then_some(why);
+        if let Some(what) = too_large(error) {
+            problem.what = what.into();
+            problem.why = None;
+        }
         problem.next = Some(NextCommand::help(arguments));
         problem.debug_detail = Some(error.render().to_string());
         problem
@@ -902,6 +906,21 @@ impl fmt::Display for Problem {
 }
 
 impl Error for Problem {}
+
+/// What is wrong with a flag's value that is over the flag's maximum.
+fn too_large(error: &clap::Error) -> Option<String> {
+    let maximum @ ValueError::TooLarge(_) = error.source()?.downcast_ref()? else {
+        return None;
+    };
+    let argument = error.get(ContextKind::InvalidArg)?.to_string();
+    let flag = argument.split(' ').next()?;
+    let value = error.get(ContextKind::InvalidValue)?.to_string();
+
+    Some(format!(
+        "`{flag}` must be {maximum}, not '{}'.",
+        value.escape_default()
+    ))
+}
 
 fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
     if let ConfigError::ReadFile {

@@ -38,7 +38,7 @@
 use std::error::Error;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -50,6 +50,9 @@ use ripht::ForwardedHeader;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::extension::exit_by_signal;
 use ripht::advanced::extension::{ChildBoot, EngineProcess, FingerprintSecret};
+use ripht::config::{
+    MAX_BODY_BYTES, ValueError, parse_count, parse_duration, parse_network, parse_size,
+};
 use serde::Serialize;
 
 mod app;
@@ -236,31 +239,31 @@ struct ServeArgs {
     #[arg(long)]
     address: Option<String>,
     /// Number of PHP worker processes.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, value_parser = worker_count)]
     workers: Option<u32>,
     /// Close a client connection without an active request after this duration (default: 75s).
-    #[arg(long, value_name = "DURATION", value_parser = duration, hide_short_help = true)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration, hide_short_help = true)]
     connection_idle_timeout: Option<Duration>,
     /// Close a client connection that reads no response bytes for this duration (default: 60s).
-    #[arg(long, value_name = "DURATION", value_parser = duration)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     write_timeout: Option<Duration>,
     /// Client connections open at once (default: 1024).
-    #[arg(long, value_name = "COUNT")]
+    #[arg(long, value_name = "COUNT", value_parser = connection_count)]
     max_connections: Option<NonZeroUsize>,
-    /// Largest request body (default: 128M).
-    #[arg(long, value_name = "SIZE", value_parser = size)]
+    /// Largest request body, at most 128M (default: 128M).
+    #[arg(long, value_name = "SIZE", value_parser = body_size)]
     request_body_limit: Option<NonZeroUsize>,
-    /// Bytes all request bodies share while they arrive (default: four times the limit).
-    #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
+    /// Bytes all request bodies share while they arrive; below the limit, it counts as the limit (default: four times the limit).
+    #[arg(long, value_name = "SIZE", value_parser = budget_size, hide_short_help = true)]
     request_body_budget: Option<NonZeroUsize>,
     /// Stop reading a request body that sends nothing for this duration (default: 60s).
-    #[arg(long, value_name = "DURATION", value_parser = duration, hide_short_help = true)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration, hide_short_help = true)]
     request_body_timeout: Option<Duration>,
-    /// Largest buffered response (default: 128M).
-    #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
+    /// Largest buffered response, at most 128M (default: 128M).
+    #[arg(long, value_name = "SIZE", value_parser = body_size, hide_short_help = true)]
     response_buffer_limit: Option<NonZeroUsize>,
-    /// Bytes all buffered responses share (default: four times the limit).
-    #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
+    /// Bytes all buffered responses share; below the limit, it counts as the limit (default: four times the limit).
+    #[arg(long, value_name = "SIZE", value_parser = budget_size, hide_short_help = true)]
     response_buffer_budget: Option<NonZeroUsize>,
     /// Address or network of a reverse proxy whose forwarded headers are trusted; repeat for more.
     #[arg(long = "trusted-proxy", value_name = "NETWORK", value_parser = network)]
@@ -327,20 +330,24 @@ fn php_ini_define(define: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), value.to_owned()))
 }
 
-fn duration(value: &str) -> Result<Duration, String> {
-    ripht::config::parse_duration(value)
-        .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| "a whole number above zero with ms, s, m, or h, such as 30s".to_owned())
+fn worker_count(value: &str) -> Result<u32, ValueError> {
+    parse_count(value, NonZeroU32::MAX).map(NonZeroU32::get)
 }
 
-fn size(value: &str) -> Result<NonZeroUsize, String> {
-    ripht::config::parse_size(value).ok_or_else(|| {
-        "a whole number of bytes above zero, or with K, M, or G, such as 128M".to_owned()
-    })
+fn connection_count(value: &str) -> Result<NonZeroUsize, ValueError> {
+    parse_count(value, NonZeroUsize::MAX)
+}
+
+fn body_size(value: &str) -> Result<NonZeroUsize, ValueError> {
+    parse_size(value, MAX_BODY_BYTES)
+}
+
+fn budget_size(value: &str) -> Result<NonZeroUsize, ValueError> {
+    parse_size(value, NonZeroUsize::MAX)
 }
 
 fn network(value: &str) -> Result<String, String> {
-    match ripht::config::parse_network(value) {
+    match parse_network(value) {
         Some(_) => Ok(value.to_owned()),
         None => Err("an IP address or network, such as 10.0.0.0/8".to_owned()),
     }

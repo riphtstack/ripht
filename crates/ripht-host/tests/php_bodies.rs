@@ -4,13 +4,13 @@
 //! The worker is this binary in `--worker` mode.
 
 use std::net::SocketAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest,
-    WorkerCommand, WorkerCount, project_request,
+    DynamicRequest, HostRouterConfig, MAX_BODY_BYTES, PhpRequestPayload, PhpResponseEvent,
+    PoolConfig, ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder,
+    ShutdownRequest, WorkerCommand, WorkerCount, project_request,
 };
 use ripht_php_sapi::{Engine, SapiConfig};
 use ripht_php_worker::{
@@ -25,10 +25,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MIB: usize = 1024 * 1024;
 
-const SIZES: [usize; 5] = [1, 8 * MIB, 31 * MIB, 33 * MIB, 128 * MIB];
-
-/// Room for a 128 MiB file and the multipart lines around it.
-const BODY_LIMIT: usize = 128 * MIB + 4096;
+const SIZES: [usize; 5] = [1, 8 * MIB, 31 * MIB, 33 * MIB, MAX_BODY_BYTES.get()];
 
 const BOUNDARY: &str = "between-the-parts";
 
@@ -129,7 +126,7 @@ async fn bodies_and_headers_arrive_whole() -> TestResult {
         TestInit,
         ServeResolver::new(project.path(), &ResolverConfig::default())?,
         || PhpAdapter,
-        HostRouterConfig::new(NonZeroUsize::new(BODY_LIMIT).ok_or("body limit")?),
+        HostRouterConfig::new(MAX_BODY_BYTES),
     )
     .start()
     .await?;
@@ -137,19 +134,24 @@ async fn bodies_and_headers_arrive_whole() -> TestResult {
 
     for size in SIZES {
         let content = content(size);
-        let digest = hex(&Sha256::digest(&content));
         let raw = [content.as_slice()];
         let (before, after) = file_part();
-        let file = [before.as_bytes(), &content, after.as_bytes()];
+        let room = MAX_BODY_BYTES.get() - before.len() - after.len();
+        let upload = &content[..size.min(room)];
+        let file = [before.as_bytes(), upload, after.as_bytes()];
 
-        for (kind, parts) in [
-            ("application/octet-stream", raw.as_slice()),
-            (&multipart(), file.as_slice()),
+        for (kind, parts, sent) in [
+            (
+                "application/octet-stream",
+                raw.as_slice(),
+                content.as_slice(),
+            ),
+            (&multipart(), file.as_slice(), upload),
         ] {
             let received = send(address, "/digest", kind, parts).await?;
             assert_eq!(
                 (received.status, String::from_utf8(received.body)?),
-                (200, digest.clone()),
+                (200, hex(&Sha256::digest(sent))),
                 "{size} bytes as {kind}"
             );
         }
@@ -173,7 +175,7 @@ async fn bodies_and_headers_arrive_whole() -> TestResult {
         address,
         format!(
             "PUT /digest HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-            BODY_LIMIT + 1
+            MAX_BODY_BYTES.get() + 1
         )
         .as_bytes(),
         &[],

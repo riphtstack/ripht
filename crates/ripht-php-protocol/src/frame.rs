@@ -146,7 +146,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -157,9 +157,12 @@ use crate::host_request::{HostDecision, HostRequestKind};
 
 /// Current worker protocol version (`12`).
 pub const PROTOCOL_VERSION: u32 = 12;
+/// Largest request body and largest buffered response body a host may allow
+/// (128 MiB).
+pub const MAX_BODY_BYTES: NonZeroUsize = NonZeroUsize::new(128 * 1024 * 1024).unwrap();
 /// Largest frame [`read_frame`] and [`write_frame`] accept, its JSON and its
-/// bytes together (129 MiB): a body of 128 MiB and 1 MiB of JSON.
-pub const DEFAULT_FRAME_LIMIT: usize = 129 * 1024 * 1024;
+/// bytes together (129 MiB): a body of [`MAX_BODY_BYTES`] and 1 MiB of JSON.
+pub const DEFAULT_FRAME_LIMIT: usize = MAX_BODY_BYTES.get() + 1024 * 1024;
 /// Maximum encoded size of a host-to-worker [`WorkerInputFrame::ConfigureTrace`]
 /// trace-configuration frame (64 KiB).
 pub const TRACE_CONFIGURATION_FRAME_LIMIT: usize = 64 * 1024;
@@ -167,8 +170,8 @@ pub const TRACE_CONFIGURATION_FRAME_LIMIT: usize = 64 * 1024;
 /// [`WorkerReady::ensure_valid`] (4096 bytes).
 pub const MAX_EXTENSION_FINGERPRINT_LEN: usize = 4096;
 /// Default maximum response body buffered in memory for non-streaming
-/// responses (128 MiB).
-pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = 128 * 1024 * 1024;
+/// responses: [`MAX_BODY_BYTES`].
+pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = MAX_BODY_BYTES.get();
 /// Environment variable set by `ripht-host` to launch a binary in worker mode
 /// (`RIPHT_WORKER`).
 pub const WORKER_ENV: &str = "RIPHT_WORKER";

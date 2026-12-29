@@ -57,7 +57,7 @@ fn status_path_must_be_one_absolute_origin_path() {
 }
 
 #[test]
-fn each_byte_budget_defaults_to_four_times_its_limit() {
+fn each_byte_budget_is_four_times_its_limit_or_at_least_that() {
     let bytes = |count| NonZeroUsize::new(count).expect("byte count");
     let config = HostRouterConfig::new(bytes(1))
         .request_body_limit(bytes(8))
@@ -71,12 +71,11 @@ fn each_byte_budget_defaults_to_four_times_its_limit() {
     assert_eq!(config.request_body_limits().budget.limit, 9);
     assert_eq!(config.response_budget().limit, 12);
 
-    let config = config.request_body_budget(bytes(1));
-    assert_eq!(
-        config.request_body_limits().budget.limit,
-        8,
-        "one body of the size limit always fits"
-    );
+    let config = config
+        .request_body_budget(bytes(1))
+        .response_buffer_budget(bytes(1));
+    assert_eq!(config.request_body_limits().budget.limit, 8);
+    assert_eq!(config.response_budget().limit, 4);
 }
 
 /// An upload read against `limits`, and the sender of its chunks.

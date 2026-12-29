@@ -268,7 +268,7 @@ pub use ripht_php_protocol::{
     WorkerIdentity, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
 };
 #[cfg(feature = "http")]
-pub use ripht_php_protocol::{TraceFunctionTypes, TraceTypeSet, TraceValueKind};
+pub use ripht_php_protocol::{MAX_BODY_BYTES, TraceFunctionTypes, TraceTypeSet, TraceValueKind};
 #[cfg(feature = "http")]
 pub use ripht_runtime_manifest::{
     ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions, ExtensionArtifact,

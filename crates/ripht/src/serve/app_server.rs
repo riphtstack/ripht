@@ -137,10 +137,10 @@ impl From<PhpBuild> for WorkerSource {
 /// | [`connection_idle_timeout(d)`](Self::connection_idle_timeout) | `75 s` | Closes a client connection that has no active request for `d` |
 /// | [`write_timeout(d)`](Self::write_timeout) | `60 s` | Closes a client connection that reads no response bytes for `d` |
 /// | [`max_connections(n)`](Self::max_connections) | `1024`, plus one for each held stream allowed | Closes the longest-idle connection to make room; new clients wait while none is idle |
-/// | [`request_body_limit(n)`](Self::request_body_limit) | 128 MiB | Returns `413` for a larger request body |
+/// | [`request_body_limit(n)`](Self::request_body_limit) | 128 MiB, which is the maximum | Returns `413` for a larger request body |
 /// | [`request_body_budget(n)`](Self::request_body_budget) | four times the limit | Returns `503` when active request bodies together need more |
 /// | [`request_body_timeout(d)`](Self::request_body_timeout) | `60 s` | Returns `408` when a request body sends nothing for `d` |
-/// | [`response_buffer_limit(n)`](Self::response_buffer_limit) | 128 MiB | Returns `502` when one buffered response is larger |
+/// | [`response_buffer_limit(n)`](Self::response_buffer_limit) | 128 MiB, which is the maximum | Returns `502` when one buffered response is larger |
 /// | [`response_buffer_budget(n)`](Self::response_buffer_budget) | four times the limit | Returns `503` when buffered responses together need more |
 /// | [`trusted_proxies(p)`](Self::trusted_proxies) | none | Shows PHP the client that these reverse proxies name |
 ///
@@ -589,18 +589,20 @@ impl AppServer {
         self
     }
 
-    /// Sets the largest request body in bytes (default: 128 MiB, or `[serve]
-    /// request_body_limit`). A larger one gets `413`.
+    /// Sets the largest request body in bytes, at most 128 MiB (default: 128 MiB,
+    /// or `[serve] request_body_limit`). A larger body gets `413`; a larger limit
+    /// makes [`start`](Self::start) fail.
     ///
-    /// PHP's own `post_max_size` and `upload_max_filesize` still apply.
+    /// PHP's own `post_max_size` and `upload_max_filesize` still apply. Rust routes
+    /// read their own bodies, which this limit does not cover.
     pub fn request_body_limit(mut self, limit: NonZeroUsize) -> Self {
         self.settings.limits.request_body_limit = Some(limit);
         self
     }
 
     /// Sets the bytes all request bodies share while they arrive (default: four
-    /// times the limit, or `[serve] request_body_budget`). See
-    /// [`HostRouterConfig::request_body_budget`].
+    /// times the limit, or `[serve] request_body_budget`). A budget below the limit
+    /// counts as the limit. See [`HostRouterConfig::request_body_budget`].
     ///
     /// [`HostRouterConfig::request_body_budget`]: crate::advanced::serve::HostRouterConfig::request_body_budget
     pub fn request_body_budget(mut self, budget: NonZeroUsize) -> Self {
@@ -618,8 +620,9 @@ impl AppServer {
         self
     }
 
-    /// Sets the largest buffered response in bytes (default: 128 MiB, or
-    /// `[serve] response_buffer_limit`). Event streams are not buffered. See
+    /// Sets the largest buffered response in bytes, at most 128 MiB (default: 128
+    /// MiB, or `[serve] response_buffer_limit`). A larger limit makes
+    /// [`start`](Self::start) fail. Event streams are not buffered. See
     /// [`HostRouterConfig::response_buffer_limit`].
     ///
     /// [`HostRouterConfig::response_buffer_limit`]: crate::advanced::serve::HostRouterConfig::response_buffer_limit
@@ -629,8 +632,8 @@ impl AppServer {
     }
 
     /// Sets the bytes all buffered responses share (default: four times the
-    /// limit, or `[serve] response_buffer_budget`). See
-    /// [`HostRouterConfig::response_buffer_budget`].
+    /// limit, or `[serve] response_buffer_budget`). A budget below the limit counts
+    /// as the limit. See [`HostRouterConfig::response_buffer_budget`].
     ///
     /// [`HostRouterConfig::response_buffer_budget`]: crate::advanced::serve::HostRouterConfig::response_buffer_budget
     pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {

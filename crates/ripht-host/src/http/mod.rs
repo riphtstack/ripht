@@ -57,8 +57,8 @@ use crate::{
     TrustedProxies,
 };
 use ripht_php_protocol::{
-    DEFAULT_RESPONSE_BUFFER_LIMIT, FrameBytes, WorkerAbortReason, WorkerControlAction,
-    WorkerResponseFrame, is_event_stream,
+    FrameBytes, MAX_BODY_BYTES, WorkerAbortReason, WorkerControlAction, WorkerResponseFrame,
+    is_event_stream,
 };
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;

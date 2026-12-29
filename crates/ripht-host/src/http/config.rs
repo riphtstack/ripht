@@ -36,10 +36,10 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 /// ```
 #[derive(Clone)]
 pub struct HostRouterConfig {
-    pub(super) request_body_limit: NonZeroUsize,
+    pub(crate) request_body_limit: NonZeroUsize,
     request_body_budget: Option<NonZeroUsize>,
     pub(crate) request_body_timeout: Duration,
-    pub(super) response_buffer_limit: NonZeroUsize,
+    pub(crate) response_buffer_limit: NonZeroUsize,
     response_buffer_budget: Option<NonZeroUsize>,
     pub(super) status_path: Option<String>,
     pub(super) status_body: Option<StatusBody>,
@@ -68,13 +68,16 @@ impl HostRouterConfig {
     /// Creates router settings with a maximum request-body size (`request_body_limit`)
     /// and the default of every other setting. A larger body gets
     /// `413 Content Too Large`.
+    ///
+    /// Starting a [`ServerBuilder`](crate::ServerBuilder) refuses a size over
+    /// [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES) (128 MiB) with
+    /// [`ServeError::RequestBodyLimit`](crate::ServeError::RequestBodyLimit).
     pub fn new(request_body_limit: NonZeroUsize) -> Self {
         Self {
             request_body_limit,
             request_body_budget: None,
             request_body_timeout: Duration::from_secs(60),
-            response_buffer_limit: NonZeroUsize::new(DEFAULT_RESPONSE_BUFFER_LIMIT)
-                .expect("default response buffer limit"),
+            response_buffer_limit: MAX_BODY_BYTES,
             response_buffer_budget: None,
             status_path: None,
             status_body: None,
@@ -83,7 +86,8 @@ impl HostRouterConfig {
         }
     }
 
-    /// Replaces the maximum request-body size given to [`Self::new`].
+    /// Replaces the maximum request-body size given to [`Self::new`], which has the
+    /// same maximum.
     #[must_use]
     pub fn request_body_limit(mut self, limit: NonZeroUsize) -> Self {
         self.request_body_limit = limit;
@@ -140,10 +144,10 @@ impl HostRouterConfig {
     }
 
     pub(super) fn response_budget(&self) -> Arc<ByteBudget> {
-        let budget = self.response_buffer_budget.map_or(
-            self.response_buffer_limit.get().saturating_mul(4),
-            NonZeroUsize::get,
-        );
+        let limit = self.response_buffer_limit.get();
+        let budget = self
+            .response_buffer_budget
+            .map_or(limit.saturating_mul(4), |budget| budget.get().max(limit));
 
         Arc::new(ByteBudget::new(budget))
     }
@@ -153,6 +157,10 @@ impl HostRouterConfig {
     ///
     /// Responses with `Content-Type: text/event-stream` stream directly and are
     /// not buffered against this limit.
+    ///
+    /// Starting a [`ServerBuilder`](crate::ServerBuilder) refuses a size over
+    /// [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES) (128 MiB) with
+    /// [`ServeError::ResponseBufferLimit`](crate::ServeError::ResponseBufferLimit).
     pub fn response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
         self.response_buffer_limit = limit;
         self
@@ -163,7 +171,8 @@ impl HostRouterConfig {
     ///
     /// Defaults to four times [`Self::response_buffer_limit`]. Does not
     /// count SSE streams or memory inside PHP worker processes. Requests that
-    /// exceed the budget receive `503 Service Unavailable`.
+    /// exceed the budget receive `503 Service Unavailable`. A budget under the
+    /// size limit counts as the size limit.
     pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
         self.response_buffer_budget = Some(budget);
         self

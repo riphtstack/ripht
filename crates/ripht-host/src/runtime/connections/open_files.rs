@@ -2,8 +2,9 @@
 
 use crate::process::inheritance::keep_open_file_limit;
 
-/// Each connection has a socket and, for a static file, that file.
-const FILES_PER_CONNECTION: usize = 2;
+/// Each connection has a socket and, for a static file, that file. As many more
+/// sockets may linger as connections may be open.
+const FILES_PER_CONNECTION: usize = 3;
 
 /// What the workers, the logs and the application's Rust routes use.
 const OTHER_FILES: usize = 256;
