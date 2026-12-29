@@ -6,6 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ripht_host::process::{ProcessIdentityError, ProcessTopologyError};
 use ripht_host::{
     AdmissionError, PoolBuildError, PoolError, RequestProjectionError, ResolverBuildError,
     RollError, RuntimeError, ShutdownError, StaticFileError, WorkerProtocolError,
@@ -166,14 +167,88 @@ async fn a_static_file_error_prints_its_cause_once() {
     assert_only_the_text_holds(StaticFileError::OpenTask(canceled), &cause);
 }
 
+#[test]
+fn a_topology_error_prints_its_cause_once() {
+    let identity = ProcessIdentityError::InvalidPid(0);
+    let cause = identity.to_string();
+
+    assert_only_the_text_holds(ProcessTopologyError::Identity(identity), &cause);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_registry_error_prints_its_cause_once() {
+    use ripht_host::process::{ProcessIdentity, ProcessRegistryError};
+
+    let program = || "worker".into();
+
+    for error in [
+        ProcessRegistryError::Spawn {
+            program: program(),
+            source: full(),
+        },
+        ProcessRegistryError::Capture {
+            program: program(),
+            source: full(),
+        },
+        ProcessRegistryError::Wait {
+            program: program(),
+            pid: 7,
+            source: full(),
+        },
+        ProcessRegistryError::GroupSignal {
+            program: program(),
+            identity: ProcessIdentity::current().expect("this process"),
+            source: full(),
+        },
+        ProcessRegistryError::Cleanup {
+            program: program(),
+            pid: 7,
+            source: full(),
+        },
+    ] {
+        assert_only_the_text_holds(error, "the disk is full");
+    }
+
+    let identity = ProcessIdentityError::InvalidPid(0);
+    let cause = identity.to_string();
+    assert_only_the_text_holds(ProcessRegistryError::Identity(identity), &cause);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_process_event_error_prints_its_cause_once() {
+    use ripht_host::process::events::{ProcessEventError, ProcessEventOperation};
+
+    let refused = ProcessEventError::Kernel {
+        operation: ProcessEventOperation::CreateWaitSet,
+        source: full(),
+    };
+    assert_only_the_text_holds(refused, "the disk is full");
+
+    let identity = ProcessIdentityError::InvalidPid(0);
+    let cause = identity.to_string();
+    assert_only_the_text_holds(ProcessEventError::Identity(identity), &cause);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_managed_service_error_prints_its_cause_once() {
-    use ripht_host::managed_service::LaunchError;
-    use ripht_host::process::ProcessIdentityError;
+    use ripht_host::managed_service::{CleanupError, LaunchError};
+    use ripht_host::process::ProcessRegistryError;
     use ripht_host::service_endpoint::{ClientError, EndpointError};
 
+    let unread = || ProcessRegistryError::Wait {
+        program: "service".into(),
+        pid: 7,
+        source: full(),
+    };
     assert_only_the_text_holds(LaunchError::ChildEvents(full()), "the disk is full");
+    assert_only_the_text_holds(LaunchError::Process(unread()), "the disk is full");
+    assert_only_the_text_holds(
+        CleanupError::Operation(Arc::new(unread())),
+        "the disk is full",
+    );
     assert_only_the_text_holds(EndpointError::Bind(full()), "the disk is full");
     assert_only_the_text_holds(EndpointError::Address(full()), "the disk is full");
     assert_only_the_text_holds(ClientError::Transport(full()), "the disk is full");

@@ -456,13 +456,13 @@ impl fmt::Display for ProcessRegistryError {
 impl std::error::Error for ProcessRegistryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Identity(error) => Some(error),
+            Self::Identity(error) => error.source(),
             Self::Spawn { source, .. }
             | Self::Capture { source, .. }
             | Self::Wait { source, .. }
             | Self::GroupSignal { source, .. }
-            | Self::Cleanup { source, .. } => Some(source),
-            Self::ExactSignal(error) => Some(error),
+            | Self::Cleanup { source, .. } => source.source(),
+            Self::ExactSignal(error) => error.source(),
             _ => None,
         }
     }
