@@ -51,6 +51,8 @@ const EXIT_BOUND: Duration = Duration::from_secs(60);
 /// The host's worker startup timeout. A refusal inside it waited out no worker start.
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+const FRAMES: &str = include_str!("fixtures/frames.php");
+
 const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
 
 const FORK_ROUND_TRIP: &str = include_str!("fixtures/run_fork/fork_round_trip.php");
@@ -170,10 +172,12 @@ impl Fixture {
         fs::write(app.join("composer.json"), "{}").expect("write composer.json");
         fs::write(app.join("composer.lock"), "{}\n").expect("write composer.lock");
         fs::write(app.join("vendor/autoload.php"), FAKE_AUTOLOAD).expect("write autoload");
+        fs::write(app.join("frames.php"), FRAMES).expect("write frames.php");
         for (name, script) in [
             ("index.php", FRONT_CONTROLLER),
             ("child_report.php", CHILD_REPORT),
             ("fork_round_trip.php", FORK_ROUND_TRIP),
+            ("frames.php", FRAMES),
         ] {
             let path = app.join("public").join(name);
 
@@ -254,15 +258,23 @@ impl Server {
 
     /// Starts `ripht serve` with `flags` after the log and address flags.
     fn start_with(fixture: &Fixture, flags: &[&str]) -> Self {
-        let mut server = Self::spawn(fixture, flags);
+        Self::listening(Self::command(fixture, flags))
+    }
+
+    fn command(fixture: &Fixture, flags: &[&str]) -> Command {
+        let flags = [&["--log-format", "json", "--address", "127.0.0.1:0"], flags].concat();
+        fixture.ripht("serve", &flags)
+    }
+
+    fn listening(command: Command) -> Self {
+        let mut server = Self::spawn(command);
         server.address = listening_address(&server.stderr);
         server
     }
 
-    fn spawn(fixture: &Fixture, flags: &[&str]) -> Self {
-        let flags = [&["--log-format", "json", "--address", "127.0.0.1:0"], flags].concat();
-        let mut child = fixture
-            .ripht("serve", &flags)
+    /// Runs `command` in a process group of its own, which `drop` ends.
+    fn spawn(mut command: Command) -> Self {
+        let mut child = command
             .process_group(0)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -470,7 +482,7 @@ exec /bin/sleep 30
         (true, libc::SIGINT),
         (true, libc::SIGTERM),
     ] {
-        let mut server = Server::spawn(&fixture, &["--workers", "1"]);
+        let mut server = Server::spawn(Server::command(&fixture, &["--workers", "1"]));
         let started = fixture.app.join("worker-started");
         wait_for_marker(&started);
         let worker_pid = fs::read_to_string(&started)
@@ -816,7 +828,10 @@ fn serve_runs_an_unpacked_bundle_after_the_source_is_removed() {
 #[test]
 fn serve_logs_each_startup_step_in_order() {
     let fixture = Fixture::new();
-    let mut server = Server::spawn(&fixture, &["--workers", "2", "--log-level", "info"]);
+    let mut server = Server::spawn(Server::command(
+        &fixture,
+        &["--workers", "2", "--log-level", "info"],
+    ));
     let deadline = Instant::now() + READY_BOUND;
     let mut steps = Vec::new();
 
@@ -1264,21 +1279,9 @@ fn serve_and_doctor_name_the_variables_ripht_does_not_read() {
 #[test]
 fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
     let fixture = Fixture::new();
-    let mut command = fixture.ripht(
-        "serve",
-        &["--log-format", "json", "--address", "127.0.0.1:0"],
-    );
-    command
-        .env("RIPHT_WORKER_CHILD_ENTRY", "TestChild\\Entry::main")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("ripht serve starts");
-    let stderr = lines(child.stderr.take().expect("stderr pipe"));
-    let server = Server {
-        child,
-        address: listening_address(&stderr),
-        stderr,
-    };
+    let mut command = Server::command(&fixture, &[]);
+    command.env("RIPHT_WORKER_CHILD_ENTRY", "TestChild\\Entry::main");
+    let server = Server::listening(command);
 
     let report = server.get_json("/?case=child");
     assert_eq!(report["child_entry"], false, "{report}");
