@@ -20,8 +20,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "protocol": "HTTP/1.1",
         "request_uri": "/status?full=1",
         "query_string": "full=1",
-        "headers": [["host", [108, 111, 99, 97, 108, 104, 111, 115, 116]]],
-        "body": [],
+        "headers": [["host", "localhost"]],
         "script_filename": script,
         "script_name": "/index.php",
         "path_info": "/status",
@@ -35,7 +34,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }))?;
 
-    for (name, value) in execution_context(&frame)?.server_vars() {
+    for (name, value) in execution_context(frame)?.server_vars() {
         println!("{name} = {}", String::from_utf8_lossy(value));
     }
 

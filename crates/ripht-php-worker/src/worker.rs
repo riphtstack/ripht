@@ -59,7 +59,7 @@ use ripht_php_protocol::PhpRequestFrame;
 use ripht_php_protocol::{
     PROTOCOL_VERSION, ProtocolError, WorkerExecutionReport, WorkerIdentity, WorkerInit,
     WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, WorkerStartupFailed,
-    read_versioned_frame, write_frame,
+    read_versioned_frame, write_frame, write_versioned_frame,
 };
 
 /// Environment variable that marks a process as a Ripht worker.
@@ -69,10 +69,7 @@ use ripht_php_protocol::{
 /// a CLI flag keeps it out of the executable's normal argument parsing.
 pub use ripht_php_protocol::WORKER_ENV;
 
-/// Expected value of [`WORKER_ENV`], tied to the wire protocol version.
-///
-/// Matching on the versioned token lets mismatched host and worker binaries
-/// reject each other immediately instead of failing mid-handshake.
+/// The value a host gives [`WORKER_ENV`]: `worker-v` and its protocol version.
 pub use ripht_php_protocol::WORKER_TOKEN;
 
 /// Reports whether the host asked this worker to register PHP's function
@@ -99,9 +96,13 @@ pub use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
 ///
 /// Call this at the very start of `main`, before parsing CLI arguments. When
 /// it returns `true`, run [`PhpWorker::serve`] and exit.
+///
+/// It is `true` for a host of any protocol version. [`PhpWorker::serve`]
+/// refuses a version other than its own and names both.
 #[must_use]
 pub fn is_worker_process() -> bool {
-    std::env::var_os(WORKER_ENV).is_some_and(|value| value == WORKER_TOKEN)
+    std::env::var_os(WORKER_ENV)
+        .is_some_and(|value| value.as_encoded_bytes().starts_with(b"worker-v"))
 }
 
 /// Runtime identity returned by a worker's bootstrap closure after starting
@@ -132,13 +133,13 @@ impl WorkerEngine {
 #[derive(Debug, Error)]
 pub enum WorkerError {
     /// Installing shutdown signal or console handlers failed.
-    #[error("installing worker shutdown signal handlers")]
+    #[error("installing worker shutdown signal handlers: {0}")]
     ShutdownSignals(#[source] io::Error),
     /// Reading the init frame failed, or it carried something unreadable.
-    #[error("reading the worker init frame")]
+    #[error("reading the worker init frame: {0}")]
     Init(#[source] ProtocolError),
     /// Announcing readiness failed.
-    #[error("announcing worker readiness")]
+    #[error("announcing worker readiness: {0}")]
     Ready(#[source] ProtocolError),
     /// The stream ended before the init frame.
     #[error("worker input ended before the init frame")]
@@ -168,16 +169,16 @@ pub enum WorkerError {
     #[error("worker bootstrap failed: {0}")]
     Bootstrap(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// Reading a request, or releasing it after execution, failed.
-    #[error("reading or completing a request")]
+    #[error("reading or completing a request: {0}")]
     Input(#[source] crate::worker_input::WorkerInputError),
     /// The input reader did not shut down cleanly.
-    #[error("shutting down the request reader")]
+    #[error("shutting down the request reader: {0}")]
     ReaderShutdown(#[source] crate::worker_input::WorkerInputError),
     /// Emitting or completing a response failed.
-    #[error("emitting or completing a response")]
+    #[error("emitting or completing a response: {0}")]
     Response(#[from] crate::worker_response::WorkerResponseError),
     /// PHP execution failed outright, as distinct from returning an error page.
-    #[error("PHP execution failed")]
+    #[error("PHP execution failed: {0}")]
     Execution(#[source] ripht_php_sapi::ExecutionError),
     /// The response to an unmappable request could not be sent.
     ///
@@ -202,7 +203,7 @@ pub enum WorkerError {
     #[error("the after-request hook panicked: {0}")]
     AfterRequestPanic(String),
     /// Opening the consumer's execution scope failed before PHP entered.
-    #[error("opening the request execution scope")]
+    #[error("opening the request execution scope: {0}")]
     RequestScope(#[source] Box<dyn StdError + Send + Sync>),
     /// The consumer's execution-scope factory panicked before PHP entered.
     #[error("the request execution-scope factory panicked: {0}")]
@@ -363,7 +364,7 @@ where
             return match crate::template::serve(self.bootstrap)? {
                 Some(forked) => self.requests.run(
                     forked.requests,
-                    SharedOutput::new(forked.responses),
+                    Arc::new(Mutex::new(forked.responses)),
                     forked.identity,
                     forked.runtime,
                 ),
@@ -384,10 +385,8 @@ where
 
         let pid = NonZeroU32::new(std::process::id()).ok_or(WorkerError::ProcessIdentity)?;
         let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
-        #[cfg(windows)]
-        let mut output = SharedOutput::new(responses);
         #[cfg(unix)]
-        let mut output = SharedOutput::new(protocol_stream().map_err(WorkerError::ProtocolStream)?);
+        let responses = protocol_stream().map_err(WorkerError::ProtocolStream)?;
 
         // Everything that can fail happens before the ready frame. A worker
         // that announces readiness and then fails to start has already told the
@@ -397,8 +396,8 @@ where
             Err(error) => {
                 // The worker exits on the bootstrap error either way; the frame
                 // only lets the host name it.
-                let _ = write_frame(
-                    &mut output,
+                let _ = write_versioned_frame(
+                    &mut &responses,
                     &WorkerStartupFailed {
                         protocol: PROTOCOL_VERSION,
                         identity,
@@ -408,8 +407,12 @@ where
                 return Err(WorkerError::Bootstrap(Box::new(error)));
             }
         };
-        self.requests
-            .run(requests, output, identity, engine.runtime)
+        self.requests.run(
+            requests,
+            Arc::new(Mutex::new(responses)),
+            identity,
+            engine.runtime,
+        )
     }
 }
 
@@ -419,15 +422,15 @@ impl RequestLoop {
     fn run(
         self,
         requests: std::fs::File,
-        mut output: SharedOutput,
+        output: SharedOutput,
         identity: WorkerIdentity,
         runtime: WorkerRuntimeIdentity,
     ) -> Result<(), WorkerError> {
         let input = WorkerInput::<PhpRequestFrame>::spawn(requests, identity)
             .map_err(WorkerError::Input)?;
 
-        write_frame(
-            &mut output,
+        write_versioned_frame(
+            &mut *lock(&output),
             &WorkerReady {
                 protocol: PROTOCOL_VERSION,
                 identity,
@@ -438,7 +441,7 @@ impl RequestLoop {
         .map_err(WorkerError::Ready)?;
         if let Some(ready) = self.on_ready {
             ready(WorkerReporter {
-                output: output.clone(),
+                output: Arc::clone(&output),
                 identity,
             });
         }
@@ -466,7 +469,7 @@ impl RequestLoop {
 
                 if let Err(error) = apply_trace_update(&update) {
                     write_frame(
-                        &mut output,
+                        &mut *lock(&output),
                         &WorkerResponseFrame::TraceSelectionRefused {
                             request_id: request.request_id(),
                             identity: request.identity(),
@@ -480,8 +483,8 @@ impl RequestLoop {
 
             let request_id = request.request_id();
             let request_identity = request.identity();
-            let mut session = WorkerResponseSession::with_buffer_limit(
-                output.clone(),
+            let mut session = WorkerResponseSession::with_shared_writer(
+                Arc::clone(&output),
                 request_id,
                 request_identity,
                 self.buffer_limit,
@@ -494,7 +497,7 @@ impl RequestLoop {
             let (payload, options) = request.into_payload_and_options();
             let sink = session.take_sink()?;
 
-            match execution_context(&payload) {
+            match execution_context(payload) {
                 Ok(context) => {
                     let _request_scope = open_request_scope(self.request_scope.as_deref())?;
                     let context = context
@@ -870,35 +873,13 @@ fn separate_output_streams(
     Ok(response_stream.into())
 }
 
-/// Cloneable handle to the worker's response pipe, shared by the startup
-/// handshake, each [`WorkerResponseSession`] and the [`WorkerReporter`].
-#[derive(Clone, Debug)]
-struct SharedOutput(Arc<Mutex<std::fs::File>>);
+/// The worker's response pipe, shared by each [`WorkerResponseSession`] and the
+/// [`WorkerReporter`]. A frame takes two writes, so whoever writes one keeps the
+/// lock for both.
+type SharedOutput = Arc<Mutex<std::fs::File>>;
 
-impl SharedOutput {
-    fn new(output: std::fs::File) -> Self {
-        Self(Arc::new(Mutex::new(output)))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, std::fs::File> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Write for SharedOutput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.lock().write(bytes)
-    }
-
-    /// Holds the lock until all `bytes` are written, so a frame passed whole
-    /// is never split by another writer's.
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.lock().write_all(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.lock().flush()
-    }
+fn lock(output: &SharedOutput) -> MutexGuard<'_, std::fs::File> {
+    output.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Reports to the host what this worker has ready, outside any request.
@@ -923,7 +904,7 @@ impl WorkerReporter {
     /// [`ProtocolError::Io`] when the host has closed the response pipe.
     pub fn children_ready(&self, count: u32) -> Result<(), ProtocolError> {
         write_frame(
-            &mut self.output.clone(),
+            &mut *lock(&self.output),
             &WorkerResponseFrame::ChildrenReady {
                 identity: self.identity,
                 count,
@@ -1123,17 +1104,6 @@ mod tests {
     #[cfg(unix)]
     use std::os::fd::{AsFd, AsRawFd};
 
-    /// The re-exec token names the protocol it belongs to.
-    ///
-    /// Two constants that must agree, in two files: a host and a worker from
-    /// different builds should refuse each other at the environment rather than
-    /// midway through a handshake, which only works if the token moves when the
-    /// protocol does.
-    #[test]
-    fn the_worker_token_names_the_protocol_version() {
-        assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
-    }
-
     fn unstarted_worker() -> PhpWorker<(), impl FnOnce(()) -> Result<WorkerEngine, io::Error>> {
         PhpWorker::new(|()| Err(io::Error::other("engine is not started in this test")))
     }
@@ -1150,6 +1120,71 @@ mod tests {
                 .extension_fingerprint,
             "host-control@1;metrics@0.3.1"
         );
+    }
+
+    /// The output is full before the request arrives, so the refusal stays in
+    /// its write, where it has to hold the lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_trace_refusal_is_written_under_the_output_lock() {
+        use std::num::NonZeroU64;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        use ripht_php_protocol::WorkerInputFrame;
+
+        let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+        let runtime = WorkerRuntimeIdentity::try_new("fixture", "fixture", Vec::new())
+            .expect("runtime identity");
+        let (requests, mut to_worker) = UnixStream::pair().expect("requests");
+        let (responses, mut from_worker) = UnixStream::pair().expect("responses");
+        let filler = responses.try_clone().expect("responses clone");
+        let output = Arc::new(Mutex::new(std::fs::File::from(OwnedFd::from(responses))));
+        let request_loop = unstarted_worker().requests;
+        let worker = std::thread::spawn({
+            let output = Arc::clone(&output);
+            let requests = std::fs::File::from(OwnedFd::from(requests));
+
+            move || request_loop.run(requests, output, identity, runtime)
+        });
+        read_versioned_frame::<WorkerReady>(&mut from_worker)
+            .expect("read readiness")
+            .expect("readiness");
+
+        let writer = lock(&output);
+        filler.set_nonblocking(true).expect("nonblocking");
+        while (&filler).write(&[0]).is_ok() {}
+        filler.set_nonblocking(false).expect("blocking");
+        drop(writer);
+
+        write_frame(
+            &mut to_worker,
+            &WorkerInputFrame::<()>::ConfigureTrace {
+                revision: 1,
+                identity,
+                include: vec!["App\\*".to_string()],
+                exclude: Vec::new(),
+                capture_types: false,
+            },
+        )
+        .expect("trace configuration");
+        let request = crate::tests::frame(Path::new("/app"), Path::new("/app/index.php"));
+        write_frame(
+            &mut to_worker,
+            &WorkerInputFrame::request(1, identity, None, request),
+        )
+        .expect("request");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while output.try_lock().is_ok() {
+            assert!(Instant::now() < deadline, "nothing holds the lock");
+            std::thread::yield_now();
+        }
+
+        drop(from_worker);
+        assert!(worker.join().expect("worker thread").is_err());
     }
 
     static HOOK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1240,9 +1275,42 @@ mod tests {
         ));
     }
 
-    /// Absence of the variable is not a worker, and neither is a wrong value.
+    /// A worker that ends logs its error alone, so the error has to name what
+    /// caused it.
     #[test]
-    fn only_the_exact_token_marks_a_worker_process() {
+    fn a_worker_error_names_its_cause() {
+        let too_large = || ProtocolError::FrameTooLarge {
+            length: 9,
+            limit: 8,
+        };
+        let refused = || io::Error::other("refused");
+
+        for error in [
+            WorkerError::ShutdownSignals(refused()),
+            WorkerError::Init(too_large()),
+            WorkerError::Ready(too_large()),
+            WorkerError::ProtocolStream(refused()),
+            WorkerError::RequestStream(refused()),
+            WorkerError::Bootstrap(refused().into()),
+            WorkerError::Input(too_large().into()),
+            WorkerError::ReaderShutdown(too_large().into()),
+            WorkerError::Response(too_large().into()),
+            WorkerError::Execution(ripht_php_sapi::ExecutionError::StartupFailed),
+            WorkerError::RequestScope(refused().into()),
+        ] {
+            let cause = error.source().expect("a cause").to_string();
+
+            assert!(
+                error.to_string().ends_with(&format!(": {cause}")),
+                "{error}"
+            );
+        }
+    }
+
+    /// A worker of another version has to start, because only its handshake
+    /// can name both versions.
+    #[test]
+    fn the_token_of_every_version_marks_a_worker_process() {
         // SAFETY: sound while the suite runs one test at a time
         // (`--test-threads=1`, as every gate runs it): libtest's main thread
         // only waits, so nothing else reads the environment meanwhile.
@@ -1251,20 +1319,20 @@ mod tests {
         }
         assert!(!is_worker_process());
 
-        // SAFETY: as above.
-        unsafe {
-            std::env::set_var(WORKER_ENV, "worker-v6");
+        for (value, worker) in [
+            (WORKER_TOKEN, true),
+            ("worker-v11", true),
+            ("worker-v13", true),
+            ("", false),
+            ("1", false),
+            ("worker", false),
+        ] {
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var(WORKER_ENV, value);
+            }
+            assert_eq!(is_worker_process(), worker, "{value:?}");
         }
-        assert!(
-            !is_worker_process(),
-            "a token from another protocol is not this worker"
-        );
-
-        // SAFETY: as above.
-        unsafe {
-            std::env::set_var(WORKER_ENV, WORKER_TOKEN);
-        }
-        assert!(is_worker_process());
 
         // SAFETY: as above.
         unsafe {
@@ -1279,7 +1347,7 @@ mod tests {
         // it to PHP grants no authority, and avoiding process-environment
         // mutation keeps this safe if a consumer starts helper threads before
         // its engine bootstrap.
-        // SAFETY: as in `only_the_exact_token_marks_a_worker_process`.
+        // SAFETY: as in `the_token_of_every_version_marks_a_worker_process`.
         unsafe {
             std::env::remove_var(ripht_php_protocol::WORKER_TRACE_ENV);
         }
@@ -1381,34 +1449,55 @@ mod tests {
         assert_eq!(application, b"application-stdout");
     }
 
-    /// Frames that two threads write at once arrive whole.
+    /// A response frame that has bytes takes two writes, and another thread's
+    /// report never comes between them.
     #[cfg(unix)]
     #[test]
-    fn frames_of_two_threads_arrive_whole() {
+    fn a_report_never_splits_a_response_frame() {
         let (mut reader, transport) = io::pipe().expect("create a pipe");
-        let output = SharedOutput::new(std::os::fd::OwnedFd::from(transport).into());
-        let writers = ["a", "b"].map(|name| {
-            let mut output = output.clone();
-            std::thread::spawn(move || {
-                for _ in 0..2_000 {
-                    write_frame(&mut output, &name.repeat(20_000)).expect("write frame");
-                }
-            })
+        let output: SharedOutput =
+            Arc::new(Mutex::new(std::os::fd::OwnedFd::from(transport).into()));
+        let identity = WorkerIdentity::new(0, std::num::NonZeroU64::MIN, NonZeroU32::MIN);
+        let reporter = WorkerReporter {
+            output: Arc::clone(&output),
+            identity,
+        };
+        let reports = std::thread::spawn(move || {
+            for count in 0..2_000 {
+                reporter.children_ready(count).expect("report children");
+            }
         });
-        drop(output);
+        let responses = std::thread::spawn(move || {
+            let mut session = WorkerResponseSession::with_shared_writer(output, 1, identity, 0);
+            let mut sink = session.take_sink().expect("response sink");
+            let headers = [ResponseHeader::new("content-type", "text/event-stream")];
 
-        let mut frames = 0;
-        while let Some(frame) =
-            ripht_php_protocol::read_frame::<String>(&mut reader).expect("a whole frame")
+            assert_eq!(sink.send_headers(200, &headers), SinkResult::Continue);
+            for _ in 0..2_000 {
+                assert_eq!(sink.write(&[b'x'; 20_000]), SinkResult::Continue);
+            }
+        });
+
+        let (mut bodies, mut counts) = (0, 0);
+        while let Some(frame) = ripht_php_protocol::read_frame(&mut reader).expect("a whole frame")
         {
-            assert_eq!(frame.len(), 20_000);
-            frames += 1;
+            match frame {
+                WorkerResponseFrame::Head { .. } => {}
+                WorkerResponseFrame::Body { bytes, .. } => {
+                    assert_eq!(bytes, [b'x'; 20_000]);
+                    bodies += 1;
+                }
+                WorkerResponseFrame::ChildrenReady { count, .. } => {
+                    assert_eq!(count, counts);
+                    counts += 1;
+                }
+                other => panic!("unexpected {} frame", other.kind()),
+            }
         }
 
-        assert_eq!(frames, 4_000);
-        for writer in writers {
-            writer.join().expect("writer");
-        }
+        assert_eq!((bodies, counts), (2_000, 2_000));
+        reports.join().expect("reports");
+        responses.join().expect("responses");
     }
 
     /// The request frames move to a private close-on-exec stream, and the

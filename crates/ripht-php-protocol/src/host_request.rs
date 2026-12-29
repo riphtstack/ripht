@@ -207,8 +207,7 @@ mod tests {
 
     use super::*;
     use crate::frame::{
-        ProtocolError, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
-        ensure_frame_size_with_limit, read_frame, write_frame,
+        WorkerIdentity, WorkerInputFrame, WorkerResponseFrame, read_frame, write_frame,
     };
 
     const KINDS: [HostRequestKind; 3] = [
@@ -476,38 +475,5 @@ mod tests {
             longest_reply * 2 <= HOST_REPLY_FRAME_LIMIT,
             "worst-case host reply is {longest_reply} bytes against a limit of {HOST_REPLY_FRAME_LIMIT}"
         );
-    }
-
-    #[test]
-    fn the_size_gate_refuses_one_byte_over_the_bound() {
-        let request = WorkerResponseFrame::HostRequest {
-            request_id: 1,
-            identity: identity(),
-            call_id: 1,
-            request: HostRequestKind::Status,
-        };
-        let length = serde_json::to_vec(&request).expect("encode request").len();
-
-        assert!(ensure_frame_size_with_limit(&request, length).is_ok());
-        assert!(matches!(
-            ensure_frame_size_with_limit(&request, length - 1),
-            Err(ProtocolError::FrameTooLarge { length: actual, limit })
-                if actual == length && limit == length - 1
-        ));
-
-        let reply = WorkerInputFrame::<()>::host_reply(
-            1,
-            identity(),
-            1,
-            HostDecision::Status(maximum_status()),
-        );
-        let length = serde_json::to_vec(&reply).expect("encode reply").len();
-
-        assert!(ensure_frame_size_with_limit(&reply, length).is_ok());
-        assert!(matches!(
-            ensure_frame_size_with_limit(&reply, length - 1),
-            Err(ProtocolError::FrameTooLarge { length: actual, limit })
-                if actual == length && limit == length - 1
-        ));
     }
 }

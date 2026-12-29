@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/ripht-php-protocol/badge.svg)](https://docs.rs/ripht-php-protocol)
 ![Status: Internal](https://img.shields.io/badge/status-internal-lightgrey)
 
-**Versioned length-prefixed UTF-8 JSON wire protocol shared between Ripht's HTTP host and its PHP workers.**
+**Versioned wire protocol between Ripht's HTTP host and its PHP workers: length-prefixed JSON, with bodies as raw bytes.**
 
 > **Internal crate — no stability promise.** Application code should depend on [`ripht`](https://github.com/riphtstack/ripht). This crate is published only because `ripht-host` and `ripht-php-worker` depend on it.
 

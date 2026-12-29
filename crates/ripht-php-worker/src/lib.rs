@@ -123,15 +123,16 @@ pub use worker_response::{
 /// missing or non-PHP script, escapes the document root, or is rejected by the
 /// SAPI request builder. Call [`RequestMapError::classification`] to decide
 /// whether to answer with HTTP `400` or `500`.
-pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, RequestMapError> {
+pub fn execution_context(mut frame: PhpRequestFrame) -> Result<ExecutionContext, RequestMapError> {
     frame.ensure_valid()?;
 
+    let body = frame.take_body();
     let method = Method::from_bytes(frame.method().as_bytes())?;
     let uri = frame.request_uri().parse::<Uri>()?;
     let connection = frame
         .connection()
         .ok_or(RequestMapError::MissingConnectionMetadata)?;
-    let projection = project_headers(frame, frame.body().len(), connection.is_tls())?;
+    let projection = project_headers(&frame, body.len(), connection.is_tls())?;
     let development = frame.development_server();
     let router = development.and_then(|development| development.router.as_ref());
     let (document_root, script) = match router {
@@ -164,7 +165,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
                 |value| value.host().to_string(),
             )
         });
-    let mut request = WebRequest::from_http_parts(parts, frame.body().to_vec())
+    let mut request = WebRequest::from_http_parts(parts, body)
         .uri(frame.request_uri())
         .script_name(frame.script_name())
         .document_root(document_root)
@@ -918,14 +919,13 @@ mod tests {
             "request_uri": "/users?active=1",
             "query_string": "active=1",
             "headers": [
-                ["host", [101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 58, 56, 48, 56, 48]],
-                ["cookie", [102, 105, 114, 115, 116, 61, 49]],
-                ["cookie", [115, 101, 99, 111, 110, 100, 61, 50]],
-                ["x-feature", [102, 105, 114, 115, 116]],
-                ["x-feature", [115, 101, 99, 111, 110, 100]],
-                ["content-type", [97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110]]
+                ["host", "example.test:8080"],
+                ["cookie", "first=1"],
+                ["cookie", "second=2"],
+                ["x-feature", "first"],
+                ["x-feature", "second"],
+                ["content-type", "application/json"]
             ],
-            "body": [123, 125],
             "script_filename": script,
             "script_name": "/index.php",
             "path_info": "/users",
@@ -940,15 +940,22 @@ mod tests {
         })
     }
 
-    fn frame(root: &Path, script: &Path) -> PhpRequestFrame {
-        serde_json::from_value(frame_value(root, script)).expect("request frame")
+    pub(crate) fn frame(root: &Path, script: &Path) -> PhpRequestFrame {
+        request_frame(&frame_value(root, script))
+    }
+
+    fn request_frame(value: &Value) -> PhpRequestFrame {
+        ripht_php_protocol::decode_frame(value.to_string().as_bytes(), b"{}".to_vec())
+            .expect("request frame")
     }
 
     fn add_header(value: &mut Value, name: &str, bytes: &[u8]) {
+        let text: String = bytes.iter().copied().map(char::from).collect();
+
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!([name, bytes]));
+            .push(json!([name, text]));
     }
 
     fn modern_frame_value(root: &Path, script: &Path, protocol: &str) -> Value {
@@ -986,7 +993,7 @@ mod tests {
 
         let mut value = frame_value(&root, &script);
         value["development_server"] = json!({ "router": null, "links_leave_root": false });
-        let context = execution_context(&serde_json::from_value(value).unwrap()).expect("plain");
+        let context = execution_context(request_frame(&value)).expect("plain");
         // PHP registers the variables in order, so the last `PHP_SELF` is the one
         // the script sees.
         let php_self = context
@@ -1001,7 +1008,7 @@ mod tests {
         value["development_server"] = json!({ "links_leave_root": false, "router": {
             "script": router, "runs_script_on_decline": true, "target_found": true
         }});
-        let context = execution_context(&serde_json::from_value(value).unwrap()).expect("script");
+        let context = execution_context(request_frame(&value)).expect("script");
         assert_eq!(context.script_path, dunce::canonicalize(&script).unwrap());
         assert_eq!(
             context.router,
@@ -1018,7 +1025,7 @@ mod tests {
             "script": router, "runs_script_on_decline": true, "target_found": true
         }});
         assert!(matches!(
-            execution_context(&serde_json::from_value(value).unwrap()),
+            execution_context(request_frame(&value)),
             Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
         ));
 
@@ -1027,7 +1034,7 @@ mod tests {
         value["development_server"] = json!({ "links_leave_root": false, "router": {
             "script": router, "runs_script_on_decline": false, "target_found": false
         }});
-        let context = execution_context(&serde_json::from_value(value).unwrap()).expect("router");
+        let context = execution_context(request_frame(&value)).expect("router");
         assert_eq!(context.script_path, router_path);
         assert_eq!(server_var(&context, "DOCUMENT_ROOT"), root_path.to_str());
         assert_eq!(
@@ -1047,7 +1054,7 @@ mod tests {
         let script = root.join("Index.PHP");
         fs::write(&script, "<?php echo 'ok';").expect("PHP script");
 
-        let context = execution_context(&frame(&root, &script)).expect("execution context");
+        let context = execution_context(frame(&root, &script)).expect("execution context");
 
         assert_eq!(context.script_path, dunce::canonicalize(&script).unwrap());
     }
@@ -1060,8 +1067,11 @@ mod tests {
         let script = root.join("index.php");
         fs::write(&script, "<?php echo 'ok';").expect("PHP script");
 
-        let context = execution_context(&frame(&root, &script)).expect("execution context");
+        let frame = frame(&root, &script);
+        let received_at = frame.body().as_ptr();
+        let context = execution_context(frame).expect("execution context");
 
+        assert_eq!(context.input.as_ptr(), received_at, "the body was copied");
         for path in [
             context.script_path.to_str(),
             server_var(&context, "DOCUMENT_ROOT"),
@@ -1146,7 +1156,7 @@ mod tests {
         fs::write(&script, "<?php").expect("PHP script");
 
         assert!(matches!(
-            execution_context(&frame(&root, &script)),
+            execution_context(frame(&root, &script)),
             Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
         ));
     }
@@ -1175,7 +1185,7 @@ mod tests {
         value["development_server"] = json!({
             "router": null, "links_leave_root": links_leave_root
         });
-        serde_json::from_value(value).expect("request frame")
+        request_frame(&value)
     }
 
     #[cfg(unix)]
@@ -1183,7 +1193,7 @@ mod tests {
     fn a_development_frame_whose_links_leave_the_root_needs_its_path_under_the_root_as_written() {
         let (temp, root, target) = linked_storage();
 
-        let context = execution_context(&development_frame(
+        let context = execution_context(development_frame(
             &root,
             &root.join("storage/run.php"),
             true,
@@ -1200,7 +1210,7 @@ mod tests {
         ] {
             let script = root.join(link);
             std::os::unix::fs::symlink(target, &script).expect("file link");
-            let mapped = execution_context(&development_frame(&root, &script, true));
+            let mapped = execution_context(development_frame(&root, &script, true));
             assert_eq!(mapped.is_ok(), runs, "{link}: {mapped:?}");
         }
 
@@ -1211,7 +1221,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    execution_context(&development_frame(&root, &script, true)),
+                    execution_context(development_frame(&root, &script, true)),
                     Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
                 ),
                 "{}",
@@ -1227,11 +1237,11 @@ mod tests {
         let script = root.join("storage/run.php");
 
         assert!(matches!(
-            execution_context(&frame(&root, &script)),
+            execution_context(frame(&root, &script)),
             Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
         ));
         assert!(matches!(
-            execution_context(&development_frame(&root, &script, false)),
+            execution_context(development_frame(&root, &script, false)),
             Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
         ));
     }
@@ -1251,9 +1261,9 @@ mod tests {
             "local_addr": "[::1]:443",
             "tls": true
         });
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
 
-        let context = execution_context(&frame).expect("execution context");
+        let context = execution_context(frame).expect("execution context");
 
         assert_eq!(server_var(&context, "SERVER_NAME"), Some("[::1]"));
         assert_eq!(server_var(&context, "SERVER_PORT"), Some("443"));
@@ -1268,8 +1278,8 @@ mod tests {
             .expect("headers")
             .retain(|header| header[0] != "host");
         value["protocol"] = json!("HTTP/1.0");
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("execution context");
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("execution context");
         assert_eq!(server_var(&context, "SERVER_NAME"), Some("127.0.0.1"));
         assert_eq!(server_var(&context, "SERVER_PORT"), Some("9000"));
         assert_eq!(server_var(&context, "HTTP_HOST"), None);
@@ -1283,7 +1293,7 @@ mod tests {
         let script = root.join("index.php");
         fs::write(&script, "<?php").expect("PHP script");
         let mut value = frame_value(&root, &script);
-        value["headers"][5][1] = json!(b"not a media type; \xe9");
+        value["headers"][5][1] = json!("not a media type; \u{e9}");
         for (name, bytes) in [
             ("x-binary", b"\xff".as_slice()),
             ("cookie", "city=Orléans".as_bytes()),
@@ -1292,8 +1302,7 @@ mod tests {
             add_header(&mut value, name, bytes);
         }
 
-        let context =
-            execution_context(&serde_json::from_value(value).unwrap()).expect("execution context");
+        let context = execution_context(request_frame(&value)).expect("execution context");
 
         for expected in [
             ("CONTENT_TYPE", b"not a media type; \xe9".as_slice()),
@@ -1321,10 +1330,10 @@ mod tests {
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!(["host", [111, 116, 104, 101, 114]]));
-        let frame = serde_json::from_value(value).expect("request frame");
+            .push(json!(["host", "other"]));
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::AmbiguousHost)
         ));
 
@@ -1335,17 +1344,17 @@ mod tests {
             .retain(|header| header[0] != "host");
         value["authority"] = json!("example.test");
         value["target_scheme"] = json!("http");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::MissingHost)
         ));
 
         let mut value = frame_value(&root, &script);
         value["connection"] = Value::Null;
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::MissingConnectionMetadata)
         ));
     }
@@ -1362,19 +1371,17 @@ mod tests {
         value["protocol"] = json!("HTTP/2.0");
         value["authority"] = json!("example.test");
         value["target_scheme"] = json!("http");
-        value["headers"][0][1] = json!([
-            101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 58, 56, 48
-        ]);
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("equivalent HTTP/2 authority");
+        value["headers"][0][1] = json!("example.test:80");
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("equivalent HTTP/2 authority");
         assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
 
         let mut value = frame_value(&root, &script);
         value["protocol"] = json!("HTTP/2.0");
         value["target_scheme"] = json!("http");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::MissingAuthority)
         ));
 
@@ -1386,17 +1393,17 @@ mod tests {
             .as_array_mut()
             .expect("headers")
             .retain(|header| header[0] != "host");
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("HTTP/2 authority-only request");
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("HTTP/2 authority-only request");
         assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
 
         let mut value = frame_value(&root, &script);
         value["protocol"] = json!("HTTP/2.0");
         value["authority"] = json!("other.test");
         value["target_scheme"] = json!("http");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::AuthorityHostMismatch)
         ));
 
@@ -1404,8 +1411,8 @@ mod tests {
         value["protocol"] = json!("HTTP/3.0");
         value["target_scheme"] = json!("https");
         value["connection"]["tls"] = json!(true);
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("HTTP/3 Host-only request");
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("HTTP/3 Host-only request");
         assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test:8080"));
 
         let mut value = frame_value(&root, &script);
@@ -1417,8 +1424,8 @@ mod tests {
             .as_array_mut()
             .expect("headers")
             .retain(|header| header[0] != "host");
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("HTTP/3 authority-only request");
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("HTTP/3 authority-only request");
         assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
 
         let mut value = frame_value(&root, &script);
@@ -1429,9 +1436,9 @@ mod tests {
             .as_array_mut()
             .expect("headers")
             .retain(|header| header[0] != "host");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::MissingAuthorityOrHost)
         ));
 
@@ -1440,9 +1447,9 @@ mod tests {
         value["authority"] = json!("other.test");
         value["target_scheme"] = json!("https");
         value["connection"]["tls"] = json!(true);
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::AuthorityHostMismatch)
         ));
 
@@ -1450,27 +1457,27 @@ mod tests {
         value["protocol"] = json!("HTTP/3.0");
         value["target_scheme"] = json!("http");
         value["connection"]["tls"] = json!(true);
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::UnsupportedHttp3Scheme)
         ));
 
         let mut value = frame_value(&root, &script);
         value["protocol"] = json!("HTTP/3.0");
         value["target_scheme"] = json!("https");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::Http3RequiresTls)
         ));
 
         let mut value = frame_value(&root, &script);
         value["protocol"] = json!("HTTP/3.0");
         value["connection"]["tls"] = json!(true);
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::MissingTargetScheme)
         ));
 
@@ -1479,9 +1486,9 @@ mod tests {
         value["authority"] = json!("");
         value["target_scheme"] = json!("https");
         value["connection"]["tls"] = json!(true);
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::EmptyAuthority)
         ));
 
@@ -1489,17 +1496,17 @@ mod tests {
         value["protocol"] = json!("HTTP/1.0");
         value["authority"] = json!("target.test");
         value["target_scheme"] = json!("http");
-        value["headers"][0][1] = json!([98, 97, 100, 32, 104, 111, 115, 116]);
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("HTTP/1.0 absolute authority");
+        value["headers"][0][1] = json!("bad host");
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("HTTP/1.0 absolute authority");
         assert_eq!(server_var(&context, "HTTP_HOST"), Some("target.test"));
 
         let mut value = frame_value(&root, &script);
         value["protocol"] = json!("HTTP/1.1");
-        value["headers"][0][1] = json!([]);
-        let frame = serde_json::from_value(value).expect("request frame");
+        value["headers"][0][1] = json!("");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::EmptyAuthority)
         ));
     }
@@ -1512,7 +1519,7 @@ mod tests {
         let script = root.join("index.php");
         fs::write(&script, "<?php").expect("PHP script");
 
-        let context = execution_context(&frame(&root, &script)).expect("execution context");
+        let context = execution_context(frame(&root, &script)).expect("execution context");
         assert_eq!(
             server_var(&context, "HTTP_X_FEATURE"),
             Some("first, second")
@@ -1526,10 +1533,10 @@ mod tests {
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!(["x_feature", [99, 111, 108, 108, 105, 100, 101]]));
-        let frame = serde_json::from_value(value).expect("request frame");
+            .push(json!(["x_feature", "collide"]));
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::CgiHeaderNameCollision { .. })
         ));
 
@@ -1541,10 +1548,10 @@ mod tests {
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!(["content_length", [50]]));
-        let frame = serde_json::from_value(value).expect("request frame");
+            .push(json!(["content_length", "2"]));
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::ReservedCgiHeaderName { .. })
         ));
 
@@ -1552,27 +1559,21 @@ mod tests {
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!([
-                "content_type",
-                [116, 101, 120, 116, 47, 112, 108, 97, 105, 110]
-            ]));
-        let frame = serde_json::from_value(value).expect("request frame");
+            .push(json!(["content_type", "text/plain"]));
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::CgiHeaderNameCollision { .. })
         ));
 
         let mut value = frame_value(&root, &script);
         value["headers"].as_array_mut().expect("headers").extend([
-            json!(["connection", [120, 45, 114, 101, 109, 111, 118, 101]]),
-            json!(["x-remove", [115, 101, 99, 114, 101, 116]]),
-            json!([
-                "authorization",
-                [66, 101, 97, 114, 101, 114, 32, 111, 110, 101]
-            ]),
+            json!(["connection", "x-remove"]),
+            json!(["x-remove", "secret"]),
+            json!(["authorization", "Bearer one"]),
         ]);
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("filtered hop-by-hop header");
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("filtered hop-by-hop header");
         assert_eq!(server_var(&context, "HTTP_CONNECTION"), None);
         assert_eq!(server_var(&context, "HTTP_X_REMOVE"), None);
         assert_eq!(
@@ -1582,18 +1583,12 @@ mod tests {
 
         let mut value = frame_value(&root, &script);
         value["headers"].as_array_mut().expect("headers").extend([
-            json!([
-                "authorization",
-                [66, 101, 97, 114, 101, 114, 32, 111, 110, 101]
-            ]),
-            json!([
-                "authorization",
-                [66, 101, 97, 114, 101, 114, 32, 116, 119, 111]
-            ]),
+            json!(["authorization", "Bearer one"]),
+            json!(["authorization", "Bearer two"]),
         ]);
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::AmbiguousSingletonHeader(name)) if name == AUTHORIZATION
         ));
     }
@@ -1616,9 +1611,9 @@ mod tests {
             ] {
                 let mut value = modern_frame_value(&root, &script, protocol);
                 add_header(&mut value, name, bytes);
-                let frame = serde_json::from_value(value).expect("request frame");
+                let frame = request_frame(&value);
                 assert!(matches!(
-                    execution_context(&frame),
+                    execution_context(frame),
                     Err(RequestMapError::ForbiddenConnectionHeader(field)) if field == name
                 ));
             }
@@ -1632,17 +1627,17 @@ mod tests {
                 for value_bytes in values {
                     add_header(&mut value, "te", value_bytes);
                 }
-                let frame = serde_json::from_value(value).expect("request frame");
-                let context = execution_context(&frame).expect("valid TE trailers");
+                let frame = request_frame(&value);
+                let context = execution_context(frame).expect("valid TE trailers");
                 assert_eq!(server_var(&context, "HTTP_TE"), None);
             }
 
             for bytes in [b"gzip".as_slice(), b"trailers, gzip".as_slice()] {
                 let mut value = modern_frame_value(&root, &script, protocol);
                 add_header(&mut value, "te", bytes);
-                let frame = serde_json::from_value(value).expect("request frame");
+                let frame = request_frame(&value);
                 assert!(matches!(
-                    execution_context(&frame),
+                    execution_context(frame),
                     Err(RequestMapError::InvalidTeHeader)
                 ));
             }
@@ -1657,9 +1652,9 @@ mod tests {
                 value
             };
             add_header(&mut value, "trailer", b"digest");
-            let frame = serde_json::from_value(value).expect("request frame");
+            let frame = request_frame(&value);
             assert!(matches!(
-                execution_context(&frame),
+                execution_context(frame),
                 Err(RequestMapError::DeclaredRequestTrailers)
             ));
         }
@@ -1667,17 +1662,17 @@ mod tests {
         let mut value = frame_value(&root, &script);
         value["protocol"] = json!("HTTP/1.0");
         add_header(&mut value, "transfer-encoding", b"chunked");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::InvalidTransferEncoding)
         ));
 
         for bytes in [b"chunked".as_slice(), b" Chunked \t".as_slice()] {
             let mut value = frame_value(&root, &script);
             add_header(&mut value, "transfer-encoding", bytes);
-            let frame = serde_json::from_value(value).expect("request frame");
-            let context = execution_context(&frame).expect("valid chunked framing fact");
+            let frame = request_frame(&value);
+            let context = execution_context(frame).expect("valid chunked framing fact");
             assert_eq!(server_var(&context, "HTTP_TRANSFER_ENCODING"), None);
         }
 
@@ -1691,9 +1686,9 @@ mod tests {
             for value_bytes in values {
                 add_header(&mut value, "transfer-encoding", value_bytes);
             }
-            let frame = serde_json::from_value(value).expect("request frame");
+            let frame = request_frame(&value);
             assert!(matches!(
-                execution_context(&frame),
+                execution_context(frame),
                 Err(RequestMapError::InvalidTransferEncoding)
             ));
         }
@@ -1701,9 +1696,9 @@ mod tests {
         let mut value = frame_value(&root, &script);
         add_header(&mut value, "transfer-encoding", b"chunked");
         add_header(&mut value, "content-length", b"2");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::AmbiguousTransferFraming)
         ));
 
@@ -1717,9 +1712,9 @@ mod tests {
         ] {
             let mut value = frame_value(&root, &script);
             add_header(&mut value, "connection", protected.as_bytes());
-            let frame = serde_json::from_value(value).expect("request frame");
+            let frame = request_frame(&value);
             assert!(matches!(
-                execution_context(&frame),
+                execution_context(frame),
                 Err(RequestMapError::ProtectedConnectionOption(field)) if field == protected
             ));
         }
@@ -1734,8 +1729,8 @@ mod tests {
         add_header(&mut value, "upgrade", b"websocket");
         add_header(&mut value, "x-remove", b"secret");
         add_header(&mut value, "te", b"gzip");
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("permitted HTTP/1 connection options");
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("permitted HTTP/1 connection options");
         for name in [
             "HTTP_CONNECTION",
             "HTTP_KEEP_ALIVE",
@@ -1759,16 +1754,16 @@ mod tests {
                 frame_value(&root, &script)
             };
             add_header(&mut value, name, bytes);
-            let frame = serde_json::from_value(value).expect("request frame");
-            let mapped = execution_context(&frame);
+            let frame = request_frame(&value);
+            let mapped = execution_context(frame);
             assert!(mapped.is_ok(), "{name}: {mapped:?}");
         }
 
         let mut value = frame_value(&root, &script);
         add_header(&mut value, "connection", b"bad option");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::InvalidConnectionOption(_))
         ));
     }
@@ -1790,36 +1785,36 @@ mod tests {
             .expect("headers")
             .retain(|header| header[0] != "host");
         add_header(&mut value, "connection", b"close");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::MissingAuthorityOrHost)
         ));
 
         let mut value = modern_frame_value(&root, &script, "HTTP/3.0");
         add_header(&mut value, "connection", b"close");
         add_header(&mut value, "trailer", b"digest");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::ForbiddenConnectionHeader(field)) if field == CONNECTION
         ));
 
         let mut value = frame_value(&root, &script);
         add_header(&mut value, "trailer", b"digest");
         add_header(&mut value, "transfer-encoding", b"gzip");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::DeclaredRequestTrailers)
         ));
 
         let mut value = frame_value(&root, &script);
         add_header(&mut value, "transfer-encoding", b"gzip");
         add_header(&mut value, "connection", b"host");
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::InvalidTransferEncoding)
         ));
     }
@@ -1836,13 +1831,10 @@ mod tests {
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!([
-                "content-type",
-                [116, 101, 120, 116, 47, 112, 108, 97, 105, 110]
-            ]));
-        let frame = serde_json::from_value(value).expect("request frame");
+            .push(json!(["content-type", "text/plain"]));
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::AmbiguousSingletonHeader(name)) if name == CONTENT_TYPE
         ));
 
@@ -1850,39 +1842,39 @@ mod tests {
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!(["content-length", [50]]));
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("matching content length");
+            .push(json!(["content-length", "2"]));
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("matching content length");
         assert_eq!(server_var(&context, "CONTENT_LENGTH"), Some("2"));
 
         let mut value = frame_value(&root, &script);
         value["headers"].as_array_mut().expect("headers").extend([
-            json!(["content-length", [50]]),
-            json!(["content-length", [50]]),
+            json!(["content-length", "2"]),
+            json!(["content-length", "2"]),
         ]);
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("equal repeated content length");
+        let frame = request_frame(&value);
+        let context = execution_context(frame).expect("equal repeated content length");
         assert_eq!(server_var(&context, "CONTENT_LENGTH"), Some("2"));
 
         let mut value = frame_value(&root, &script);
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!(["content-length", [116, 119, 111]]));
-        let frame = serde_json::from_value(value).expect("request frame");
+            .push(json!(["content-length", "two"]));
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::InvalidContentLength)
         ));
 
         let mut value = frame_value(&root, &script);
         value["headers"].as_array_mut().expect("headers").extend([
-            json!(["content-length", [50]]),
-            json!(["content-length", [51]]),
+            json!(["content-length", "2"]),
+            json!(["content-length", "3"]),
         ]);
-        let frame = serde_json::from_value(value).expect("request frame");
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::AmbiguousContentLength)
         ));
 
@@ -1890,31 +1882,30 @@ mod tests {
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!(["content-length", [50, 44, 32, 51]]));
-        let frame = serde_json::from_value(value).expect("request frame");
+            .push(json!(["content-length", "2, 3"]));
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::AmbiguousContentLength)
         ));
 
         let mut value = frame_value(&root, &script);
-        value["body"] = json!([]);
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!(["content-length", [48]]));
+            .push(json!(["content-length", "0"]));
         let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(&frame).expect("zero content length");
+        let context = execution_context(frame).expect("zero content length");
         assert_eq!(server_var(&context, "CONTENT_LENGTH"), Some("0"));
 
         let mut value = frame_value(&root, &script);
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .push(json!(["content-length", [51]]));
-        let frame = serde_json::from_value(value).expect("request frame");
+            .push(json!(["content-length", "3"]));
+        let frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&frame),
+            execution_context(frame),
             Err(RequestMapError::ContentLengthMismatch {
                 declared: 3,
                 actual: 2
@@ -1932,9 +1923,9 @@ mod tests {
 
         let mut value = frame_value(&root, &script);
         value["query_string"] = json!("different=1");
-        let drift_frame = serde_json::from_value(value).expect("request frame");
+        let drift_frame = request_frame(&value);
         assert!(matches!(
-            execution_context(&drift_frame),
+            execution_context(drift_frame),
             Err(RequestMapError::Frame(
                 PhpRequestFrameError::InvalidRequestUri
             ))
@@ -1942,7 +1933,7 @@ mod tests {
 
         let alias = root.join("..").join("public");
         let frame = frame(&alias, &script);
-        let context = execution_context(&frame).expect("execution context");
+        let context = execution_context(frame).expect("execution context");
         assert_eq!(
             server_var(&context, "DOCUMENT_ROOT"),
             Some(
@@ -1974,14 +1965,14 @@ mod tests {
         let text = root.join("index.txt");
         fs::write(&text, "not PHP").expect("text file");
         assert!(matches!(
-            execution_context(&frame(&root, &text)),
+            execution_context(frame(&root, &text)),
             Err(RequestMapError::InvalidScript(_))
         ));
 
         let php = root.join("index.php");
         fs::write(&php, "<?php").expect("PHP script");
         assert!(matches!(
-            execution_context(&frame(&php, &php)),
+            execution_context(frame(&php, &php)),
             Err(RequestMapError::DocumentRootNotDirectory(_))
         ));
     }
