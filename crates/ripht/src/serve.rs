@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::php_ini::{self, PhpIniEntry};
 use crate::command::extension_dir;
-use crate::extension::RegisteredExtensions;
 use crate::extension::fingerprint::{self, LinkedNatives};
+use crate::extension::{Capability, ExtensionName, RegisteredExtensions};
 
 mod app_server;
 mod server_signals;
@@ -682,6 +682,8 @@ pub struct DevelopmentServer {
     server_name: Option<String>,
     workers: NonZeroU32,
     linked_natives: LinkedNatives,
+    /// The first extension that needs routes or host calls.
+    unserved_extension: Option<ExtensionName>,
     child_entry: Option<String>,
     init: DevelopmentWorkerInit,
 }
@@ -706,6 +708,7 @@ impl DevelopmentServer {
             server_name: None,
             workers: NonZeroU32::MIN,
             linked_natives: LinkedNatives::new(),
+            unserved_extension: None,
             child_entry: None,
             init: DevelopmentWorkerInit {
                 startup: crate::command::CommandStartup {
@@ -726,9 +729,20 @@ impl DevelopmentServer {
     }
 
     /// Requires workers to link the worker-side extensions in `registered`.
+    ///
+    /// The development server runs no routes and answers no host calls, so an
+    /// extension that declares [`Capability::Host`] or [`Capability::HostCall`]
+    /// fails [`start`](Self::start).
     #[must_use]
     pub fn extensions(mut self, registered: &RegisteredExtensions) -> Self {
         self.linked_natives.extend(registered.linked_natives());
+        let unserved = registered.descriptors().iter().find(|extension| {
+            extension.capabilities().contains(Capability::Host)
+                || extension.capabilities().contains(Capability::HostCall)
+        });
+        self.unserved_extension = self
+            .unserved_extension
+            .or_else(|| unserved.map(|extension| extension.name().clone()));
         self
     }
 
@@ -770,9 +784,18 @@ impl DevelopmentServer {
     ///
     /// # Errors
     ///
-    /// Returns a [`ServeError`] if `document_root` or `router` is invalid, or
-    /// if binding or worker startup fails.
+    /// Returns a [`ServeError`] if `document_root` or `router` is invalid, if
+    /// an extension needs routes or host calls, or if binding or worker startup
+    /// fails.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
+        if let Some(extension) = self.unserved_extension {
+            return Err(ServeError::without_source(
+                ServeErrorKind::Extensions,
+                format!(
+                    "extension {extension} registers routes or host calls, which the development server does not run: serve the app with App::serve"
+                ),
+            ));
+        }
         let mut resolver_config = ResolverConfig::default();
         resolver_config.public_root = PathBuf::from(".");
         resolver_config.mode = ripht_host::ServeMode::DevelopmentServer;

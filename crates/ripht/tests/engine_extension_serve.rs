@@ -22,9 +22,10 @@ use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, Re
 use ripht::advanced::extension::{Router, routing};
 use ripht::advanced::serve::PhpBuildServer;
 use ripht::advanced::serve::{
-    HostRouterConfig, MountPrefix, PoolConfig, RouteMountError, WorkerCount,
+    DevelopmentServer, HostRouterConfig, MountPrefix, PoolConfig, RouteMountError, WorkerCount,
 };
 use ripht::app::RuntimeIdentity;
+use ripht::command::CommandStartup;
 use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -176,6 +177,21 @@ impl Extension for Mounting {
     }
 }
 
+/// Answers one host call.
+struct Answering;
+
+impl Extension for Answering {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        ExtensionDescriptor::new(extension_name("answering"), ONE).declares(Capability::HostCall)
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        registry
+            .host_calls()?
+            .register("answer", |call| async move { Ok(call.payload().clone()) })
+    }
+}
+
 fn extension_name(text: &str) -> ExtensionName {
     ExtensionName::new(text).expect("the extension name is valid")
 }
@@ -251,6 +267,39 @@ async fn run() -> Result<(), Box<dyn Error>> {
     fails_startup_when_a_worker_native_collides_with_a_php_function(&fixture).await?;
     println!("engine_extension_serve: worker native collision fails startup ok");
 
+    refuses_routes_and_host_calls_on_the_development_server(&fixture).await?;
+    println!("engine_extension_serve: development server refusals ok");
+
+    Ok(())
+}
+
+async fn refuses_routes_and_host_calls_on_the_development_server(
+    fixture: &Fixture,
+) -> Result<(), Box<dyn Error>> {
+    let answering = ExtensionSet::new().add(Answering).build()?;
+    for (registered, refused) in [(hello_extensions()?, "hello"), (answering, "answering")] {
+        let server = DevelopmentServer::new(
+            loopback(),
+            &fixture.application_root,
+            CommandStartup::default(),
+            "php",
+        )
+        .extensions(&registered)
+        .extensions(&colliding_extensions()?);
+
+        let started = within(REFUSAL_BOUND, "the refusal", server.start()).await?;
+
+        let Err(error) = started else {
+            return Err(format!("the development server accepted {refused}").into());
+        };
+        assert_eq!(error.kind(), ServeErrorKind::Extensions, "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "extension {refused} registers routes or host calls, which the development server does not run: serve the app with App::serve"
+            )
+        );
+    }
     Ok(())
 }
 
