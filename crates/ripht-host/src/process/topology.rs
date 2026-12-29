@@ -139,12 +139,14 @@ impl From<ProcessIdentityError> for ProcessTopologyError {
 /// signal it. macOS cannot: a PID recycled between the check and the signal
 /// would still be signaled.
 ///
-/// A process that cannot be read is not in the tree: Windows protects some, and
-/// macOS lets only root read a setuid program.
+/// A process that cannot be read is not in the tree, and neither is what it
+/// started: Windows protects some, and macOS lets only root read a setuid
+/// program.
 ///
 /// While the tree is read on Linux or macOS, a new process can get the PID of a
 /// member that just ended. It is left out, unless the parent of that member
-/// ended in the same moment.
+/// ended in the same moment. A program it started in that moment is not left
+/// out.
 ///
 /// Windows gives the PID of an ended process to a new one, while the children
 /// of the ended process still name that PID as their parent's. A process that
