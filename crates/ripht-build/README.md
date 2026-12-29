@@ -69,7 +69,7 @@ Installing, naming, and reading build stores works on **macOS, Linux, and Window
 cargo add ripht-build
 ```
 
-Or via `ripht` (installing, naming, and reading build stores works on macOS, Linux, and Windows; building custom PHP runtimes with `static-php-cli` requires macOS or Linux):
+Or via `ripht` (macOS or Linux only; on Windows, use `ripht-build` directly or `ripht --features php-build`):
 
 ```sh
 cargo add ripht --features build
