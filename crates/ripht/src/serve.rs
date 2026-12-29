@@ -2396,6 +2396,39 @@ mod tests {
         assert!(startup.to_string().contains("starting the PHP engine"));
     }
 
+    #[test]
+    fn a_worker_error_returns_only_a_cause_its_text_leaves_out() {
+        use ApplicationWorkerBootstrapError as Bootstrap;
+
+        let full = || std::io::Error::other("the disk is full");
+        let engine = || ripht_php_sapi::SapiError::NotInitialized;
+        for error in [
+            Bootstrap::Io(full()),
+            Bootstrap::Configure(engine()),
+            Bootstrap::EngineStartup(engine()),
+            Bootstrap::App(engine().into()),
+            Bootstrap::EngineConfig(crate::command::CommandConfigError::EmptyIniKey),
+            Bootstrap::PhpIni(crate::app::RequestError::Entrypoint {
+                path: "public/index.php".into(),
+                source: full(),
+            }),
+            Bootstrap::PhpStartedBeforeServing,
+        ] {
+            assert!(error.source().is_none(), "{error}");
+            let worker = ripht_php_worker::WorkerError::Bootstrap(Box::new(error));
+            let error = ApplicationWorkerError::worker(worker);
+            assert!(error.source().is_none(), "{error}");
+        }
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("the settings are not readable")]
+        struct Unreadable(#[source] std::io::Error);
+
+        let error = ApplicationWorkerError::configure(Unreadable(full()));
+        let cause = error.source().expect("the disk");
+        assert_eq!(cause.to_string(), full().to_string());
+    }
+
     fn application_plan() -> ApplicationPlan {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
         let app = Project::discover(fixture).expect("application fixture");
