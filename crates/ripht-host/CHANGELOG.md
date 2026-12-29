@@ -111,7 +111,6 @@
 | `child_output::Cancel` | `child_output::CancelSignal` |
 | `child_output::Woken` | `child_output::OutputWait` |
 | `child_output::Woken::Cancelled` | `child_output::OutputWait::Canceled` |
-| `ProcessLaunch::captured` | `ProcessLaunch::captures_output` |
 | `ProcessOutputBatch::known` | `ProcessOutputBatch::is_known` |
 | `ProcessOutputBatch::captured` | `ProcessOutputBatch::is_captured` |
 | `ProcessOutputBatch::more` | `ProcessOutputBatch::has_more` |
@@ -172,6 +171,9 @@
 - `watch::DirectoryIdentity`, `watch::ContentFingerprint` and
   `watch::relative_watch_path`. A watcher from `FilesystemWatcher::polling`
   compares file contents.
+- `FactSubscriber::blocking_receive`, `PhpTrace::with_types` and
+  `ProcessLaunch::captured`. Await `FactSubscriber::receive`, and set the public
+  field `PhpTrace::types`.
 - `TrustedProxies::project` and the width field of `ProxyNetworkError`.
 - `ExtensionPreset`. List the extensions in `ExtensionInputs::baseline`.
 
@@ -283,7 +285,15 @@
 - A server stopped right after it starts to listen stops as asked. It could end
   with `ServeError::ListenerStopped`.
 - A forced stop ends a worker that is still starting.
-- When PHP's own time limit ends a request, the client gets `504`.
+- When the server's request timeout ends a request, the client gets `504`. It
+  could get `502`.
+- A roll ends with `RollError::ReplacementFailed` when a new worker ends before
+  its first request. It could go on without end.
+- A static file dated before 1970 or after 9999 is sent, without `ETag` and
+  `Last-Modified`. The connection closed without a response.
+- A request body in a transfer coding other than `chunked`, such as
+  `Transfer-Encoding: gzip, chunked`, is refused with `501`. PHP got it still
+  compressed and could not tell.
 - Uploads up to `request_body_limit` reach PHP whatever bytes they hold.
 - A process that forks workers and does not respond for 2 seconds is killed and
   replaced.
@@ -303,9 +313,12 @@
 - Outcomes in the request log:
   - `completed` for a finished download, which was `client_closed`.
   - `client_closed` with status `499` for a client that leaves before the
-    response, also during an upload, and one record for each request.
-  - `rejected` for an oversized or malformed body, trailers, a full queue and a
-    frame too large for a worker.
+    response, also during an upload. A client that closes its connection right
+    after sending may leave no record.
+  - `rejected` for an oversized or malformed body, trailers, a full queue, a
+    held stream refused with `503` and a frame too large for a worker.
+  - `server_error` for a static file that gets shorter or cannot be read during
+    its download.
   - `canceled` for a request the server ended.
 - A request to the status route that is not a `GET` is logged, and its unread
   body does not break the connection.
