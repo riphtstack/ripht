@@ -1548,6 +1548,7 @@ dependencies = [
 name = "ripht-app"
 version = "0.4.0-beta.13"
 dependencies = [
+ "dunce",
  "percent-encoding",
  "serde_json",
  "sha2",
@@ -1602,6 +1603,7 @@ dependencies = [
  "axum",
  "cap-fs-ext",
  "cap-std",
+ "dunce",
  "getrandom 0.4.3",
  "http",
  "http-body",
