@@ -15,7 +15,8 @@
 use std::os::fd::RawFd;
 use std::sync::OnceLock;
 
-/// The limit of open files when this process started to serve.
+/// The limit of open files when this process started to serve: mirrors the one
+/// limit the operating system keeps per process.
 static OPEN_FILE_LIMIT: OnceLock<libc::rlimit> = OnceLock::new();
 
 /// Keeps `limit` for the children. Only the first one counts.
