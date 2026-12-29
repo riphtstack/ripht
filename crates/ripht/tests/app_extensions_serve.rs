@@ -383,6 +383,14 @@ final class Task
     assert_eq!(fs::read_to_string(&traced)?, "Acme\\Text\\slugify");
     server.stop()?;
 
+    let mut limited = spawn(project, "request-timeout", &address)?;
+    assert_eq!(get(&address, "/healthz", &mut limited.0)?, "ok from rust");
+    for _ in 0..8 {
+        let ended = http_get(address.parse()?, "/poll").expect_err("the request times out");
+        assert!(ended.to_string().starts_with("HTTP/1.0 504"), "{ended}");
+    }
+    limited.stop()?;
+
     fs::write(
         root.join("boot.php"),
         // The pause after writing `booted` keeps each spare booting when its request arrives.
@@ -562,8 +570,8 @@ fn extensions_for(kind: &str) -> Result<RegisteredExtensions, ExtensionError> {
         "parent-build-error" => set.add(Broken).build(),
         "worker-build-error" if worker => set.add(Broken).build(),
         #[cfg(feature = "native")]
-        "floor" | "spares" | "pool" | "unwired" | "children-mismatch" | "child-limit"
-        | "child-program" => set
+        "floor" | "spares" | "pool" | "unwired" | "request-timeout" | "children-mismatch"
+        | "child-limit" | "child-program" => set
             .add(ripht::advanced::extension::RuntimeFloorExtension)
             .add(worker_extensions::Jobs)
             .add(worker_extensions::Echo)
@@ -691,12 +699,11 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
                 Err(error) => println!("occupied refused: {}", report(error)),
             }
         }
-        let server = app
-            .serve(address)
-            .workers(1)
-            .start()
-            .await
-            .map_err(report)?;
+        let mut serving = app.serve(address).workers(1);
+        if kind == "request-timeout" {
+            serving = serving.request_timeout(Duration::from_millis(400));
+        }
+        let server = serving.start().await.map_err(report)?;
         if kind == "retry" {
             let local = server.local_address();
             let served = tokio::task::spawn_blocking(move || http_get(local, "/healthz")).await??;

@@ -237,13 +237,13 @@ static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::required(c"which".as_ptr(), NativeType::Int),
 ];
 
-/// How long a wait outlasts `max_execution_time`: long enough that PHP's timer has
-/// fired, so PHP raises its error when the native returns, and far shorter than the
-/// hard timeout that ends the process.
+/// How long a wait outlasts the run's time: long enough that PHP's timer has fired, so
+/// PHP raises its error when the native returns, and that the host answered the client
+/// itself, and far shorter than the hard timeout that ends the process.
 const TIMER_MARGIN: Duration = Duration::from_millis(50);
 
 /// How long a wait in this run may take: until `max_execution_time` ran out or until
-/// the deadline the host set, whichever comes first. PHP can't interrupt a native
+/// the deadline the host set, whichever comes first. PHP cannot interrupt a native
 /// function, so each native with a timeout stays within it.
 fn time_remaining(call: &Call<'_>) -> Option<Duration> {
     let deadline = call
@@ -251,11 +251,11 @@ fn time_remaining(call: &Call<'_>) -> Option<Duration> {
         .and_then(Weak::upgrade)
         .and_then(|control| control.deadline_remaining(Instant::now()));
 
-    let limit = call
-        .execution_time_remaining()
-        .map(|left| left + TIMER_MARGIN);
-
-    [limit, deadline].into_iter().flatten().min()
+    [call.execution_time_remaining(), deadline]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|left| left + TIMER_MARGIN)
 }
 
 fn capability_wait(facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
