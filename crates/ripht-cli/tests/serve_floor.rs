@@ -2182,12 +2182,23 @@ fn serve_applies_its_limits_and_trusted_proxies() {
     );
     assert_eq!(Server::read_response(post(1025)).0, 413);
 
-    // The only connection is closed once it is idle for a second.
+    // No other client needs its place, so only the idle limit closes it.
     let mut silent = server.connect();
-    let connected_at = Instant::now();
-    let next = post(1);
     assert_eq!(silent.read(&mut [0]).expect("the end of the connection"), 0);
-    assert!(connected_at.elapsed() >= Duration::from_millis(900));
+
+    // An upload that does not go on takes the only connection.
+    let mut upload = server.connect();
+    upload
+        .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhalf")
+        .expect("send half a request");
+    let next = post(1);
+    next.set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("set the read timeout");
+    next.peek(&mut [0])
+        .expect_err("a second connection was served");
+    drop(upload);
+    next.set_read_timeout(Some(REQUEST_BOUND))
+        .expect("set the read timeout");
     assert_eq!(Server::read_response(next).0, 200);
 
     server.stop();
