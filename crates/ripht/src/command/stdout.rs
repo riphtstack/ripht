@@ -10,7 +10,7 @@
 //! PHP standard-stream handle) may switch it to non-blocking mode. On Linux and
 //! macOS, `WouldBlock` waits for writability and resumes from the byte reached,
 //! failing with `TimedOut` once [`STALL_BOUND`] passes with zero progress, unless
-//! the writer is [`ChunkStdout::without_limit`].
+//! the writer is [`ChunkStdout::without_timeout`].
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -42,7 +42,7 @@ impl ChunkStdout {
     }
 
     /// [`new`](Self::new), but waits for a reader as long as php-cli does.
-    pub(crate) fn without_limit() -> io::Result<Self> {
+    pub(crate) fn without_timeout() -> io::Result<Self> {
         Self::after_std(None)
     }
 
