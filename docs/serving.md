@@ -21,25 +21,35 @@ fn main() -> ripht::Result<()> {
 | Setting | Default | What happens |
 |---|---|---|
 | `.workers(n)` | 1 | `n` PHP worker processes, fixed for the server's life. Each runs one request at a time |
-| `.queue(n)` | 64 | Requests wait here when every worker is busy. A full queue answers `503` |
+| `.queue(n)` | 64 | Requests wait here when every worker is busy. When the queue is full, the next one gets `503` |
 | `.max_requests(n)` | 500 | A worker that has served `n` requests is replaced with a fresh one |
-| `.request_timeout(d)` | 30 s | A request still running after `d` is stopped and its worker replaced. Ripht answers `504` if it hasn't sent a response yet, and cuts a [stream](#server-sent-events) that's already open |
+| `.request_timeout(d)` | 30 s | A request still running after `d` is stopped and its worker replaced. The client gets `504` if PHP hasn't sent a response yet, and Ripht cuts a [stream](#server-sent-events) that's already open |
 | `.process_model(m)` | `Fork`; `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache; not available on Windows. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
 | `.traced_workers(n)` | every worker, when the app traces | Only `n` workers start with the tracer ([Trace part of the pool](observing.md#trace-part-of-the-pool)) |
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
-| `.write_timeout(d)` | 60 s | A client that takes no bytes of its answers for `d` is disconnected. Every write that completes starts the time over, and a request that waits for PHP, such as a quiet event stream, is never closed. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`) when `App::load_config()` is called; the method wins |
+| `.connection_idle_timeout(d)` | 75 s | A client connection without an open request closes after `d`. An event stream counts as an open request |
+| `.write_timeout(d)` | 60 s | A client that reads no response bytes for `d` is disconnected. Every write that completes starts the time over, and a request that waits for PHP, such as a quiet event stream, is never closed |
+| `.max_connections(n)` | 1,024, plus one for each held stream the server allows | At most `n` client connections are open at once, held streams included. When they are all taken, the one idle longest closes to make room; if none is idle, new ones wait in the system's queue |
+| `.request_body_limit(n)` | 128 MiB | A request body over `n` bytes gets `413` |
+| `.request_body_budget(n)` | 4× the limit | The bytes all request bodies share while they arrive. One that needs more gets `503` |
+| `.request_body_timeout(d)` | 60 s | A request body that sends nothing for `d` gets `408` |
+| `.response_buffer_limit(n)` | 128 MiB | PHP's response over `n` bytes is replaced with `502`. [Streams](#server-sent-events) are not buffered |
+| `.response_buffer_budget(n)` | 4× the limit | The bytes all buffered responses share. One that needs more is replaced with `503` |
+| `.trusted_proxies(p)` | none | PHP sees the client that these reverse proxies name, in `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` ([On a public server](migrating-from-nginx-fpm.md#on-a-public-server)) |
+
+`.workers()` and the settings from `.connection_idle_timeout()` down are also keys under `[serve]` in [`ripht.toml`](configuration.md#riphttoml), which a program reads with `App::load_config()`, and flags of `ripht serve`. A method wins over `ripht.toml`.
 
 `ripht serve` has the same limits for the queue, requests per worker and request time. It gives a worker 30 seconds to start, and `App::serve` gives it 10.
 
-A connection without an open request closes after 75 seconds. Up to 1,024 connections are open at once, plus one for each held stream the server allows. When they are all taken, the one idle longest closes to make room; if none is idle, new ones wait in the system's queue.
-
 A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. If a worker can't start, or exits before it takes a request, Ripht tries again at once, then after 100 ms, doubling the pause up to 10 seconds until a worker takes a request. Meanwhile a request that no worker can take gets a `503`. The log line of each stopped worker gives the reason.
 
-Ctrl-C or `SIGTERM` starts a graceful drain: the server takes no new connections and answers the requests that began, uploads included. PHP gets 5 seconds; a script still running then is stopped and its client gets `503`. Downloads get 10 seconds in all. WebSockets and event streams are not waited for: they close within a second, or with the last answer under way on the same HTTP/2 connection, and their clients connect again. A PHP script that writes an event stream learns of it as if its client had left. A second signal ends everything at once. On Windows, Ctrl-C and Ctrl-Break drain the same way, and closing the console window gives them 3 seconds, since Windows ends the process after 5.
+Ctrl-C or `SIGTERM` starts a graceful drain: the server takes no new connections and finishes the requests that began, uploads included. PHP gets 5 seconds; a script still running then is stopped and its client gets `503`. Downloads get 10 seconds in all. WebSockets and event streams are not waited for: they close within a second, or with the last response under way on the same HTTP/2 connection, and their clients connect again. A PHP script that writes an event stream learns of it as if its client had left. An HTTP/2 client that leaves its connection open after its last response can make the stop take 5 seconds longer, or more while it keeps sending, but never past those 10 seconds.
+
+On macOS and Linux, closing the server's terminal drains it the same way, and closing it during a drain changes nothing. Start the server with `nohup` or from a service manager to keep it running. On Windows, Ctrl-C and Ctrl-Break drain, and closing the console window gives requests 3 seconds, since Windows ends the process after 5. A second Ctrl-C, Ctrl-Break or `SIGTERM` stops the server at once.
 
 A served response is buffered and sent when PHP finishes, except for the streams below. `fastcgi_finish_request()` sends it early while PHP keeps running in that worker, as under FPM.
 
-A request takes a worker only after its body arrives, capped at 128 MiB. PHP's own `post_max_size` and `upload_max_filesize` apply too; raise them for large uploads. `HostRouterConfig` in `ripht-host` configures a shared upload budget of 4× that limit (exhausting it answers `503` with `Retry-After: 5`), a 60 s idle read timeout (`408`), and slow-upload eviction so uploads that keep sending end with `408` when another upload hits the budget if they have not received another hundredth of the limit (about 1.3 MB by default) within five minutes.
+A request takes a worker only after its body has arrived. PHP's own `post_max_size` and `upload_max_filesize` apply to it too; raise them for large uploads. An upload that keeps sending may take any time while the shared budget has room. When the budget is used up, the next upload gets `503` with `Retry-After: 5`, and uploads that haven't received another hundredth of the limit (about 1.3 MB by default) within five times the body timeout (5 minutes by default) end with `408` to make room.
 
 ## Each request starts clean
 
@@ -61,7 +71,7 @@ PHPRC=/srv/hello/php.ini ./hello-host
 
 `display_errors` decides whether errors reach the response, and `log_errors` with `error_log` decides where they're written. An uncaught fatal changes an unsent `200` response to `500`. PHP itself makes that change only with `display_errors` off. Ripht makes it with either setting. Once PHP has sent headers, or the script has selected another status, that status stays. With this file the message goes to the log. `memory_limit`, `upload_max_filesize` and other directives come from the same file. To pin a few directives with the app instead of a file on the server, put them under `[php.ini]` in `ripht.toml` or set them with `App::php_ini`; those win over the `php.ini` file ([Configuration](configuration.md)).
 
-Workers inherit the server's environment, `PHPRC` included. An app that passes its own `EnvVars` replaces that inherited environment, so add `PHPRC` to its set.
+Workers inherit the server's environment, `PHPRC` included, also those of a separate PHP build. An app that passes its own `EnvVars` replaces that inherited environment, so add `PHPRC` to its set.
 
 ## Static files
 
@@ -147,11 +157,12 @@ What holds and what doesn't:
 - A client too slow to keep up, more than the queue behind, loses its stream and reconnects, and the messages in between are lost.
 - A client that stops reading keeps its `max_streams` slot until `.write_timeout(d)` closes its connection, 60 seconds by default. Writes only get stuck once the client's and the kernel's buffers are full, which can take long on a quiet channel. They complete in bursts as that space frees, so a client that reads less than about one socket buffer per `d` is closed too. Behind an `Acceptor`, a write counts as done when the TLS stream takes the bytes, and a TLS flush still sending after `d` counts as stuck. An HTTP/2 connection closes with all its streams once every open one waits for the client; a client that reads one stream keeps the others.
 - When the server starts draining, it ends every held stream.
+- If the app sends a request before it serves, call `ripht::worker::dispatch_with(&app)` before that first `send()`. Workers run the same `main`, and PHP takes no more functions, `publish` among them, once it has started, so the server refuses to start otherwise.
 - Workers built from a PHP build hold streams too, but only Rust can publish to them.
 
 | `HeldStreams` limit | Default | Past it |
 |---|---|---|
-| `max_streams` | 10,000 | The grant is answered `503` with `Retry-After: 5` instead of PHP's response, and counted in the snapshot's `held_stream_refusals` |
+| `max_streams` | 10,000 | The client gets `503` with `Retry-After: 5` instead of PHP's response, and the snapshot's `held_stream_refusals` counts it |
 | `queue` | 64 messages per stream, rounded up to a power of two, at most 65,536. Each held channel reserves its whole queue up front, outside `max_buffered_bytes`, so keep it small | That stream ends |
 | `max_message_bytes` | 64 KiB of a message's data, not counting its event or id | The publish is refused (`StreamError::InvalidMessage`) |
 | `max_buffered_bytes` | 256 MiB of queued message bytes for the whole server | The publish is refused (`StreamError::Full`) and delivers nothing |
@@ -160,10 +171,11 @@ Every 15 seconds the server writes an SSE comment on each held stream, so proxie
 
 ## Code before `run()` runs again
 
-Workers start from another run of your `main`: once, in the process they fork from, or once per worker under `ProcessModel::Exec`. Anything before `run()` runs there too and builds the same `App`, with its Rust functions and extensions. Two things follow:
+Workers start from another run of your `main`: once, in the process they fork from, or once per worker under `ProcessModel::Exec`. Anything before `run()` runs there too and builds the same `App`, with its Rust functions and extensions. Three things follow:
 
 - Write logs to stderr. A worker's stdout carries its messages to the server.
 - Keep startup work before `run()` cheap. To run something in the server process only, use the Tokio form below and put it after `dispatch_with`.
+- A `send()` before `run()` runs in every worker too and starts its PHP, with the settings the worker serves with. A `PHPRC` set through `App::env_vars` comes too late for that PHP. Call `dispatch_with(&app)` before the first `send()` to keep the request out of the workers.
 
 ## Inside a Tokio program
 
@@ -259,7 +271,7 @@ Put `h2` and `http/1.1` in the `ServerConfig`'s ALPN protocols to offer HTTP/2 o
 
 ## Reloading workers
 
-A roll replaces every worker with a fresh one, without dropping a connection or stopping the listener. Send the server `SIGHUP`, from a deploy script or `kill -HUP`, and it rolls one worker at a time: a replacement is ready before the next old worker stops, and the roll never takes the last serving worker out of service. A crash or a recycle during the roll still takes its worker out, as at any other time. A single-worker server has none while its replacement starts; requests wait in the queue, and a full queue answers `503`. `SIGINT` or `SIGTERM` during a roll still drains as usual. `ripht serve` rolls on `SIGHUP` too. Windows has no `SIGHUP`: there, roll with `roll_workers` in your program, and restart `ripht serve`.
+A roll replaces every worker with a fresh one, without dropping a connection or stopping the listener. Send the server `SIGHUP`, from a deploy script or `kill -HUP`, and it rolls one worker at a time: a replacement is ready before the next old worker stops, and the roll never takes the last serving worker out of service. A crash or a recycle during the roll still takes its worker out, as at any other time. A single-worker server has none while its replacement starts; requests wait in the queue, and get `503` when it is full. `SIGINT` or `SIGTERM` during a roll still drains as usual. `ripht serve` rolls on `SIGHUP` too. A closing terminal also sends `SIGHUP`, and then the server drains and stops; under `nohup` or a service manager, `SIGHUP` always rolls. Windows has no `SIGHUP`: there, roll with `roll_workers` in your program, and restart `ripht serve`.
 
 A roll picks up what PHP reads when it starts:
 
@@ -301,6 +313,8 @@ fn main() -> ripht::Result<()> {
 ```
 
 It waits for 150 ms without a further change, or at most a second, and then replaces every worker at once, keeping one old worker serving until a replacement is ready. Any change counts, a metadata change such as `touch` included; reading a file doesn't.
+
+Name source directories only. A file PHP writes there at each start, such as a cache, causes two more reloads; after that the server logs a warning that names the file and leaves it out. A file that gets a new name at each start causes a reload every time, so keep such files out of the watched directories.
 
 ## Worker memory
 

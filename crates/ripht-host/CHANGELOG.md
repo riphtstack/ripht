@@ -4,9 +4,11 @@
 
 ### Added
 
-- `HostRouterConfig::request_body_budget`,
+- `HostRouterConfig::request_body_limit`,
+  `HostRouterConfig::request_body_budget`,
   `HostRouterConfig::request_body_timeout`, and
-  `HostRouterConfig::trusted_proxies`.
+  `HostRouterConfig::trusted_proxies`. `ServeError::RequestBodyTimeout` refuses
+  a timeout of zero before the server binds.
 - `ServerBuilder::connection_idle_timeout` closes a connection that has no open
   request, after 75 seconds unless set. A connection that has not finished its
   TLS handshake closes after 10 seconds.
@@ -36,6 +38,8 @@
   Tokio runtime.
 - Log event `service.accept_failed` (fields `run_id`, `error`) on
   `ripht::service`.
+- Warning `worker.process_left_running` (fields `pid`, `process_pid`) on
+  `ripht::worker` for each process a worker started that could not be ended.
 - Static serving allows files under top-level `/.well-known/` while still
   blocking hidden entries inside it.
 
@@ -136,6 +140,14 @@
 - **Breaking:** `ProcessRegistryError::{Capture, Wait, GroupSignal, Cleanup}`
   carry structured `program`, `pid`/`identity`, and `source` fields and name
   the program and process ID in their messages.
+- **Breaking:** The text of an error holds its cause, and `source()` returns
+  only a cause the text leaves out. A program that prints the whole chain prints
+  each cause once.
+- `RuntimeError::StopFailures` and `RuntimeError::SpawnCleanup` name each
+  reason, and `StopFailures` the slot of each worker that could not be stopped.
+- Errors about the public root, the front controller and the router script name
+  no `[serve]` setting. A public root is refused with "it does not exist" or "it
+  is not a directory".
 - A worker memory limit also covers forked workers. A worker over it finishes
   its request and is replaced every time.
 - A roll starts missing workers and reads the links of the public directory
@@ -227,10 +239,17 @@
 
 ### Fixed
 
+- **On Windows, stopping or replacing a worker could end programs that Ripht did
+  not start.** Windows gives the process ID of a program that has ended to a new
+  one. A worker's job object now ends what that worker started and nothing else.
+  On every system a process is identified by its ID and start time, so a program
+  that got the ID of an ended child or parent is never signaled, reaped or
+  counted as a child. If you run Ripht on Windows, upgrade.
 - A PHP page that is not an event stream runs to its end when its client leaves,
   also after `fastcgi_finish_request()`, and its worker stays.
-- A graceful stop answers the requests that began: queued ones even with one
-  worker, uploads, downloads and a first request that was half sent.
+- A graceful stop finishes the requests that began: queued ones even with one
+  worker, uploads, downloads, the end of a large HTTP/2 response and a first
+  request that was half sent.
 - A forced stop ends a worker that is still starting.
 - PHP's own time limit answers `504`.
 - Uploads up to `request_body_limit` reach PHP whatever bytes they hold.
@@ -268,8 +287,8 @@
 - Managed services stop without blocking other async tasks even when Tokio's
   blocking pool is saturated, and `Service::launch` returns immediately on a
   busy or idle runtime.
-- Processes are identified by PID and start time, so a program that got the PID
-  of an ended child or parent is never signaled, reaped or counted as a child.
+- On Windows, `FilesystemWatcher::watch` names a missing path, and errors show a
+  path as `C:\app` instead of `\\?\C:\app`.
 - On macOS, a process that cannot be read does not keep the rest of its tree
   from being stopped.
 - On Linux, inspecting a process that exits mid-lookup reports it as gone
