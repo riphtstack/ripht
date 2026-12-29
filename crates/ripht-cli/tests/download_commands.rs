@@ -277,7 +277,7 @@ fn a_verified_download_can_only_contain_safe_relative_paths() {
         failed["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("as a PHP build")
+            .ends_with("as a PHP build: the archive contains an invalid path.")
     );
     assert_eq!(project.command(&["use"], true)["data"]["default"], EXISTING);
 }

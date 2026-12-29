@@ -1,6 +1,7 @@
 //! Implementation of `ripht serve`.
 
 use std::error::Error;
+use std::fmt;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
@@ -22,7 +23,7 @@ use super::{
 };
 use crate::handoff::LeasedBuild;
 use crate::locations::{home_problem, served_store_path, settings_problem};
-use crate::problem::{CliProblemCode, Problem};
+use crate::problem::{CliProblemCode, Problem, Source};
 use crate::{LogFormat, ServeArgs, composer};
 
 #[derive(Debug)]
@@ -44,14 +45,15 @@ fn log_filter(log_level: Option<&str>) -> Result<EnvFilter, Box<Problem>> {
         (None, Err(std::env::VarError::NotPresent)) => Ok(EnvFilter::new("info")),
         (None, Err(error)) => Err(error.to_string()),
     };
-    filter.map_err(|error| Box::new(logging_problem().debug(error)))
+    filter.map_err(|error| Box::new(logging_problem(error)))
 }
 
-fn logging_problem() -> Problem {
+fn logging_problem(error: impl fmt::Display) -> Problem {
     Problem::reported(
         CliProblemCode::LoggingInvalid,
         "Check --log-level or RUST_LOG.",
     )
+    .external(Source::Ripht, error)
 }
 
 fn init_logging(log_format: LogFormat, filter: EnvFilter) -> Result<StderrLog, Box<dyn Error>> {
@@ -104,8 +106,7 @@ pub(crate) fn run(
         Ok(filter) => filter,
         Err(problem) => return Err(log_failed_start(&args, *problem)),
     };
-    let _log =
-        init_logging(args.log_format, filter).map_err(|error| logging_problem().debug(error))?;
+    let _log = init_logging(args.log_format, filter).map_err(logging_problem)?;
 
     match run_serve(args, config_file, extensions, build) {
         Ok(None) => Ok(ExitCode::SUCCESS),

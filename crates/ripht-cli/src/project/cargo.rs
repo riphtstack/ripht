@@ -9,6 +9,7 @@
 //! prefix, and detects conflicting `build.rustflags` or string-formatted
 //! target rustflags in ancestor Cargo configs.
 
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use toml_edit::{Document, Item, Table, Value};
 
 use super::edit::{add_entry, last_end, set_value};
 use super::{lock_project, project_target, settings_text, write_settings};
+use crate::problem::toml_reason;
 
 const PROJECT_ENV: &str = "RIPHT_PHP_PROJECT";
 /// Cargo's target for Windows, whose PHP build links the static C runtime.
@@ -89,11 +91,24 @@ pub(crate) fn reference(file: &Path) -> io::Result<()> {
 /// Cargo link the static C runtime the PHP build was compiled against.
 pub(crate) fn reference_in(file: &Path, workspace: &Path) -> io::Result<()> {
     let path = config_path(workspace)?;
+    write_reference(&path, file, workspace).map_err(|error| in_settings(&path, &error))
+}
+
+/// `error` with the Cargo settings file `path` that it is about.
+fn in_settings(path: &Path, error: &impl fmt::Display) -> io::Error {
+    io::Error::other(format!(
+        "'{}': {}",
+        dunce::simplified(path).display(),
+        toml_reason(error)
+    ))
+}
+
+fn write_reference(path: &Path, file: &Path, workspace: &Path) -> io::Result<()> {
     fs::create_dir_all(path.parent().expect("the settings sit in .cargo"))?;
-    let target = project_target(&path)?;
+    let target = project_target(path)?;
     let lock = lock_project(&target, true)?;
     let (text, permissions) = settings_text(&target)?;
-    let mut edited = with_project_env(&text, file, workspace, &path)?;
+    let mut edited = with_project_env(&text, file, workspace)?;
     if cfg!(windows) {
         edited = with_crt_static(&edited)?;
     }
@@ -115,9 +130,9 @@ fn config_path(workspace: &Path) -> io::Result<PathBuf> {
     })
 }
 
-/// The settings `text` at `path` with `RIPHT_PHP_PROJECT` naming `file`, relative to
-/// the workspace.
-fn with_project_env(text: &str, file: &Path, workspace: &Path, path: &Path) -> io::Result<String> {
+/// The settings `text` with `RIPHT_PHP_PROJECT` naming `file`, relative to the
+/// workspace.
+fn with_project_env(text: &str, file: &Path, workspace: &Path) -> io::Result<String> {
     let file = dunce::simplified(file);
     let reference = file
         .strip_prefix(dunce::simplified(workspace))
@@ -139,8 +154,7 @@ fn with_project_env(text: &str, file: &Path, workspace: &Path, path: &Path) -> i
             return Ok(text.to_owned());
         }
         return Err(io::Error::other(format!(
-            "{} already sets {PROJECT_ENV}. This Cargo workspace can use one Ripht project file.",
-            path.display()
+            "{PROJECT_ENV} is already set. This Cargo workspace can use one Ripht project file."
         )));
     }
 
@@ -234,11 +248,11 @@ pub(crate) fn crt_static_conflict(
     cargo_home: Option<&Path>,
 ) -> io::Result<Option<String>> {
     let own = config_path(workspace)?;
-    let (text, _) = settings_text(&own)?;
-    if with_crt_static(&text)? == text {
+    let (text, _) = settings_text(&own).map_err(|error| in_settings(&own, &error))?;
+    if with_crt_static(&text).map_err(|error| in_settings(&own, &error))? == text {
         return Ok(None);
     }
-    let original = Document::parse(text).map_err(io::Error::other)?;
+    let original = Document::parse(text).map_err(|error| in_settings(&own, &error))?;
     let mut build =
         std::env::var_os("CARGO_BUILD_RUSTFLAGS").map(|_| "CARGO_BUILD_RUSTFLAGS".to_owned());
     let mut targeted = has_target_rustflags(&original);
@@ -257,9 +271,9 @@ pub(crate) fn crt_static_conflict(
             let text = match fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(in_settings(&path, &error)),
             };
-            let config = Document::parse(text).map_err(io::Error::other)?;
+            let config = Document::parse(text).map_err(|error| in_settings(&path, &error))?;
             if windows_rustflags(&config).is_some_and(Item::is_str) {
                 return Ok(Some(format!(
                     "{} sets [target.{WINDOWS_TARGET}] rustflags as a string, which Cargo cannot merge with `ripht use`. Write them as an array instead.",
@@ -384,13 +398,7 @@ mod tests {
     fn the_project_reference_is_relative_to_the_workspace() {
         let workspace = Path::new("/work/app");
 
-        let config = with_project_env(
-            "",
-            &workspace.join("ripht.toml"),
-            workspace,
-            Path::new("/work/app/.cargo/config.toml"),
-        )
-        .unwrap();
+        let config = with_project_env("", &workspace.join("ripht.toml"), workspace).unwrap();
 
         assert_eq!(
             config,
@@ -469,7 +477,6 @@ mod tests {
             "",
             &workspace.join("crates").join("app").join("ripht.toml"),
             workspace,
-            Path::new("/work/.cargo/config.toml"),
         )
         .unwrap();
 

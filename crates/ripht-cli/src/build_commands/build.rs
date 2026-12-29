@@ -221,9 +221,8 @@ impl Session {
                 Some(crate::problem::ProblemPhase::Download),
                 Problem::reported(
                     CliProblemCode::SourceArchiveInvalid,
-                    "Ripht could not open the downloaded Rust source.",
-                )
-                .debug(error),
+                    format!("Ripht could not open the downloaded Rust source: {error}."),
+                ),
             )
         })?;
         let artifact = scratch.path().join("artifact");

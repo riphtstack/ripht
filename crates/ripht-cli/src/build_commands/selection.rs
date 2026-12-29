@@ -137,7 +137,7 @@ impl Session {
                         CliProblemCode::ConfigWriteFailed,
                         format!("Ripht could not connect Cargo to '{}'.", file.display()),
                     )
-                    .debug(error),
+                    .external(Source::Cargo, error),
                 )
             })?;
             set_project_build(file, pin).map_err(|error| {

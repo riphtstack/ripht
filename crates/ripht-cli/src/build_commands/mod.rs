@@ -284,9 +284,8 @@ impl Session {
 
     fn parse_name(&self, name: &str) -> Result<BuildName, Box<dyn Error>> {
         BuildName::parse(name)
-            .map_err(|error| self.problem(None,
-                Problem::reported(CliProblemCode::SelectorInvalid, format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.", name.escape_default()))
-                    .debug(error)
+            .map_err(|_| self.problem(None,
+                Problem::reported(CliProblemCode::SelectorInvalid, format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.", name.escape_default()))
             ))
     }
 

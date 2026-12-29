@@ -180,6 +180,20 @@ fn a_store_that_cannot_be_read_is_named() {
 }
 
 #[test]
+fn a_refused_build_name_comes_with_the_whole_rule() {
+    let temp = tempdir().unwrap();
+    let output = ripht_command(temp.path())
+        .args(["use", "builtin"])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "error: 'builtin' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.\n"
+    );
+}
+
+#[test]
 fn a_command_reads_the_project_file_that_config_names() {
     let temp = tempdir().unwrap();
     fs::write(temp.path().join("cedar.toml"), "[php]\nbuild = 5\n").unwrap();
@@ -307,6 +321,7 @@ fn a_failed_start_is_logged_in_the_format_that_was_asked_for() {
         let text = start("compact");
         assert!(text.contains("ripht serve failed"), "{text}");
         assert!(text.contains(reason), "{text}");
+        assert!(!text.contains("RIPHT_DEBUG"), "{text}");
     }
 }
 

@@ -104,17 +104,16 @@ struct UseCommand {
 
 impl UseCommand {
     fn choose(&self, requested: &str, global: bool) -> Result<(), Box<dyn Error>> {
-        let name = BuildName::parse(requested).map_err(|error| {
+        let name = BuildName::parse(requested).map_err(|_| {
             self.problem(
                 None,
                 Problem::reported(
                     CliProblemCode::SelectorInvalid,
                     format!(
-                        "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.",
+                        "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.",
                         requested.escape_default()
                     ),
-                )
-                .debug(error),
+                ),
             )
         })?;
         let project = self.project.as_deref().filter(|_| !global);
