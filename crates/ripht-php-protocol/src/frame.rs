@@ -19,8 +19,9 @@
 //!
 //! The first message in each direction is a **handshake message**, and it has the
 //! one layout every protocol version reads: a single length, then JSON with a
-//! `protocol` field ([`write_versioned_frame`], [`read_versioned_frame`]). Two
-//! sides built for different versions can therefore name both versions.
+//! `protocol` field ([`write_versioned_frame`], [`read_versioned_frame`]). The
+//! worker reads first, so a worker whose host has another version ends with an
+//! error that names both.
 //!
 //! Tagged enums serialize with `"kind": "<snake_case variant>"`:
 //!
@@ -171,7 +172,9 @@ pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = 128 * 1024 * 1024;
 /// Environment variable set by `ripht-host` to launch a binary in worker mode
 /// (`RIPHT_WORKER`).
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
-/// Expected value of [`WORKER_ENV`] for protocol v12 (`"worker-v12"`).
+/// The value `ripht-host` gives [`WORKER_ENV`]: `worker-v` and
+/// [`PROTOCOL_VERSION`]. A worker starts for every version, so that its
+/// handshake can refuse the wrong one by name.
 pub const WORKER_TOKEN: &str = "worker-v12";
 /// Environment variable enabling PHP function-call trace observer registration
 /// inside a worker (`RIPHT_WORKER_FUNCTION_TRACING`).

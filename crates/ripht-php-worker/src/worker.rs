@@ -69,10 +69,7 @@ use ripht_php_protocol::{
 /// a CLI flag keeps it out of the executable's normal argument parsing.
 pub use ripht_php_protocol::WORKER_ENV;
 
-/// Expected value of [`WORKER_ENV`], tied to the wire protocol version.
-///
-/// Matching on the versioned token lets mismatched host and worker binaries
-/// reject each other immediately instead of failing mid-handshake.
+/// The value a host gives [`WORKER_ENV`]: `worker-v` and its protocol version.
 pub use ripht_php_protocol::WORKER_TOKEN;
 
 /// Reports whether the host asked this worker to register PHP's function
@@ -99,9 +96,13 @@ pub use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
 ///
 /// Call this at the very start of `main`, before parsing CLI arguments. When
 /// it returns `true`, run [`PhpWorker::serve`] and exit.
+///
+/// It is `true` for a host of any protocol version. [`PhpWorker::serve`]
+/// refuses a version other than its own and names both.
 #[must_use]
 pub fn is_worker_process() -> bool {
-    std::env::var_os(WORKER_ENV).is_some_and(|value| value == WORKER_TOKEN)
+    std::env::var_os(WORKER_ENV)
+        .is_some_and(|value| value.as_encoded_bytes().starts_with(b"worker-v"))
 }
 
 /// Runtime identity returned by a worker's bootstrap closure after starting
@@ -1062,17 +1063,6 @@ mod tests {
     #[cfg(unix)]
     use std::os::fd::{AsFd, AsRawFd};
 
-    /// The re-exec token names the protocol it belongs to.
-    ///
-    /// Two constants that must agree, in two files: a host and a worker from
-    /// different builds should refuse each other at the environment rather than
-    /// midway through a handshake, which only works if the token moves when the
-    /// protocol does.
-    #[test]
-    fn the_worker_token_names_the_protocol_version() {
-        assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
-    }
-
     fn unstarted_worker() -> PhpWorker<(), impl FnOnce(()) -> Result<WorkerEngine, io::Error>> {
         PhpWorker::new(|()| Err(io::Error::other("engine is not started in this test")))
     }
@@ -1179,9 +1169,10 @@ mod tests {
         ));
     }
 
-    /// Absence of the variable is not a worker, and neither is a wrong value.
+    /// A worker of another version has to start, because only its handshake
+    /// can name both versions.
     #[test]
-    fn only_the_exact_token_marks_a_worker_process() {
+    fn the_token_of_every_version_marks_a_worker_process() {
         // SAFETY: sound while the suite runs one test at a time
         // (`--test-threads=1`, as every gate runs it): libtest's main thread
         // only waits, so nothing else reads the environment meanwhile.
@@ -1190,20 +1181,20 @@ mod tests {
         }
         assert!(!is_worker_process());
 
-        // SAFETY: as above.
-        unsafe {
-            std::env::set_var(WORKER_ENV, "worker-v6");
+        for (value, worker) in [
+            (WORKER_TOKEN, true),
+            ("worker-v11", true),
+            ("worker-v13", true),
+            ("", false),
+            ("1", false),
+            ("worker", false),
+        ] {
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var(WORKER_ENV, value);
+            }
+            assert_eq!(is_worker_process(), worker, "{value:?}");
         }
-        assert!(
-            !is_worker_process(),
-            "a token from another protocol is not this worker"
-        );
-
-        // SAFETY: as above.
-        unsafe {
-            std::env::set_var(WORKER_ENV, WORKER_TOKEN);
-        }
-        assert!(is_worker_process());
 
         // SAFETY: as above.
         unsafe {
@@ -1218,7 +1209,7 @@ mod tests {
         // it to PHP grants no authority, and avoiding process-environment
         // mutation keeps this safe if a consumer starts helper threads before
         // its engine bootstrap.
-        // SAFETY: as in `only_the_exact_token_marks_a_worker_process`.
+        // SAFETY: as in `the_token_of_every_version_marks_a_worker_process`.
         unsafe {
             std::env::remove_var(ripht_php_protocol::WORKER_TRACE_ENV);
         }
