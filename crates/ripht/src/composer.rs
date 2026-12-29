@@ -91,6 +91,7 @@ impl Composer {
             ));
         }
         let dir = std::path::absolute(dir.into())?;
+        let dir = ripht_php_sapi::php_path(&dir);
         Self::prepare(&dir).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -100,7 +101,6 @@ impl Composer {
     }
 
     fn prepare(dir: &Path) -> io::Result<Self> {
-        let dir = ripht_php_sapi::php_path(dir);
         let program = env::current_exe()?;
         let program = program.canonicalize().map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", program.display()))
@@ -111,9 +111,9 @@ impl Composer {
         let path = env::join_paths(iter::once(program_dir.clone()).chain(path))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
 
-        let phar = ripht_composer::ensure_phar(&dir)?;
+        let phar = ripht_composer::ensure_phar(dir)?;
         let scripts = [
-            (ENTRY, &*entry_script(&phar, &dir)),
+            (ENTRY, &*entry_script(&phar, dir)),
             #[cfg(windows)]
             BATCH,
         ];

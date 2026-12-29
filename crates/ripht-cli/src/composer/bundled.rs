@@ -34,7 +34,8 @@ pub(super) fn phar() -> Result<PathBuf, String> {
 /// Returns `composer.phar` in the Ripht home `home`, written first when it is missing or differs.
 pub(crate) fn ensure_phar(home: &Path) -> Result<PathBuf, String> {
     let dir = home.join(DIR);
-    ripht_composer::ensure_phar(&php_path(&dir)).map_err(|error| {
+    let dir = php_path(&dir);
+    ripht_composer::ensure_phar(&dir).map_err(|error| {
         format!(
             "Ripht couldn't write Composer to '{}': {error}",
             dir.display()
