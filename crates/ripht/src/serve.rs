@@ -2514,8 +2514,10 @@ mod tests {
             "RIPHT_WORKER_TEMPLATE",
             "RIPHT_WORKER_CHILD_ENTRY",
             "RIPHT_LINKED_WORKER",
-            "RIPHT_CHILD_PROCESS",
         ];
+        if cfg!(feature = "native") {
+            names.push("RIPHT_CHILD_PROCESS");
+        }
         if cfg!(windows) {
             names.push("ripht_worker_drain_on_signal");
         }
