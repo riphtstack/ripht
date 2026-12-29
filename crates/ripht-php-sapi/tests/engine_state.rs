@@ -29,8 +29,8 @@ static PARKED: AtomicBool = AtomicBool::new(false);
 static RELEASE: AtomicBool = AtomicBool::new(false);
 
 static PARK_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Bool, 0)];
-static FALLBACK_ARGINFO: [ArgInfo; 1] =
-    [ArgInfo::return_type(NativeType::Bool, 0)];
+static MISSING_FRAME_ARGINFO: [ArgInfo; 1] =
+    [ArgInfo::return_type(NativeType::Mixed, 0)];
 
 /// Holds the engine on the calling thread until the probe says otherwise.
 ///
@@ -44,42 +44,38 @@ unsafe extern "C" fn zif_ripht_engine_park(
     // SAFETY: PHP supplies both pointers for this active native invocation;
     // `invoke` holds callback-scoped engine authority and contains all panics.
     let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            PhpValue::Bool(false),
-            |_| {
-                PARKED.store(true, Ordering::Release);
+        native::invoke(execute_data, return_value, |_| {
+            PARKED.store(true, Ordering::Release);
 
-                // Bounded so a regression fails the test instead of hanging the
-                // whole suite behind a native that never returns.
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !RELEASE.load(Ordering::Acquire)
-                    && Instant::now() < deadline
-                {
-                    std::hint::spin_loop();
-                }
+            // Bounded so a regression fails the test instead of hanging the
+            // whole suite behind a native that never returns.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !RELEASE.load(Ordering::Acquire) && Instant::now() < deadline
+            {
+                std::hint::spin_loop();
+            }
 
-                Ok(PhpValue::Bool(true))
-            },
-        )
+            Ok(PhpValue::Bool(true))
+        })
     };
 }
 
-unsafe extern "C" fn zif_ripht_missing_frame_fallback(
+/// Returns `true` to PHP unless the refused call writes `null` over it.
+unsafe extern "C" fn zif_ripht_missing_frame(
     _execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP supplies the return slot. Passing a null call frame is the
-    // malformed-input fixture: `invoke` must write the guarded fallback before
-    // returning `MissingCallFrame`, and the handler must never run.
+    const IS_TRUE: u32 = 3;
+
+    // SAFETY: PHP supplies the return slot, which holds nothing to release.
+    // Passing a null call frame is the malformed-input fixture:
+    // `invoke` must write `null` before returning `MissingCallFrame`, and the
+    // handler must never run.
     let _ = unsafe {
-        native::invoke(
-            std::ptr::null_mut(),
-            return_value,
-            PhpValue::Bool(true),
-            |_| panic!("malformed call frame must not reach the handler"),
-        )
+        (*return_value).type_info = IS_TRUE;
+        native::invoke(std::ptr::null_mut(), return_value, |_| {
+            panic!("malformed call frame must not reach the handler")
+        })
     };
 }
 
@@ -99,9 +95,9 @@ fn park_native() -> &'static [Function] {
         // handler deliberately supplies a malformed frame to the safe wrapper.
         unsafe {
             Function::new_unchecked(
-                c"ripht_missing_frame_fallback".as_ptr(),
-                zif_ripht_missing_frame_fallback,
-                FALLBACK_ARGINFO
+                c"ripht_missing_frame".as_ptr(),
+                zif_ripht_missing_frame,
+                MISSING_FRAME_ARGINFO
                     .as_ptr()
                     .cast(),
                 0,

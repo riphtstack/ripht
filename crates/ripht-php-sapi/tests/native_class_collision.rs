@@ -23,9 +23,7 @@ unsafe extern "C" fn zim_noop(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |_| {
-            Ok(PhpValue::Null)
-        })
+        native::invoke(execute_data, return_value, |_| Ok(PhpValue::Null))
     };
 }
 

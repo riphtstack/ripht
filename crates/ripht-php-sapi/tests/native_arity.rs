@@ -33,7 +33,7 @@ unsafe extern "C" fn zif_ripht_arity_none(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             NONE_CALLS.fetch_add(1, Ordering::Relaxed);
 
@@ -48,7 +48,7 @@ unsafe extern "C" fn zif_ripht_arity_two(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(2)?;
             TWO_CALLS.fetch_add(1, Ordering::Relaxed);
 
@@ -148,20 +148,9 @@ fn php_reports_the_declared_required_argument_count() {
     // cost of dispatch.
     assert_eq!(parsed["none_returns"], "none", "{body}");
     assert_eq!(parsed["two_returns"], "two", "{body}");
-    assert_eq!(
-        parsed["none_extra_returns"],
-        serde_json::Value::Null,
-        "{body}"
-    );
-    assert_eq!(
-        parsed["two_extra_returns"],
-        serde_json::Value::Null,
-        "{body}"
-    );
-    assert_eq!(
-        parsed["finish_extra_throws"], "ArgumentCountError",
-        "{body}"
-    );
+    for refused in ["none_extra", "two_extra", "finish_extra"] {
+        assert_eq!(parsed[refused], "ArgumentCountError", "{body}");
+    }
     assert_eq!(NONE_CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(TWO_CALLS.load(Ordering::Relaxed), 1);
 }

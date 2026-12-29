@@ -46,6 +46,18 @@ class StdClassChild extends stdClass
 {
 }
 
+/** What the round trip throws for `$value`, or `null` when it returns. */
+function refusal(mixed $value): ?string
+{
+    try {
+        ripht_roundtrip_data_value($value);
+    } catch (Error $error) {
+        return $error->getMessage();
+    }
+
+    return null;
+}
+
 $checks = [];
 
 $fromRust = ripht_make_data_map();
@@ -87,19 +99,22 @@ $checks['packed array remains array'] = ripht_roundtrip_data_value([1, 2]) === [
 $checks['associative array remains array'] = ripht_roundtrip_data_value(['a' => 1]) === ['a' => 1];
 $checks['empty array remains array'] = ripht_roundtrip_data_value([]) === [];
 
-$checks['user object is refused'] = ripht_roundtrip_data_value(new MagicObject()) === null;
+$unsupportedObject = 'PHP value type object is not supported by this native bridge';
+$checks['user object is refused'] = refusal(new MagicObject()) === $unsupportedObject;
 $checks['magic methods are not invoked'] = MagicObject::$calls === 0;
-$checks['property-hook object is refused'] = ripht_roundtrip_data_value(new HookedObject()) === null;
+$checks['property-hook object is refused'] = refusal(new HookedObject()) === $unsupportedObject;
 $checks['property hooks are not invoked'] = HookedObject::$reads === 0;
-$checks['stdClass subclass is refused'] = ripht_roundtrip_data_value(new StdClassChild()) === null;
-$checks['closure is refused'] = ripht_roundtrip_data_value(static fn (): null => null) === null;
+$checks['stdClass subclass is refused'] = refusal(new StdClassChild()) === $unsupportedObject;
+$checks['closure is refused'] = refusal(static fn (): null => null) === $unsupportedObject;
 
 $resource = fopen('php://memory', 'r+');
-$checks['resource is refused'] = ripht_roundtrip_data_value($resource) === null;
+$checks['resource is refused'] = refusal($resource)
+    === 'PHP value type resource is not supported by this native bridge';
 fclose($resource);
 
 $cycle = new stdClass();
 $cycle->self = $cycle;
-$checks['map cycle is bounded'] = ripht_roundtrip_data_value($cycle) === null;
+$checks['map cycle is bounded'] = refusal($cycle)
+    === 'PHP array nesting exceeds the native bridge limit';
 
 echo json_encode($checks, JSON_THROW_ON_ERROR), "\n";

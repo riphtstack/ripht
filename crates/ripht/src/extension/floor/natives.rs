@@ -830,7 +830,9 @@ fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
 ///
 /// A child's handle blocks until its data arrives, and only on macOS does the run's
 /// time limit end that wait, so PHP reads after `ripht_fd_poll` reported the handle
-/// readable.
+/// readable. A signal handler that `pcntl_signal` installed with
+/// `restart_syscalls: false` ends the wait with a refusal on Linux; on macOS the read
+/// waits on.
 fn fd_read(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     let handle = handle_arg(call, 1)?;
     let max = call.arg_value(2)?.int()?;
@@ -1031,6 +1033,11 @@ fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> PhpRe
 /// child's process handle on Windows (exit code 1). A pid reaped here is answered
 /// `{ok: true}` without a signal, since the pid may now belong to another
 /// process. Any other pid is refused `unknown_process`.
+///
+/// A child of a served request leaves `SIGINT` and `SIGTERM` to the server, so
+/// `posix_kill` with one of them does not end it and this function does. Such a
+/// signal still cuts a wait in the child short, such as `usleep` or
+/// `stream_select`.
 fn process_kill(call: &Call<'_>) -> PhpResult<PhpValue> {
     let pid = call.arg_value(1)?.int()?;
 

@@ -1,5 +1,4 @@
-//! A handler under `native::invoke_throwing` throws PHP exceptions instead of
-//! returning a fallback value.
+//! A handler under `native::invoke` throws its errors as PHP exceptions.
 //!
 //! Its own test binary: registering host natives requires `SapiConfig` before
 //! the first `start()`, and PHP boots once per process.
@@ -53,7 +52,7 @@ unsafe extern "C" fn zif_ripht_throw_slot(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     report(unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(2)?;
             let key = call.typed_arg(1, ZvalRef::string)?;
             let limit = call.typed_arg(2, ZvalRef::int)?;
@@ -79,7 +78,7 @@ unsafe extern "C" fn zif_ripht_throw_kind(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     report(unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             let kind = call.typed_arg(1, ZvalRef::string)?;
             match kind {
                 "type" => Err(PhpException::type_error("not a ripht type")),
@@ -143,7 +142,7 @@ unsafe extern "C" fn zif_ripht_throw_coded(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     report(unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             Err(match call.typed_arg(1, ZvalRef::string)? {
                 "argument_type" => {
                     PhpException::argument_type(1, "int").with_code(11)
@@ -229,7 +228,7 @@ fn assert_refused_without_an_engine() {
     // SAFETY: the engine has not started, so the entry is refused before
     // either pointer is read; `execute_data` is never dereferenced.
     let outcome = unsafe {
-        native::invoke_throwing(
+        native::invoke(
             std::ptr::NonNull::<c_void>::dangling().as_ptr(),
             slot.as_mut_ptr(),
             |_| {

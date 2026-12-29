@@ -25,9 +25,7 @@ unsafe extern "C" fn zif_ripht_duplicate_probe(
     // Startup is refused before PHP registers this handler, so the test never
     // reaches it.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
-            Ok(PhpValue::Int(0))
-        })
+        native::invoke(execute_data, return_value, |_| Ok(PhpValue::Int(0)))
     };
 }
 
