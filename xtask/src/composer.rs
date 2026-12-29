@@ -196,7 +196,7 @@ fn ensure_licenses(phar: &BTreeMap<&str, &[u8]>, licenses: &str) -> DynResult<()
         edits.push_str(&format!("\nName {path}, its source and its license.\n"));
     }
     for path in named.difference(&held) {
-        edits.push_str(&format!("\nRemove what names {path}.\n"));
+        edits.push_str(&format!("\nRemove the entry for {path}.\n"));
     }
     if edits.is_empty() {
         return Ok(());
@@ -517,7 +517,7 @@ const SHA256: &str = "0000";
             assert!(error.contains(&edit), "{error}");
         }
         assert!(
-            error.contains("Remove what names vendor/cedar/cable/roots.pem.\n"),
+            error.contains("Remove the entry for vendor/cedar/cable/roots.pem.\n"),
             "{error}"
         );
         assert!(!error.contains("composer/composer\n"), "{error}");
