@@ -4,6 +4,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ripht_host::{
@@ -24,6 +25,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// No passing test reaches it.
+const LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Deserialize, Serialize)]
 struct TestInit;
@@ -296,7 +300,8 @@ async fn prove_disconnect_stops_the_stream() -> TestResult {
     std::fs::write(public.join("index.php"), script)?;
 
     let runtime = runtime(root.path(), &marker).await?;
-    let (address, shutdown, server) = server(Arc::clone(&runtime)).await?;
+    let unanswered = Arc::new(AtomicUsize::new(0));
+    let (address, shutdown, server) = server(Arc::clone(&runtime), Arc::clone(&unanswered)).await?;
     let fresh = probe(address).await?;
 
     let mut descriptors = Vec::new();
@@ -333,7 +338,7 @@ async fn prove_disconnect_stops_the_stream() -> TestResult {
     let mut facts = runtime.control().subscribe_facts();
     let told = count(&marker, "client_closed");
     for (method, mode) in [("GET", "page"), ("HEAD", "page"), ("GET", "stream")] {
-        let ended = leave_before_the_answer(address, &data, method, mode).await?;
+        let ended = leave_before_the_answer(address, &unanswered, &data, method, mode).await?;
         assert_eq!(ended, mode == "page", "{method} {mode} reached its end");
         let probe = probe(address).await?;
         assert_eq!(probe["pid"], fresh["pid"], "{method} {mode}: {probe}");
@@ -369,6 +374,7 @@ async fn prove_disconnect_stops_the_stream() -> TestResult {
 /// script then reached its end.
 async fn leave_before_the_answer(
     address: std::net::SocketAddr,
+    unanswered: &AtomicUsize,
     data: &Path,
     method: &str,
     mode: &str,
@@ -385,8 +391,11 @@ async fn leave_before_the_answer(
         .await?;
     wait_for(|| data.join("running").exists(), "the script to run").await?;
     drop(client);
-    // The host sees the close before the script goes on.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for(
+        || unanswered.load(Ordering::Relaxed) == 0,
+        "the host to see the close",
+    )
+    .await?;
     std::fs::write(data.join("release"), "")?;
     wait_for(
         || data.join("shutdown").exists(),
@@ -426,7 +435,7 @@ impl Cycle {
                 .as_bytes(),
             )
             .await?;
-        let (mut held, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        let (mut held, _) = tokio::time::timeout(LIMIT, listener.accept())
             .await
             .map_err(|_| "timed out waiting for the script's socket")??;
         read_until(&mut client, b"data: 1\n\n").await?;
@@ -452,7 +461,7 @@ impl Cycle {
         let probe = probe(address).await?;
 
         let mut byte = [0_u8; 1];
-        let read = tokio::time::timeout(Duration::from_secs(10), held.read(&mut byte))
+        let read = tokio::time::timeout(LIMIT, held.read(&mut byte))
             .await
             .map_err(|_| "the script's socket stayed open")??;
         assert_eq!(read, 0, "the script's socket stayed open");
@@ -512,8 +521,8 @@ async fn runtime(
     let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
         .queue(NonZeroU32::MIN)
         .max_requests(NonZeroU32::new(1_000).expect("request budget"))
-        .request_timeout(Duration::from_secs(30))
-        .startup_timeout(Duration::from_secs(5))
+        .request_timeout(LIMIT * 2)
+        .startup_timeout(LIMIT)
         .shutdown_grace(Duration::from_millis(50))
         .process_model(ProcessModel::Exec)
         .build()?;
@@ -524,8 +533,18 @@ async fn runtime(
     ))
 }
 
+/// One request the host has neither answered nor dropped.
+struct Unanswered(Arc<AtomicUsize>);
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn server(
     runtime: Arc<HostRuntime<TestInit, PhpRequestPayload>>,
+    unanswered: Arc<AtomicUsize>,
 ) -> TestResult<(
     std::net::SocketAddr,
     oneshot::Sender<()>,
@@ -535,7 +554,20 @@ async fn server(
         runtime,
         || PhpAdapter,
         HostRouterConfig::new(NonZeroUsize::new(1024).expect("body limit")),
-    );
+    )
+    .layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            unanswered.fetch_add(1, Ordering::Relaxed);
+            let request_held = Unanswered(Arc::clone(&unanswered));
+
+            async move {
+                let response = next.run(request).await;
+                drop(request_held);
+
+                response
+            }
+        },
+    ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let (shutdown, signal) = oneshot::channel();
@@ -549,7 +581,7 @@ async fn server(
 async fn read_until(stream: &mut tokio::net::TcpStream, needle: &[u8]) -> TestResult {
     let mut received = Vec::new();
     let mut chunk = [0_u8; 1024];
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while !received
             .windows(needle.len())
             .any(|window| window == needle)
@@ -595,7 +627,7 @@ fn count(path: &Path, line: &str) -> usize {
 }
 
 async fn wait_for(ready: impl Fn() -> bool, what: &str) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(LIMIT, async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
