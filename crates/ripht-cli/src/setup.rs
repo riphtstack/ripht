@@ -372,8 +372,9 @@ fn prepare_composer(
 
 /// Publishes the release's build and makes the build named for its PHP version
 /// the default: `ripht serve` runs only the PHP its own release was built with.
-/// The installer puts `launcher` at `destination` in `directory` afterward. The
-/// launcher that is there is read only to learn which build it replaces.
+/// The installer creates `directory` first and puts `launcher` at `destination`
+/// in it afterward. The launcher that is there is read only to learn which build
+/// it replaces.
 #[cfg(windows)]
 #[cfg_attr(
     not(feature = "composer"),
@@ -387,8 +388,7 @@ fn publish_only(
 ) -> Result<(), Box<dyn Error>> {
     let json = release.json;
     #[cfg(feature = "composer")]
-    {
-        fs::create_dir_all(directory).map_err(|error| file_problem(json, directory, &error))?;
+    if directory.is_dir() {
         prepare_composer(release, destination, launcher)?;
     }
     let previous =
