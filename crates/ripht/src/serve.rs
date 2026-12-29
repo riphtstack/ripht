@@ -282,7 +282,8 @@ impl PhpBuildServer {
 
     /// Applies the limits ([`Config::limits`]) and the trusted reverse proxies of
     /// `[serve]` in `config`, but not its workers or address. A setting that
-    /// `config` lacks keeps its value.
+    /// `config` lacks keeps its value. A later [`pool`](Self::pool) call replaces
+    /// the request timeout.
     ///
     /// [`new`](Self::new) does this with the configuration of its application plan.
     #[must_use]
