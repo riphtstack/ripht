@@ -99,12 +99,7 @@ impl Composer {
         }
         let dir = std::path::absolute(dir.into())?;
         let dir = ripht_php_sapi::php_path(&dir);
-        Self::prepare(&dir).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot prepare Composer in {}: {error}", dir.display()),
-            )
-        })
+        Self::prepare(&dir).map_err(|error| cannot_prepare(&dir, &error))
     }
 
     fn prepare(dir: &Path) -> io::Result<Self> {
@@ -112,19 +107,13 @@ impl Composer {
         let program = program.canonicalize().map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", program.display()))
         })?;
-        let program_dir = dir.join(program_id(&program)?);
+        let program_dir = dir.join(program_id(&program, &program)?);
         let path = env::var_os("PATH");
         let path = path.iter().flat_map(env::split_paths);
         let path = env::join_paths(iter::once(program_dir.clone()).chain(path))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
 
-        let phar = ripht_composer::ensure_phar(dir)?;
-        let scripts = [
-            (ENTRY, &*entry_script(&phar, dir)),
-            #[cfg(windows)]
-            BATCH,
-        ];
-        ensure_program_dir(&program_dir, &program, &scripts)?;
+        ensure_files(dir, &program_dir, &program)?;
         Ok(Self {
             php: program_dir.join(PHP),
             entry: program_dir.join(ENTRY),
@@ -157,6 +146,30 @@ impl Composer {
     }
 }
 
+/// Writes the files that [`Composer::in_dir`] needs in `dir` when `program` calls it. On Windows,
+/// `program` can still be missing when it will be a hard link to `file`; elsewhere `file` is
+/// `program`.
+#[doc(hidden)]
+pub fn prepare_for(dir: &Path, program: &Path, file: &Path) -> io::Result<()> {
+    let dir = ripht_php_sapi::php_path(dir);
+    let prepare = || {
+        let (Some(directory), Some(name)) = (program.parent(), program.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let program = directory.canonicalize()?.join(name);
+        let file = if cfg!(windows) { file } else { &program };
+        ensure_files(&dir, &dir.join(program_id(&program, file)?), file)
+    };
+    prepare().map_err(|error| cannot_prepare(&dir, &error))
+}
+
+fn cannot_prepare(dir: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("cannot prepare Composer in {}: {error}", dir.display()),
+    )
+}
+
 /// Whether `argv0` names the `php` that [`Composer::in_dir`] made for this program, in any
 /// directory.
 #[doc(hidden)]
@@ -166,7 +179,7 @@ pub fn is_php_of_composer(argv0: &OsStr) -> bool {
     }
     let id = env::current_exe()
         .and_then(|program| program.canonicalize())
-        .and_then(|program| program_id(&program));
+        .and_then(|program| program_id(&program, &program));
     match (invoked_path(argv0), id) {
         (Some(php), Ok(id)) => php
             .parent()
@@ -182,12 +195,12 @@ fn was_started_as_php() -> bool {
 }
 
 /// Names the directory of `program`. A hard link stays on the old file when an update replaces
-/// `program`, so on Windows the name changes with the file.
-fn program_id(program: &Path) -> io::Result<String> {
+/// `program`, so on Windows the name changes with `file`, which `program` is or will be.
+fn program_id(program: &Path, file: &Path) -> io::Result<String> {
     let mut hasher = DefaultHasher::new();
     program.hash(&mut hasher);
     if cfg!(windows) {
-        let file = fs::metadata(program)?;
+        let file = fs::metadata(file)?;
         (file.len(), file.modified()?).hash(&mut hasher);
     }
     Ok(format!("{:016x}", hasher.finish()))
@@ -198,6 +211,16 @@ fn entry_script(phar: &Path, dir: &Path) -> String {
     include_str!("composer/entry.php")
         .replace("{version}", ripht_composer::VERSION)
         .replace("{phar}", &phar.to_string_lossy())
+}
+
+fn ensure_files(dir: &Path, program_dir: &Path, program: &Path) -> io::Result<()> {
+    let phar = ripht_composer::ensure_phar(dir)?;
+    let scripts = [
+        (ENTRY, &*entry_script(&phar, dir)),
+        #[cfg(windows)]
+        BATCH,
+    ];
+    ensure_program_dir(program_dir, program, &scripts)
 }
 
 /// Puts `scripts`, by name and text, and a link to `program` in `dir`.

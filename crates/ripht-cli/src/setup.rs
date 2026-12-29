@@ -9,7 +9,8 @@
 //! `php` into the target `bin/` directory (leaving any pre-existing non-Ripht
 //! `php` untouched). On Windows, the external installer places `ripht.exe` and
 //! `php.exe` after this command publishes the runtime. Everything `ripht serve`
-//! needs in the Ripht home is there afterward, so the home can be read-only.
+//! and `ripht composer` need in the Ripht home is there afterward, so the home
+//! can be read-only.
 
 use std::error::Error;
 use std::fs;
@@ -102,7 +103,7 @@ pub(crate) fn install(
     }
     #[cfg(windows)]
     {
-        publish_only(&release, &destination)
+        publish_only(&release, &launcher, &directory, &destination)
     }
 }
 
@@ -296,6 +297,10 @@ fn install_launcher(
             .persist(destination)
             .map_err(|error| file_problem(json, destination, &error.error))?;
     }
+    #[cfg(feature = "composer")]
+    for program in [destination, &published.lease.worker()] {
+        prepare_composer(release, program, program)?;
+    }
     let php = directory.join("php");
     let managed_php =
         ensure_php_link(&php, destination).map_err(|error| file_problem(json, &php, &error))?;
@@ -348,14 +353,44 @@ fn install_launcher(
     Ok(())
 }
 
+/// Writes what `ripht composer` needs when `program`, which is or will be `file`, runs it.
+#[cfg(feature = "composer")]
+fn prepare_composer(
+    release: &Release<'_>,
+    program: &Path,
+    file: &Path,
+) -> Result<(), Box<dyn Error>> {
+    crate::composer::bundled::prepare_for(release.home, program, file).map_err(|problem| {
+        render_problem(
+            release.json,
+            CommandName::Setup,
+            Some(ProblemPhase::Tools),
+            problem,
+        )
+    })
+}
+
 /// Publishes the release's build and makes the build named for its PHP version
 /// the default: `ripht serve` runs only the PHP its own release was built with.
-/// The launcher at `destination`
-/// is read only to learn which build it replaces, and nothing is written
-/// outside the store.
+/// The installer puts `launcher` at `destination` in `directory` afterward. The
+/// launcher that is there is read only to learn which build it replaces.
 #[cfg(windows)]
-fn publish_only(release: &Release<'_>, destination: &Path) -> Result<(), Box<dyn Error>> {
+#[cfg_attr(
+    not(feature = "composer"),
+    expect(unused_variables, reason = "only Composer needs the new launcher")
+)]
+fn publish_only(
+    release: &Release<'_>,
+    launcher: &Path,
+    directory: &Path,
+    destination: &Path,
+) -> Result<(), Box<dyn Error>> {
     let json = release.json;
+    #[cfg(feature = "composer")]
+    {
+        fs::create_dir_all(directory).map_err(|error| file_problem(json, directory, &error))?;
+        prepare_composer(release, destination, launcher)?;
+    }
     let previous =
         installed_launcher(destination).map_err(|error| file_problem(json, destination, &error))?;
     let name = BuildName::parse(PHP_VERSION).expect("PHP version is a valid build name");

@@ -749,11 +749,27 @@ fn a_read_only_home_is_enough_once_setup_has_run() {
         .env("RIPHT_TEST_PHP_ARGS", "/dev/null")
         .env("RIPHT_TEST_COMPOSER_OUTPUT", &requirements)
         .output();
+    let versions = [None, Some("builtin")].map(|build| {
+        release
+            .command(&home.join("bin/ripht"), &["composer", "--version"])
+            .envs(build.map(|build| ("RIPHT_PHP_BUILD", build)))
+            .env("COMPOSER_HOME", release.root.path().join("composer-home"))
+            .env("COMPOSER_ALLOW_SUPERUSER", "1")
+            .output()
+    });
     set_writable(&home, true);
 
     let report = json_report(&output.unwrap(), "doctor", true);
     assert_eq!(report["data"]["composer"]["status"], "passed");
     assert_eq!(report["data"]["application_probe"]["status"], 200);
+    for output in versions {
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(
+            output.stdout.starts_with(b"Composer version "),
+            "{output:?}"
+        );
+    }
 }
 
 /// The running `ripht` could not use the build it installed, and the release's

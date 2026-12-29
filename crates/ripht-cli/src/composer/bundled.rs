@@ -1,7 +1,7 @@
 //! The Composer that Ripht carries, and `ripht composer`, which runs it.
 //!
-//! Its files are in `composer/` in the Ripht home. `ripht setup` writes `composer.phar` there, and
-//! every command that needs a file writes it when it is missing or changed.
+//! Its files are in `composer/` in the Ripht home. `ripht setup` writes them, and every command
+//! that needs a file writes it when it is missing or changed.
 //!
 //! On macOS and Linux, Composer takes the place of `ripht`, so the terminal and every signal
 //! reach it as they reach any program. On Windows, `ripht` waits for Composer in a job that ends
@@ -41,6 +41,13 @@ pub(crate) fn ensure_phar(home: &Path) -> Result<PathBuf, String> {
             dir.display()
         )
     })
+}
+
+/// Writes what `ripht composer` needs in the Ripht home `home` when `program` runs it. On Windows,
+/// the installer makes `program` a hard link to `file`; elsewhere both are the same.
+pub(crate) fn prepare_for(home: &Path, program: &Path, file: &Path) -> Result<(), Problem> {
+    ripht::composer::prepare_for(&home.join(DIR), program, file)
+        .map_err(|error| unavailable(format!("Ripht {error}")))
 }
 
 pub(crate) fn unavailable(message: String) -> Problem {
