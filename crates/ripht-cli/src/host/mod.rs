@@ -296,7 +296,7 @@ pub(super) fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dy
     Ok(builder.build()?)
 }
 
-/// What `error` says about a PHP worker that did not start.
+/// What `error` says about a PHP worker that did not start, its cause included.
 fn worker_problem(error: &RuntimeError) -> Option<String> {
     match error {
         RuntimeError::WorkerStartupFailed(_) => Some(format!("{error}.")),
@@ -335,7 +335,7 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
         .filter_map(|error| error.downcast_ref::<RuntimeError>())
         .find_map(worker_problem);
     if let Some(message) = message {
-        return Problem::reported(CliProblemCode::ServeWorkerFailed, message).debug(error);
+        return Problem::reported(CliProblemCode::ServeWorkerFailed, message);
     }
     if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
         .find_map(|error| error.downcast_ref::<io::Error>())
