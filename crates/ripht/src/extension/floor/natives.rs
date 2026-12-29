@@ -1159,15 +1159,19 @@ mod tests {
     #[cfg(unix)]
     use ripht_host::process::events::ProcessEventOptions;
     #[cfg(unix)]
-    use ripht_php_sapi::native::PhpValue;
+    use ripht_php_sapi::native::{PhpValue, Registrations};
+    #[cfg(unix)]
+    use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
     use super::FUNCTIONS;
     #[cfg(unix)]
     use super::{
-        reactor_close, reactor_consume_work, reactor_notify, reactor_unwatch, reactor_wait,
-        reactor_watch,
+        Duration, Instant, reactor_close, reactor_consume_work, reactor_notify, reactor_unwatch,
+        reactor_wait, reactor_watch,
     };
     use crate::extension::ExtensionSet;
+    #[cfg(unix)]
+    use crate::extension::RegisteredExtensions;
     use crate::extension::floor::RuntimeFloorExtension;
     #[cfg(unix)]
     use crate::extension::floor::protocol;
@@ -1342,6 +1346,74 @@ mod tests {
         ];
 
         assert_eq!(report.lines().collect::<Vec<_>>(), expected, "{report}");
+    }
+
+    /// How long PHP with one second waits on the waiter it got from `receiver`, asking
+    /// for no timeout.
+    #[cfg(unix)]
+    fn wait_with_one_second(
+        registered: &RegisteredExtensions,
+        runtime: &CapabilityRuntime,
+        receiver: &str,
+    ) -> Result<Duration, Box<dyn std::error::Error>> {
+        let waiter = runtime
+            .after_fork(receiver, ProcessEventOptions::default())
+            .map_err(|error| error.reason())?;
+        Registrations::new()
+            .functions(registered.native_functions())
+            .owned_functions(registered.owned_native_functions().to_vec())
+            .configure(SapiConfig::new())?;
+        Engine::start()?;
+        let started = Instant::now();
+        let _ = Engine::execute_cli(CliRequest::new().build_inline(format!(
+            "set_time_limit(1); ripht_reactor_wait('{waiter}', null);"
+        )))?;
+
+        Ok(started.elapsed())
+    }
+
+    /// PHP runs in a forked process, the only one a waiter exists in.
+    #[cfg(unix)]
+    #[test]
+    fn a_reactor_wait_ends_at_the_execution_time_limit() {
+        let _globals = test_globals();
+        let mut registered = ExtensionSet::new()
+            .add(RuntimeFloorExtension)
+            .build()
+            .expect("the floor builds");
+        let floor = registered.take_floor().expect("the floor");
+        let runtime = floor.facts().capabilities.clone();
+        let _scope = runtime.enter().expect("capability scope");
+        let (_sender, receiver) = runtime.create_channel().expect("wake channel");
+
+        // SAFETY: the child runs only this thread's code and leaves by `_exit`, never
+        // unwinding into the harness or running the parent's destructors.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: `alarm` takes no pointer. It ends a child whose wait never does.
+            unsafe { libc::alarm(10) };
+            let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wait_with_one_second(&registered, &runtime, &receiver)
+                    .map_err(|error| error.to_string())
+            }));
+            let ended = matches!(
+                waited,
+                Ok(Ok(waited)) if (Duration::from_secs(1)..Duration::from_secs(3)).contains(&waited)
+            );
+            if !ended {
+                eprintln!("the wait: {waited:?}");
+            }
+            // SAFETY: `_exit` ends the child without running atexit handlers or
+            // destructors that belong to the parent's process.
+            unsafe { libc::_exit(i32::from(!ended)) };
+        }
+
+        let mut status = 0;
+        // SAFETY: `pid` is this thread's own direct child, reaped exactly once.
+        let reaped = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(reaped, pid, "reap the child");
+        assert_eq!(status, 0, "the wait went past the limit");
     }
 
     /// Expected registration order for all 27 runtime-floor native functions.
