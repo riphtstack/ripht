@@ -98,6 +98,8 @@ pub enum ExtensionError {
         extension: ExtensionName,
         /// The capability being registered into.
         capability: Capability,
+        /// The rejected name, or an empty string for a function without one.
+        key: String,
         /// Description of the violated rule.
         reason: &'static str,
     },
@@ -264,10 +266,11 @@ impl fmt::Display for ExtensionError {
             Self::InvalidRegistration {
                 extension,
                 capability,
+                key,
                 reason,
             } => write!(
                 formatter,
-                "extension {extension} made an invalid {capability} registration: {reason}"
+                "extension {extension} cannot register {key:?} in {capability}: {reason}"
             ),
             #[cfg(feature = "serve")]
             Self::InvalidMountPrefix(error) => write!(formatter, "{error}"),

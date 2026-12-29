@@ -168,6 +168,7 @@ impl HostCallRegistry<'_> {
             .map_err(|error| ExtensionError::InvalidRegistration {
                 extension: self.extension.clone(),
                 capability: Capability::HostCall,
+                key: name.to_string(),
                 reason: error.reason(),
             })?;
         self.registrations
@@ -413,10 +414,8 @@ mod tests {
 
         assert!(matches!(
             error,
-            ExtensionError::InvalidRegistration {
-                capability: Capability::HostCall,
-                ..
-            }
+            ExtensionError::InvalidRegistration { capability: Capability::HostCall, key, .. }
+                if key == "Thumbnail"
         ));
     }
 
