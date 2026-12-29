@@ -15,14 +15,15 @@ use std::time::Duration;
 use ripht::advanced::build::BuildStoreError;
 use ripht::advanced::runtime::RuntimeError;
 use ripht::advanced::serve::{
-    HostRouterConfig, PhpBuildServer, PoolConfig, ResolverBuildError, ResolverConfig, WorkerCount,
+    HostRouterConfig, HostServeError, PhpBuildServer, PoolConfig, ResolverBuildError,
+    ResolverConfig, WorkerCount, WorkerProtocolError,
 };
 use ripht::config::{ConfigKey, ConfigOverrides};
 use ripht::execution::PHP_VERSION;
 use ripht::extension::RegisteredExtensions;
 use ripht::runtime::RuntimeProfile;
 use ripht::{Config, PhpBuild, PhpBuildError, ServeError, ServeErrorKind};
-use ripht_runtime_manifest::BuildId;
+use ripht_runtime_manifest::{BuildId, LicenseNoticesError};
 
 use crate::composer;
 use crate::handoff::{LeasedBuild, refusal};
@@ -372,18 +373,15 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
         .next_build(use_by_default(config, &php_branch(PHP_VERSION)))
         .debug(error);
     }
-    let message = made_from(error)
-        .filter_map(|error| error.downcast_ref::<RuntimeError>())
-        .find_map(worker_problem);
-    if let Some(message) = message {
+    let cause = error.get_ref();
+    let worker = cause.and_then(worker_failure);
+    if let Some(message) = worker.and_then(worker_problem) {
         return Problem::reported(CliProblemCode::ServeWorkerFailed, message);
     }
-    if let Some(refused) =
-        made_from(error).find_map(|error| error.downcast_ref::<ResolverBuildError>())
-    {
+    if let Some(refused) = cause.and_then(|cause| cause.downcast_ref::<ResolverBuildError>()) {
         return resolver_problem(refused, config);
     }
-    if let Some(source) = made_from(error).find_map(|error| error.downcast_ref::<io::Error>()) {
+    if let Some(source) = cause.and_then(system_error) {
         let address = config.address();
         let message = match source.kind() {
             io::ErrorKind::AddrInUse => {
@@ -396,7 +394,7 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
         };
         return Problem::io(CliProblemCode::ServeStartFailed, message, source).debug(error);
     }
-    if made_from(error).any(is_startup_timeout) {
+    if matches!(worker, Some(RuntimeError::StartupTimeout)) {
         return Problem::reported(
             CliProblemCode::ServeWorkerStartupTimeout,
             format!(
@@ -442,20 +440,57 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
     Problem::reported(code, message).debug(error)
 }
 
-/// The errors `error` was made from, outermost first.
-fn made_from(error: &ServeError) -> impl Iterator<Item = &(dyn Error + 'static)> {
-    let first = error.get_ref().map(|error| error as &(dyn Error + 'static));
+/// The host's failure; when cleaning up failed too, the one before it.
+fn host_failure<'a>(cause: &'a (dyn Error + Send + Sync + 'static)) -> Option<&'a HostServeError> {
+    let mut failure = cause.downcast_ref::<HostServeError>()?;
+    while let HostServeError::Cleanup { operation, .. } = failure {
+        failure = operation;
+    }
 
-    std::iter::successors(first, |error| (*error).source())
+    Some(failure)
 }
 
-pub(super) fn is_startup_timeout(error: &(dyn Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| (*error).source()).any(|error| {
-        matches!(
-            error.downcast_ref::<RuntimeError>(),
-            Some(RuntimeError::StartupTimeout)
-        )
-    })
+/// The worker's failure; when cleaning up failed too, the one before it.
+fn worker_failure<'a>(cause: &'a (dyn Error + Send + Sync + 'static)) -> Option<&'a RuntimeError> {
+    let mut failure = match (host_failure(cause), cause.downcast_ref::<PhpBuildError>()) {
+        (Some(HostServeError::Runtime(error)), _) | (_, Some(PhpBuildError::Runtime(error))) => {
+            error
+        }
+        _ => cause.downcast_ref::<RuntimeError>()?,
+    };
+    while let RuntimeError::Cleanup { operation, .. } = failure {
+        failure = operation;
+    }
+
+    Some(failure)
+}
+
+/// The operating system's error, if one caused the failure.
+fn system_error<'a>(cause: &'a (dyn Error + Send + Sync + 'static)) -> Option<&'a io::Error> {
+    if let Some(HostServeError::Bind { source, .. } | HostServeError::ProvidedListener(source)) =
+        host_failure(cause)
+    {
+        return Some(source);
+    }
+    if let Some(
+        RuntimeError::Io(source)
+        | RuntimeError::WorkerApplicationStdout(source)
+        | RuntimeError::Protocol(WorkerProtocolError::Io(source)),
+    ) = worker_failure(cause)
+    {
+        return Some(source);
+    }
+    match cause.downcast_ref::<PhpBuildError>() {
+        Some(PhpBuildError::Io { source, .. }) => Some(source),
+        Some(PhpBuildError::LicenseNotices(
+            LicenseNoticesError::ReadDirectory { source, .. }
+            | LicenseNoticesError::ReadNotice { source, .. },
+        )) => Some(source),
+        Some(PhpBuildError::LicenseNotices(LicenseNoticesError::UnsafeRoot { source, .. })) => {
+            source.as_ref()
+        }
+        _ => cause.downcast_ref::<io::Error>(),
+    }
 }
 
 pub(super) fn elapsed_millis(elapsed: Duration) -> u64 {
@@ -529,6 +564,92 @@ pub(super) fn composer_problem(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn refused() -> io::Error {
+        io::ErrorKind::PermissionDenied.into()
+    }
+
+    #[test]
+    fn a_worker_failure_is_found_behind_a_failed_cleanup() {
+        let cleanup = |operation| RuntimeError::Cleanup {
+            operation: Box::new(operation),
+            cleanup: Box::new(RuntimeError::UnexpectedEof),
+        };
+        let causes: [Box<dyn Error + Send + Sync>; 5] = [
+            RuntimeError::StartupTimeout.into(),
+            PhpBuildError::Runtime(RuntimeError::StartupTimeout).into(),
+            HostServeError::Runtime(RuntimeError::StartupTimeout).into(),
+            HostServeError::Runtime(cleanup(RuntimeError::StartupTimeout)).into(),
+            HostServeError::Cleanup {
+                operation: Box::new(HostServeError::Runtime(RuntimeError::StartupTimeout)),
+                cleanup: RuntimeError::UnexpectedEof,
+            }
+            .into(),
+        ];
+
+        for cause in causes {
+            assert!(
+                matches!(
+                    worker_failure(cause.as_ref()),
+                    Some(RuntimeError::StartupTimeout)
+                ),
+                "{cause}"
+            );
+        }
+        assert!(worker_failure(&HostServeError::ListenerStopped).is_none());
+    }
+
+    #[test]
+    fn the_error_of_the_operating_system_is_found() {
+        let bind = || HostServeError::Bind {
+            address: ([127, 0, 0, 1], 80).into(),
+            source: refused(),
+        };
+        let path = || Path::new("build").to_path_buf();
+        let causes: [Box<dyn Error + Send + Sync>; 12] = [
+            refused().into(),
+            bind().into(),
+            HostServeError::ProvidedListener(refused()).into(),
+            HostServeError::Cleanup {
+                operation: Box::new(bind()),
+                cleanup: RuntimeError::UnexpectedEof,
+            }
+            .into(),
+            HostServeError::Runtime(RuntimeError::Io(refused())).into(),
+            RuntimeError::WorkerApplicationStdout(refused()).into(),
+            RuntimeError::Protocol(WorkerProtocolError::Io(refused())).into(),
+            PhpBuildError::Runtime(RuntimeError::Io(refused())).into(),
+            PhpBuildError::Io {
+                path: path(),
+                source: refused(),
+            }
+            .into(),
+            PhpBuildError::LicenseNotices(LicenseNoticesError::UnsafeRoot {
+                path: path(),
+                source: Some(refused()),
+            })
+            .into(),
+            PhpBuildError::LicenseNotices(LicenseNoticesError::ReadDirectory {
+                path: path(),
+                source: refused(),
+            })
+            .into(),
+            PhpBuildError::LicenseNotices(LicenseNoticesError::ReadNotice {
+                path: path(),
+                source: refused(),
+            })
+            .into(),
+        ];
+
+        for cause in causes {
+            assert_eq!(
+                system_error(cause.as_ref()).map(io::Error::kind),
+                Some(io::ErrorKind::PermissionDenied),
+                "{cause}"
+            );
+        }
+        assert!(system_error(&RuntimeError::StartupTimeout).is_none());
+    }
 
     #[test]
     fn a_worker_that_did_not_start_names_its_missing_directory() {

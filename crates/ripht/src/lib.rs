@@ -911,6 +911,7 @@ pub mod advanced {
             run_development_worker_in,
         };
         pub use ripht_host::ListenerSource;
+        pub use ripht_host::ServeError as HostServeError;
         pub use ripht_host::{
             AdmissionError, ConnectionMetadata, DynamicRequest, FactChannelError,
             FactPublishOutcome, FactPublisher, ForwardedHeader, FrameBytes, HOST_FACT_CAPACITY,
