@@ -1380,12 +1380,12 @@ fn forking_worker() -> ChildWorker {
         partial_frame: PartialFrame::default(),
         exit_status: None,
         process_faults: ProcessFaults::default(),
-        descendants: WorkerDescendants::default(),
+        descendants: WorkerDescendants::of(pid),
         trace_state: Arc::new(Mutex::new(None)),
     }
 }
 
-fn retained_descendant(worker: &ChildWorker) -> Option<crate::process::ProcessIdentity> {
+fn retained_descendant(worker: &ChildWorker) -> Option<ProcessIdentity> {
     worker
         .descendants
         .topology
@@ -1397,7 +1397,7 @@ fn retained_descendant(worker: &ChildWorker) -> Option<crate::process::ProcessId
 }
 
 /// Reads the worker's tree until the fork it started shows up.
-async fn awaited_descendant(worker: &mut ChildWorker) -> crate::process::ProcessIdentity {
+async fn awaited_descendant(worker: &mut ChildWorker) -> ProcessIdentity {
     for _ in 0..PROCESS_POLL_ATTEMPTS {
         worker.read_descendants().await;
         if let Some(descendant) = retained_descendant(worker) {
@@ -1409,7 +1409,7 @@ async fn awaited_descendant(worker: &mut ChildWorker) -> crate::process::Process
     panic!("the forking worker never produced an observable descendant");
 }
 
-async fn assert_descendant_is_gone(descendant: crate::process::ProcessIdentity) {
+async fn assert_descendant_is_gone(descendant: ProcessIdentity) {
     for _ in 0..PROCESS_POLL_ATTEMPTS {
         if !descendant
             .is_current()
@@ -1505,6 +1505,33 @@ async fn a_worker_that_dies_unasked_leaves_no_fork_behind() {
     drop(worker);
 
     assert_descendant_is_gone(descendant).await;
+}
+
+/// The worker is recorded with another start token than the shell that has its
+/// PID, as after the operating system reused the PID.
+#[tokio::test]
+async fn a_reused_pid_never_costs_another_program_its_children() {
+    let mut worker = forking_worker();
+    let child = awaited_descendant(&mut worker).await;
+    let program = ProcessIdentity::read(worker.identity.pid().get())
+        .expect("read the program")
+        .expect("running program");
+    let ended_worker = ProcessIdentity::from_start_token(
+        program.pid().get(),
+        program.start_token().wrapping_add(1),
+    )
+    .expect("identity of the ended worker");
+    worker.descendants.topology = Some(ProcessTopology::rooted_at(ended_worker));
+
+    worker.read_descendants().await;
+    drop(worker);
+    tokio::time::sleep(PROCESS_POLL_DELAY).await;
+    let child_runs = child.is_current().expect("revalidate the child");
+    ProcessTopology::rooted_at(child)
+        .signal_all(ProcessSignal::Kill)
+        .expect("stop the child");
+
+    assert!(child_runs);
 }
 
 #[tokio::test]

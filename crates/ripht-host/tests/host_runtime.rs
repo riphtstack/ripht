@@ -834,6 +834,40 @@ async fn an_idle_worker_that_exits_is_replaced_whatever_its_exit_code() {
     }
 }
 
+/// The shell starts the program and then becomes the worker.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_the_worker_started_ends_with_the_worker() {
+    let temp = TempDir::new().expect("tempdir");
+    let program = temp.path().join("program");
+    let worker = WorkerCommand::new(PathBuf::from("/bin/sh"))
+        .expect("absolute shell")
+        .arg("-c")
+        .arg(r#"sleep 30 >/dev/null 2>&1 & echo $! >"$0"; exec "$@""#)
+        .arg(&program)
+        .arg(env!("CARGO_BIN_EXE_ripht-host-smoke"))
+        .arg("--worker")
+        .arg("normal")
+        .arg(temp.path().join("pids"));
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(5)),
+        vec![worker],
+        init("started program"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    let started = marker_pids(&program);
+    assert!(process_exists(started[0]));
+
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+
+    wait_until_all_reaped(&program).await;
+}
+
 #[tokio::test]
 async fn configured_idle_timeout_recycles_without_polling() {
     let temp = TempDir::new().expect("tempdir");

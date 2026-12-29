@@ -162,6 +162,15 @@ impl ProcessTopology {
         Self::capture_tree(root, advertised)
     }
 
+    /// A tree that holds only `root` until [`Self::refresh_descendants`] adds
+    /// its descendants.
+    pub(crate) fn rooted_at(root: ProcessIdentity) -> Self {
+        Self {
+            root,
+            processes: BTreeMap::from([(root.pid().get(), root)]),
+        }
+    }
+
     fn capture_tree(
         root: ProcessIdentity,
         advertised: &BTreeSet<u32>,
@@ -181,10 +190,7 @@ impl ProcessTopology {
             });
         }
 
-        let mut topology = Self {
-            root,
-            processes: BTreeMap::new(),
-        };
+        let mut topology = Self::rooted_at(root);
         for pid in advertised {
             let identity =
                 ProcessIdentity::read(*pid)?.ok_or(ProcessTopologyError::MemberMissing(*pid))?;
@@ -669,10 +675,7 @@ mod tests {
             current.start_token().wrapping_add(1),
         )
         .expect("identity of an ended root");
-        let mut topology = ProcessTopology {
-            root: ended,
-            processes: BTreeMap::from([(ended.pid().get(), ended)]),
-        };
+        let mut topology = ProcessTopology::rooted_at(ended);
 
         let refreshed = topology.refresh_descendants();
 

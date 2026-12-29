@@ -21,25 +21,37 @@ const DESCENDANT_READ_INTERVAL: Duration = Duration::from_secs(5);
 /// signal name one exact process instead of whatever now answers to that PID.
 #[derive(Clone, Default)]
 pub(super) struct WorkerDescendants {
+    /// `None` for a worker that ended before its identity was read.
     pub(super) topology: Option<ProcessTopology>,
     read_at: Option<tokio::time::Instant>,
 }
 
 impl WorkerDescendants {
+    /// The tree of the worker that has just started as `pid`.
+    ///
+    /// Its start token is read here, because a forked worker's PID can name
+    /// another program as soon as the template has reaped the worker.
+    pub(super) fn of(pid: NonZeroU32) -> Self {
+        Self {
+            topology: ProcessIdentity::read(pid.get())
+                .ok()
+                .flatten()
+                .map(ProcessTopology::rooted_at),
+            read_at: None,
+        }
+    }
+
     /// Reads the tree, adding anything forked since the previous read.
     ///
     /// Costs one full process census. Parent links are the only portable way to
     /// prove descent, and they can only be walked across the whole table, so
     /// this is deliberately kept off every hot path. A failed read leaves the
     /// previously known members intact rather than forgetting them.
-    fn read(&mut self, root_pid: NonZeroU32) {
+    fn read(&mut self) {
         self.read_at = Some(tokio::time::Instant::now());
 
-        match self.topology.as_mut() {
-            Some(topology) => {
-                let _ = topology.refresh_descendants();
-            }
-            None => self.topology = ProcessTopology::capture_descendants(root_pid.get()).ok(),
+        if let Some(topology) = self.topology.as_mut() {
+            let _ = topology.refresh_descendants();
         }
     }
 
@@ -74,11 +86,11 @@ impl WorkerDescendants {
 /// would stall every other connection that thread is driving. The set is cloned
 /// across the boundary so a runtime that refuses the blocking task leaves the
 /// known members untouched.
-async fn read_descendants(descendants: &mut WorkerDescendants, root_pid: NonZeroU32) {
+async fn read_descendants(descendants: &mut WorkerDescendants) {
     let mut pending = descendants.clone();
 
     if let Ok(read) = tokio::task::spawn_blocking(move || {
-        pending.read(root_pid);
+        pending.read();
         pending
     })
     .await
@@ -522,8 +534,8 @@ impl FailedSpawnChild {
     }
 
     pub(crate) async fn stop(&mut self) -> Result<(), RuntimeError> {
-        if let Some(identity) = self.identity.filter(|_| self.live) {
-            self.descendants.read(identity.pid());
+        if self.live {
+            self.descendants.read();
         }
         reap_failed_spawn(&mut self.child, &self.process_faults).await?;
         self.live = false;
@@ -548,8 +560,8 @@ impl ChildWorker {
         let stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
         let (input, input_owner) = WorkerInputWriter::spawn(stdin);
         let trace_state = Arc::new(Mutex::new(None));
-        let mut descendants = WorkerDescendants::default();
-        descendants.read(pid);
+        let mut descendants = WorkerDescendants::of(pid);
+        descendants.read();
 
         Ok(Self {
             identity: WorkerIdentity::new(slot_id, generation, pid),
@@ -733,6 +745,9 @@ impl ChildWorker {
             .id()
             .and_then(NonZeroU32::new)
             .map(|pid| WorkerIdentity::new(slot_id, generation, pid));
+        let mut descendants = expected_identity
+            .map(|identity| WorkerDescendants::of(identity.pid()))
+            .unwrap_or_default();
         let setup = async {
             let identity = expected_identity.ok_or(RuntimeError::MissingPid)?;
 
@@ -771,10 +786,7 @@ impl ChildWorker {
         let (identity, stdin, stdout) = match setup {
             Ok(parts) => parts,
             Err(error) => {
-                let mut descendants = WorkerDescendants::default();
-                if let Some(expected) = expected_identity {
-                    read_descendants(&mut descendants, expected.pid()).await;
-                }
+                read_descendants(&mut descendants).await;
                 let error =
                     exited_before_ready(error, command.process_faults.wait(&mut child)).await;
 
@@ -798,8 +810,7 @@ impl ChildWorker {
         // process manager, say — has already done so by the time it reports
         // ready, so this one read covers a case that a read taken at fork time
         // would always be too early to see.
-        let mut descendants = WorkerDescendants::default();
-        read_descendants(&mut descendants, identity.pid()).await;
+        read_descendants(&mut descendants).await;
 
         Ok(Self {
             identity,
@@ -859,7 +870,7 @@ impl ChildWorker {
 
     /// Re-reads this worker's process tree without stalling the reactor.
     pub(crate) async fn read_descendants(&mut self) {
-        read_descendants(&mut self.descendants, self.identity.pid()).await;
+        read_descendants(&mut self.descendants).await;
     }
 
     /// Sends one worker-scoped trace selection to this exact worker.
@@ -881,7 +892,7 @@ impl ChildWorker {
     /// signal — turning a bounded stretch of CPU into an unbounded scheduling
     /// wait, on the one path whose whole contract is that it does not wait.
     fn read_descendants_before_teardown(&mut self) {
-        self.descendants.read(self.identity.pid());
+        self.descendants.read();
     }
 
     /// Executes one request and forwards each validated frame to the caller.

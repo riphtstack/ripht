@@ -46,7 +46,7 @@ use crate::http::Connection;
 use crate::pool::WorkerStopReason;
 #[cfg(unix)]
 use crate::process::inheritance::ChildDescriptors;
-use crate::process::{ProcessSignal, ProcessTopology};
+use crate::process::{ProcessIdentity, ProcessSignal, ProcessTopology};
 #[cfg(windows)]
 use crate::windows_worker::{FramePipes, JobProcess, WorkerLaunch};
 use crate::worker::ResponseSequence;
