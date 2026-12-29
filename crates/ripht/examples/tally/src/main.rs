@@ -4,8 +4,8 @@
 //! The first argument is the directory the application is unpacked under, and
 //! the optional second argument is the bind address (`127.0.0.1:8747` by
 //! default). Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
-//! `cargo run -p ripht-embedded-app -- target/embedded-app`
-//! `cargo run -p ripht-embedded-app -- target/embedded-app 127.0.0.1:9000`
+//! `cargo run -p tally -- target/tally`
+//! `cargo run -p tally -- target/tally 127.0.0.1:9000`
 //! Then `curl 'http://127.0.0.1:8747/hello?name=Rust'`.
 
 use std::error::Error;
@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let cache_dir = args
         .next()
-        .ok_or("usage: ripht-embedded-app CACHE_DIR [ADDRESS]")?;
+        .ok_or("usage: tally CACHE_DIR [ADDRESS]")?;
     let address = args.next();
 
     App::embedded(ripht::include_app!().cache_dir(cache_dir))?

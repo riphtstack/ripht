@@ -38,7 +38,7 @@ fn the_executable_alone_serves_the_application() -> Result<(), Box<dyn Error>> {
     let deploy = tempfile::tempdir()?;
     let cache = tempfile::tempdir()?;
     let executable = deploy.path().join("hello");
-    fs::copy(env!("CARGO_BIN_EXE_ripht-embedded-app"), &executable)?;
+    fs::copy(env!("CARGO_BIN_EXE_tally"), &executable)?;
 
     let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut server = Server(
