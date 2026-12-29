@@ -2,7 +2,7 @@
 //! release's PHP build into the store and links nothing, `ripht serve` and
 //! `ripht doctor` run the selected build's workers, Ctrl-Break drains a request
 //! in flight, its PHP children included, a second Ctrl-C stops at once, and
-//! closing the console drains too.
+//! closing the console drains too, or lets the drain go on.
 //!
 //! The release's runtime is a fixture generation whose worker is this build's
 //! `ripht.exe`. Console events go only to a process group or console this test
@@ -39,6 +39,8 @@ use support::{
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Windows ends a process 5 s after its console closes.
 const CLOSE_BOUND: Duration = Duration::from_secs(4);
+/// By then a server has heard that its console closed.
+const CLOSE_ARRIVES: Duration = Duration::from_millis(500);
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -630,6 +632,32 @@ fn closing_the_console_answers_the_request_in_flight() {
         return;
     }
     server.wait_until_draining();
+    server.release();
+
+    assert_eq!(
+        held.join().unwrap().as_deref(),
+        Ok("held"),
+        "{}",
+        server.log()
+    );
+    let status = server.exit_within(CLOSE_BOUND);
+    assert_eq!(status.code(), Some(0), "{}", server.log());
+}
+
+/// People press Ctrl-C and close the window right away.
+#[test]
+fn closing_the_console_after_ctrl_c_lets_the_drain_go_on() {
+    let release = Release::new();
+    release.setup();
+    let mut server = Server::start(&release, CREATE_NEW_CONSOLE);
+    let held = server.hold("/?hold");
+
+    server.send("ctrl-c");
+    server.wait_until_draining();
+    if !server.send("close") {
+        return;
+    }
+    thread::sleep(CLOSE_ARRIVES);
     server.release();
 
     assert_eq!(

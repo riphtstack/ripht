@@ -188,7 +188,7 @@ fn an_invalid_job_name_is_refused_with_the_extension_name_rule() {
 
     assert_eq!(
         job_refusal("1x").to_string(),
-        "extension alpha made an invalid offload registration: must start with a lowercase ASCII letter"
+        "extension alpha cannot register \"1x\" in offload: must start with a lowercase ASCII letter"
     );
 }
 

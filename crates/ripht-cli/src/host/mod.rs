@@ -372,20 +372,18 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
         .next_build(use_by_default(config, &php_branch(PHP_VERSION)))
         .debug(error);
     }
-    let message = std::iter::successors(error.source(), |error| (*error).source())
+    let message = made_from(error)
         .filter_map(|error| error.downcast_ref::<RuntimeError>())
         .find_map(worker_problem);
     if let Some(message) = message {
         return Problem::reported(CliProblemCode::ServeWorkerFailed, message);
     }
-    if let Some(refused) = std::iter::successors(error.source(), |error| (*error).source())
-        .find_map(|error| error.downcast_ref::<ResolverBuildError>())
+    if let Some(refused) =
+        made_from(error).find_map(|error| error.downcast_ref::<ResolverBuildError>())
     {
         return resolver_problem(refused, config);
     }
-    if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
-        .find_map(|error| error.downcast_ref::<io::Error>())
-    {
+    if let Some(source) = made_from(error).find_map(|error| error.downcast_ref::<io::Error>()) {
         let address = config.address();
         let message = match source.kind() {
             io::ErrorKind::AddrInUse => {
@@ -398,7 +396,7 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
         };
         return Problem::io(CliProblemCode::ServeStartFailed, message, source).debug(error);
     }
-    if is_startup_timeout(error) {
+    if made_from(error).any(is_startup_timeout) {
         return Problem::reported(
             CliProblemCode::ServeWorkerStartupTimeout,
             format!(
@@ -442,6 +440,13 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
         ),
     };
     Problem::reported(code, message).debug(error)
+}
+
+/// The errors `error` was made from, outermost first.
+fn made_from(error: &ServeError) -> impl Iterator<Item = &(dyn Error + 'static)> {
+    let first = error.get_ref().map(|error| error as &(dyn Error + 'static));
+
+    std::iter::successors(first, |error| (*error).source())
 }
 
 pub(super) fn is_startup_timeout(error: &(dyn Error + 'static)) -> bool {

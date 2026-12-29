@@ -3,9 +3,9 @@
 //!
 //! Most applications serve through [`App::serve`](crate::App::serve)
 //! ([`AppServer`]) or embed PHP in an existing Axum/Tower server through
-//! [`App::pool`](crate::App::pool) ([`AppPool`]). Hosts that ship PHP runtime
-//! bundles separately from the server executable use [`serve`],
-//! [`serve_directory`], and [`PhpBuildServer`].
+//! [`App::pool`](crate::App::pool) ([`AppPool`]). Hosts that ship a PHP build
+//! separately from the server executable use [`serve`], [`serve_directory`],
+//! and [`PhpBuildServer`].
 
 use std::error::Error;
 use std::fmt;
@@ -25,16 +25,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::php_ini::{self, PhpIniEntry};
 use crate::command::extension_dir;
-use crate::extension::RegisteredExtensions;
 use crate::extension::fingerprint::{self, LinkedNatives};
+use crate::extension::{Capability, ExtensionName, RegisteredExtensions};
 
 mod app_server;
-mod stop_signals;
+mod server_signals;
 
 #[doc(hidden)]
-pub use stop_signals::{RollSignal, StopSignal, StopSignals};
+pub use server_signals::{ServerSignal, ServerSignals, StopSignal};
 
 pub use app_server::dispatch_with;
+pub(crate) use app_server::undispatched_worker_config;
 pub use app_server::{AppPool, AppServer, ListenAddress, WorkerSource, dispatch};
 
 use ripht_host::{Acceptor, ListenerSource, TransportAcceptor};
@@ -50,12 +51,22 @@ const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// workers from the same binary. Use `serve` when your server binary ships PHP
 /// workers as a separate build.
 ///
-/// The returned [`PhpBuildServer`] performs no I/O until [`PhpBuildServer::start`]
+/// The server follows `[php.ini]`, `[serve] workers`, `[serve] write_timeout`
+/// and `[serve.trace]` of the plan's `ripht.toml`, unless a [`PhpBuildServer`]
+/// method overrides one. It performs no I/O until [`PhpBuildServer::start`]
 /// is called. Set a bind address or listener via [`PhpBuildServer::bind`] or
 /// [`PhpBuildServer::listener`] first.
 #[must_use]
 pub fn serve(application: ApplicationPlan, runtime: PhpBuild) -> PhpBuildServer {
     PhpBuildServer::new(application, runtime)
+}
+
+/// The function calls `[serve.trace]` in `config` selects.
+fn configured_trace_patterns(config: &Config) -> Option<TracePatterns> {
+    let (includes, excludes) = (config.trace_includes(), config.trace_excludes());
+
+    (!includes.is_empty() || !excludes.is_empty())
+        .then(|| TracePatterns::from_lists(includes.to_vec(), excludes.to_vec()))
 }
 
 /// Starts configuring an HTTP server for a PHP application directory using a
@@ -87,8 +98,7 @@ impl ServeApplication {
     }
 }
 
-/// Builder for an HTTP server backed by a standalone [`PhpBuild`] runtime
-/// bundle.
+/// Builder for an HTTP server backed by a standalone [`PhpBuild`].
 ///
 /// Created by [`serve`] or [`serve_directory`]. Provides full access to
 /// [`PoolConfig`] (including memory ceilings),
@@ -135,35 +145,33 @@ impl PhpBuildServer {
     }
 
     fn from_application(application: ServeApplication, runtime: PhpBuild) -> Self {
-        let (php_ini, write_timeout) = match &application {
-            ServeApplication::Plan(plan) => (
-                php_ini::entries(plan.config(), &[]),
-                plan.config().and_then(Config::write_timeout),
-            ),
-            ServeApplication::Directory(_) => (Vec::new(), None),
+        let config = match &application {
+            ServeApplication::Plan(plan) => plan.config(),
+            ServeApplication::Directory(_) => None,
         };
+        let workers = config.map_or(NonZeroU32::MIN, Config::workers);
         Self {
+            pool: PoolConfig::builder(WorkerCount::Fixed(workers))
+                .build()
+                .expect("the documented default pool policy is valid"),
+            trace_patterns: config.and_then(configured_trace_patterns),
+            php_ini: php_ini::entries(config, &[]),
+            write_timeout: config.and_then(Config::write_timeout),
             application,
             runtime,
             listener: None,
             acceptor: None,
-            pool: PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-                .build()
-                .expect("the documented default pool policy is valid"),
             resolver: None,
             router: HostRouterConfig::new(
                 NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
             ),
             router_transform: None,
-            trace_patterns: None,
             function_tracing: true,
             mounts: Vec::new(),
             host_calls: HostCalls::default(),
             linked_natives: LinkedNatives::new(),
-            php_ini,
             app_server: false,
             drain_workers_on_signal: false,
-            write_timeout,
             child_entry: None,
         }
     }
@@ -186,7 +194,7 @@ impl PhpBuildServer {
     ///
     /// # Errors
     ///
-    /// Returns [`ServeErrorKind::PhpBuildPathNotUtf8`] if the bundle's
+    /// Returns [`ServeErrorKind::PhpBuildPathNotUtf8`] if the PHP build's
     /// `lib/php/extensions` path or `php_binary` is not valid UTF-8.
     #[cfg(feature = "native")]
     pub fn fits_child_ini(&self, php_binary: Option<&Path>) -> Result<bool, ServeError> {
@@ -199,13 +207,13 @@ impl PhpBuildServer {
             opcache_cache_id: "0".repeat(16),
         };
         let config =
-            bundled_worker_config(self.runtime.root(), &settings, php_binary, &self.php_ini)
+            php_build_worker_config(self.runtime.root(), &settings, php_binary, &self.php_ini)
                 .map_err(|_| ServeError::runtime_path_not_utf8())?;
         Ok(crate::extension::floor::child_ini_fits(&config))
     }
 
-    /// Configures workers to finish their in-flight request when `SIGINT` or
-    /// `SIGTERM` arrives instead of exiting immediately.
+    /// Configures workers to finish their in-flight request when `SIGINT`,
+    /// `SIGTERM` or `SIGHUP` arrives instead of exiting immediately.
     ///
     /// The host process must handle those signals itself and trigger shutdown
     /// through [`RunningServer::shutdown`] or [`HostControl::request_shutdown`].
@@ -321,7 +329,8 @@ impl PhpBuildServer {
     }
 
     /// Replaces the worker pool configuration (worker count, queue size,
-    /// timeouts, memory ceilings, and process model).
+    /// timeouts, memory ceilings, and process model), overriding `[serve]
+    /// workers` from the application plan.
     #[must_use]
     pub fn pool(mut self, pool: PoolConfig) -> Self {
         self.pool = pool;
@@ -329,7 +338,7 @@ impl PhpBuildServer {
     }
 
     /// Sets the initial PHP function-trace selection before the listener begins
-    /// accepting traffic.
+    /// accepting traffic, overriding `[serve.trace]` from the application plan.
     #[must_use]
     pub fn trace_patterns(mut self, patterns: TracePatterns) -> Self {
         self.trace_patterns = Some(patterns);
@@ -380,8 +389,8 @@ impl PhpBuildServer {
     ///
     /// # Errors
     ///
-    /// Returns a [`ServeError`] if the listener address is missing, the runtime
-    /// bundle mismatches the application or linked PHP version, extension
+    /// Returns a [`ServeError`] if the listener address is missing, the PHP
+    /// build mismatches the application or linked PHP version, extension
     /// routes conflict, or worker startup fails.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
         self.start_inner(None).await
@@ -469,7 +478,7 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 ///
 /// Call this at the top of `main` before spawning any threads when
 /// [`ripht_php_worker::is_worker_process`] is `true`. Registers native PHP functions from
-/// `extensions`, defaults `extension_dir` to the bundle's `lib/php/extensions`,
+/// `extensions`, defaults `extension_dir` to the PHP build's `lib/php/extensions`,
 /// and announces the worker-side extension fingerprint during the handshake.
 /// Build `extensions` with the same code the server uses in
 /// [`PhpBuildServer::extensions`] so both sides agree.
@@ -488,12 +497,12 @@ pub fn run_application_worker_with(
     let settings = take_worker_markers()?;
 
     let worker = ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
-        let bundle = PhpBuild::open_in_worker(init.runtime_root())?;
-        PhpVersionMismatch::ensure_match(bundle.metadata().php_version())?;
+        let build = PhpBuild::open_in_worker(init.runtime_root())?;
+        PhpVersionMismatch::ensure_match(build.metadata().php_version())?;
         let current = std::env::current_exe()?.canonicalize()?;
-        let expected = bundle
+        let expected = build
             .root()
-            .join(bundle.metadata().artifacts().worker().as_str())
+            .join(build.metadata().artifacts().worker().as_str())
             .canonicalize()?;
         if current != expected {
             return Err(ApplicationWorkerBootstrapError::ExecutableMismatch {
@@ -501,7 +510,7 @@ pub fn run_application_worker_with(
                 actual: current,
             });
         }
-        let metadata = bundle.metadata();
+        let metadata = build.metadata();
         let php_extensions = metadata
             .extensions()
             .iter()
@@ -513,7 +522,7 @@ pub fn run_application_worker_with(
             php_extensions,
         )?;
         configure_worker_engine(
-            bundled_worker_config(bundle.root(), &settings, None, &init.php_ini)?,
+            php_build_worker_config(build.root(), &settings, None, &init.php_ini)?,
             extensions,
         )
         .map_err(ApplicationWorkerBootstrapError::Configure)?;
@@ -571,12 +580,12 @@ pub fn run_application_worker_in_with_php_binary(
     let drain_on_signal = settings.app_server || settings.drain_on_signal;
 
     let worker = ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
-        let bundle = PhpBuild::open_in_worker(init.runtime_root())?;
-        PhpVersionMismatch::ensure_match(bundle.metadata().php_version())?;
+        let build = PhpBuild::open_in_worker(init.runtime_root())?;
+        PhpVersionMismatch::ensure_match(build.metadata().php_version())?;
         let current = std::env::current_exe()?.canonicalize()?;
-        let expected = bundle
+        let expected = build
             .root()
-            .join(bundle.metadata().artifacts().worker().as_str())
+            .join(build.metadata().artifacts().worker().as_str())
             .canonicalize()?;
         if current != expected {
             return Err(ApplicationWorkerBootstrapError::ExecutableMismatch {
@@ -584,7 +593,7 @@ pub fn run_application_worker_in_with_php_binary(
                 actual: current,
             });
         }
-        let metadata = bundle.metadata();
+        let metadata = build.metadata();
         let php_extensions = metadata
             .extensions()
             .iter()
@@ -596,8 +605,8 @@ pub fn run_application_worker_in_with_php_binary(
             php_extensions,
         )?;
 
-        let started = process.start(bundled_worker_config(
-            bundle.root(),
+        let started = process.start(php_build_worker_config(
+            build.root(),
             &settings,
             php_binary,
             &init.php_ini,
@@ -620,9 +629,9 @@ pub fn run_application_worker_in_with_php_binary(
     worker.serve().map_err(ApplicationWorkerError::worker)
 }
 
-/// The engine configuration a bundled worker starts with, its INI entries last.
-fn bundled_worker_config(
-    bundle_root: &Path,
+/// The engine configuration a PHP build's worker starts with, its INI entries last.
+fn php_build_worker_config(
+    root: &Path,
     settings: &WorkerSettings,
     php_binary: Option<&Path>,
     php_ini: &[PhpIniEntry],
@@ -632,7 +641,7 @@ fn bundled_worker_config(
         .sapi_name("embed")
         .function_tracing(settings.function_tracing)
         .server_environment(settings.app_server)
-        .ini_default("extension_dir", extension_dir(bundle_root)?);
+        .ini_default("extension_dir", extension_dir(root)?);
     if let Some(php_binary) = php_binary {
         let path = php_binary.to_str().ok_or_else(|| {
             std::io::Error::new(
@@ -675,6 +684,8 @@ pub struct DevelopmentServer {
     server_name: Option<String>,
     workers: NonZeroU32,
     linked_natives: LinkedNatives,
+    /// The first extension that needs routes or host calls.
+    unserved_extension: Option<ExtensionName>,
     child_entry: Option<String>,
     child_autoload: Option<PathBuf>,
     init: DevelopmentWorkerInit,
@@ -700,6 +711,7 @@ impl DevelopmentServer {
             server_name: None,
             workers: NonZeroU32::MIN,
             linked_natives: LinkedNatives::new(),
+            unserved_extension: None,
             child_entry: None,
             child_autoload: None,
             init: DevelopmentWorkerInit {
@@ -721,9 +733,20 @@ impl DevelopmentServer {
     }
 
     /// Requires workers to link the worker-side extensions in `registered`.
+    ///
+    /// The development server runs no routes and answers no host calls, so an
+    /// extension that declares [`Capability::Host`] or [`Capability::HostCall`]
+    /// fails [`start`](Self::start).
     #[must_use]
     pub fn extensions(mut self, registered: &RegisteredExtensions) -> Self {
         self.linked_natives.extend(registered.linked_natives());
+        let unserved = registered.descriptors().iter().find(|extension| {
+            extension.capabilities().contains(Capability::Host)
+                || extension.capabilities().contains(Capability::HostCall)
+        });
+        self.unserved_extension = self
+            .unserved_extension
+            .or_else(|| unserved.map(|extension| extension.name().clone()));
         self
     }
 
@@ -776,9 +799,18 @@ impl DevelopmentServer {
     ///
     /// # Errors
     ///
-    /// Returns a [`ServeError`] if `document_root` or `router` is invalid, or
-    /// if binding or worker startup fails.
+    /// Returns a [`ServeError`] if `document_root` or `router` is invalid, if
+    /// an extension needs routes or host calls, or if binding or worker startup
+    /// fails.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
+        if let Some(extension) = self.unserved_extension {
+            return Err(ServeError::without_source(
+                ServeErrorKind::Extensions,
+                format!(
+                    "extension {extension} registers routes or host calls, which the development server does not run: serve the app with App::serve"
+                ),
+            ));
+        }
         let mut resolver_config = ResolverConfig::default();
         resolver_config.public_root = PathBuf::from(".");
         resolver_config.mode = ripht_host::ServeMode::DevelopmentServer;
@@ -1110,22 +1142,29 @@ pub(super) struct WorkerSettings {
     opcache_cache_id: String,
 }
 
+impl WorkerSettings {
+    /// What this worker's server set in its environment.
+    fn from_env() -> Result<Self, ApplicationWorkerError> {
+        Ok(Self {
+            function_tracing: ripht_php_worker::is_trace_observer_requested(),
+            app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
+            drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
+                .is_some_and(|value| value == "1"),
+            #[cfg(windows)]
+            opcache_cache_id: opcache_cache_id(
+                &std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default(),
+                std::env::var(ripht_php_worker::WORKER_ROLL_ENV)
+                    .ok()
+                    .and_then(|roll| roll.parse().ok())
+                    .unwrap_or_default(),
+            )
+            .map_err(ApplicationWorkerError::configure)?,
+        })
+    }
+}
+
 fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
-    let settings = WorkerSettings {
-        function_tracing: ripht_php_worker::is_trace_observer_requested(),
-        app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
-        drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
-            .is_some_and(|value| value == "1"),
-        #[cfg(windows)]
-        opcache_cache_id: opcache_cache_id(
-            &std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default(),
-            std::env::var(ripht_php_worker::WORKER_ROLL_ENV)
-                .ok()
-                .and_then(|roll| roll.parse().ok())
-                .unwrap_or_default(),
-        )
-        .map_err(ApplicationWorkerError::configure)?,
-    };
+    let settings = WorkerSettings::from_env()?;
     crate::process_env::remove_while_single_threaded(&[
         ripht_php_worker::WORKER_ENV,
         ripht_php_worker::WORKER_TRACE_ENV,
@@ -1305,7 +1344,7 @@ where
             None => server.start().await,
         }
         .map(RunningServer::new)
-        .map_err(ServeError::bundled_host)
+        .map_err(ServeError::php_build_host)
     }
 }
 
@@ -1631,18 +1670,18 @@ fn project_resolver_config(
 /// links. Releases compare as whole `PHP_VERSION` strings, so `8.6.0RC6` is
 /// not `8.6.0`.
 #[derive(Debug)]
-struct PhpVersionMismatch {
-    bundle: String,
+pub(crate) struct PhpVersionMismatch {
+    recorded: String,
 }
 
 impl PhpVersionMismatch {
-    fn ensure_match(bundle: &str) -> Result<(), Self> {
-        if bundle == ripht_php_sapi::PHP_VERSION {
+    fn ensure_match(recorded: &str) -> Result<(), Self> {
+        if recorded == ripht_php_sapi::PHP_VERSION {
             return Ok(());
         }
 
         Err(Self {
-            bundle: bundle.to_string(),
+            recorded: recorded.to_string(),
         })
     }
 }
@@ -1652,7 +1691,7 @@ impl fmt::Display for PhpVersionMismatch {
         write!(
             formatter,
             "PHP build records PHP {}, but this binary links PHP {}",
-            self.bundle,
+            self.recorded,
             ripht_php_sapi::PHP_VERSION
         )
     }
@@ -1715,7 +1754,7 @@ fn worker_commands(
         || {
             runtime
                 .worker_command(ripht_php_sapi::php_path(application.root()))
-                .map_err(ServeError::runtime_bundle)
+                .map_err(ServeError::php_build)
         },
     )
 }
@@ -1859,7 +1898,7 @@ impl ServeError {
         )
     }
 
-    fn runtime_bundle(error: ripht_host::PhpBuildError) -> Self {
+    fn php_build(error: ripht_host::PhpBuildError) -> Self {
         Self::with_source(
             ServeErrorKind::PhpBuild,
             format!("preparing the PHP build worker: {error}"),
@@ -1884,11 +1923,11 @@ impl ServeError {
         )
     }
 
-    /// `App::extensions` on a bundled worker source.
+    /// `App::extensions` or `App::children` with the workers of a PHP build.
     pub(crate) fn extensions_need_linked_workers() -> Self {
         Self::without_source(
             ServeErrorKind::Extensions,
-            "App::extensions needs linked workers; serve the app with its own binary as the worker",
+            "extensions and PHP children need linked workers: serve the app with its own binary as the worker",
         )
     }
 
@@ -1908,9 +1947,9 @@ impl ServeError {
         Self::with_source(kind, error.to_string(), error)
     }
 
-    /// [`host`](Self::host) for a bundle's workers: one that is never ready may
+    /// [`host`](Self::host) for a PHP build's workers: one that is never ready may
     /// be a worker made by another Ripht version.
-    fn bundled_host(error: ripht_host::ServeError) -> Self {
+    fn php_build_host(error: ripht_host::ServeError) -> Self {
         if let ripht_host::ServeError::Runtime(RuntimeError::WorkerStartupFailed(_)) = &error {
             return Self::with_source(ServeErrorKind::WorkerNotReady, error.to_string(), error);
         }
@@ -1946,6 +1985,22 @@ impl ServeError {
     pub fn kind(&self) -> ServeErrorKind {
         self.kind
     }
+
+    /// Returns the error this one was made from, whose text the message may
+    /// already hold.
+    #[must_use]
+    pub fn get_ref(&self) -> Option<&(dyn Error + Send + Sync + 'static)> {
+        self.source.as_deref()
+    }
+}
+
+/// The first cause, from `made_from` on, whose text `message` leaves out.
+fn unprinted_cause<'a>(
+    message: &str,
+    made_from: &'a (dyn Error + 'static),
+) -> Option<&'a (dyn Error + 'static)> {
+    std::iter::successors(Some(made_from), |&error| error.source())
+        .find(|cause| !message.contains(&cause.to_string()))
 }
 
 /// Failure categories for [`ServeError`].
@@ -1985,7 +2040,7 @@ pub enum ServeErrorKind {
     /// The static-file and PHP entrypoint resolver could not be constructed
     /// (for example, missing document root or router script).
     Resolver,
-    /// The standalone [`PhpBuild`] bundle could not construct a worker command.
+    /// The standalone [`PhpBuild`] could not construct a worker command.
     PhpBuild,
     /// The OS did not report CPU parallelism for an automatic worker count.
     AvailableParallelism,
@@ -1996,8 +2051,8 @@ pub enum ServeErrorKind {
     Host,
     /// Extension setup failed: the `App::extensions` builder returned an error,
     /// mounted route prefixes overlap each other or the status path, Axum
-    /// rejected a nested router, or extensions were paired with a bundled
-    /// worker source.
+    /// rejected a nested router, or extensions were paired with the
+    /// workers of a PHP build.
     Extensions,
     /// A path passed to `AppServer::reload_on_change` could not be watched.
     Watch,
@@ -2039,7 +2094,7 @@ impl fmt::Display for ServeError {
 
 impl Error for ServeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.source.as_deref().map(|source| source as &dyn Error)
+        unprinted_cause(&self.message, self.source.as_deref()?)
     }
 }
 
@@ -2131,12 +2186,12 @@ impl fmt::Display for ApplicationWorkerError {
 
 impl Error for ApplicationWorkerError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.source.as_ref())
+        unprinted_cause(&self.to_string(), self.source.as_ref())
     }
 }
 
 #[derive(Debug)]
-enum ApplicationWorkerBootstrapError {
+pub(crate) enum ApplicationWorkerBootstrapError {
     PhpBuild(PhpBuildError),
     PhpVersion(PhpVersionMismatch),
     Io(std::io::Error),
@@ -2147,6 +2202,9 @@ enum ApplicationWorkerBootstrapError {
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     PhpIni(crate::app::RequestError),
+    PhpStartedBeforeServing,
+    #[cfg(feature = "native")]
+    HeldStreamsAfterRequest,
     #[cfg(feature = "native")]
     EngineProcess(crate::extension::floor::EngineProcessError),
     ExecutableMismatch {
@@ -2163,7 +2221,9 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             }
             Self::PhpVersion(error) => error.fmt(formatter),
             Self::Io(error) => error.fmt(formatter),
-            Self::WorkerEnvironment(_) => formatter.write_str("setting the PHP worker environment"),
+            Self::WorkerEnvironment(error) => {
+                write!(formatter, "setting the PHP worker environment: {error}")
+            }
             Self::RuntimeIdentity(error) => {
                 write!(formatter, "validating runtime identity: {error}")
             }
@@ -2172,13 +2232,20 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             Self::PhpIni(error) => error.fmt(formatter),
+            Self::PhpStartedBeforeServing => formatter.write_str(
+                "this program configured or started PHP before serving, so PHP cannot take the app's settings: call ripht::worker::dispatch_with(&app) first",
+            ),
+            #[cfg(feature = "native")]
+            Self::HeldStreamsAfterRequest => formatter.write_str(
+                "this app sent a request before serving, so PHP cannot hold streams: call ripht::worker::dispatch_with(&app) before the first send()",
+            ),
             #[cfg(feature = "native")]
             Self::EngineProcess(error) => write!(formatter, "starting the engine process: {error}"),
             Self::ExecutableMismatch { expected, actual } => write!(
                 formatter,
                 "worker executable {} does not match runtime artifact {}",
-                actual.display(),
-                expected.display()
+                ripht_php_sapi::php_path(actual).display(),
+                ripht_php_sapi::php_path(expected).display()
             ),
         }
     }
@@ -2187,19 +2254,21 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
 impl Error for ApplicationWorkerBootstrapError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::PhpBuild(error) => Some(error),
-            Self::PhpVersion(error) => Some(error),
-            Self::Io(error) => Some(error),
-            Self::WorkerEnvironment(error) => Some(error),
-            Self::RuntimeIdentity(error) => Some(error),
-            Self::Configure(error) => Some(error),
-            Self::App(error) => Some(error),
-            Self::EngineStartup(error) => Some(error),
-            Self::EngineConfig(error) => Some(error),
-            Self::PhpIni(error) => Some(error),
+            Self::PhpBuild(error) => error.source(),
+            Self::PhpVersion(error) => error.source(),
+            Self::Io(error) => error.source(),
+            Self::WorkerEnvironment(error) => error.source(),
+            Self::RuntimeIdentity(error) => error.source(),
+            Self::Configure(error) => error.source(),
+            Self::App(error) => error.source(),
+            Self::EngineStartup(error) => error.source(),
+            Self::EngineConfig(error) => error.source(),
+            Self::PhpIni(error) => error.source(),
             #[cfg(feature = "native")]
-            Self::EngineProcess(error) => Some(error),
-            Self::ExecutableMismatch { .. } => None,
+            Self::EngineProcess(error) => error.source(),
+            #[cfg(feature = "native")]
+            Self::HeldStreamsAfterRequest => None,
+            Self::PhpStartedBeforeServing | Self::ExecutableMismatch { .. } => None,
         }
     }
 }
@@ -2302,7 +2371,34 @@ mod tests {
                 crate::command::CommandConfigError::EmptyIniKey
             )
         );
-        assert!(Error::source(&error).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_error_names_a_path_as_windows_shows_it() {
+        let path = |name: &str| Path::new(r"\\?\C:\app").join(name);
+        let mismatch = ApplicationWorkerBootstrapError::ExecutableMismatch {
+            expected: path("worker.exe"),
+            actual: path("other.exe"),
+        };
+        let entrypoint = crate::app::RequestError::Entrypoint {
+            path: path("index.php"),
+            source: std::io::Error::other("the disk is full"),
+        };
+        let console = crate::app::RequestError::MissingConsole(path("shop"));
+
+        assert_eq!(
+            [
+                mismatch.to_string(),
+                entrypoint.to_string(),
+                console.to_string()
+            ],
+            [
+                r"worker executable C:\app\other.exe does not match runtime artifact C:\app\worker.exe",
+                r"C:\app\index.php: the disk is full",
+                r"no PHP console script found in C:\app\shop",
+            ]
+        );
     }
 
     #[test]
@@ -2330,20 +2426,48 @@ mod tests {
                 ripht_php_sapi::SapiError::AlreadyConfigured
             )
         );
-        assert!(
-            Error::source(&sapi).is_some_and(|source| source.is::<ripht_php_sapi::SapiError>())
-        );
+        assert!(sapi.source.is::<ripht_php_sapi::SapiError>());
         assert_eq!(command.kind(), ApplicationWorkerErrorKind::Configure);
         assert_eq!(
             command.to_string(),
             "configuring the PHP worker: PHP extension directory path is not UTF-8"
         );
-        assert!(
-            Error::source(&command)
-                .is_some_and(|source| source.is::<crate::command::CommandConfigError>())
-        );
+        assert!(command.source.is::<crate::command::CommandConfigError>());
         assert_eq!(startup.kind(), ApplicationWorkerErrorKind::Worker);
         assert!(startup.to_string().contains("starting the PHP engine"));
+    }
+
+    #[test]
+    fn a_worker_error_returns_only_a_cause_its_text_leaves_out() {
+        use ApplicationWorkerBootstrapError as Bootstrap;
+
+        let full = || std::io::Error::other("the disk is full");
+        let engine = || ripht_php_sapi::SapiError::NotInitialized;
+        for error in [
+            Bootstrap::Io(full()),
+            Bootstrap::Configure(engine()),
+            Bootstrap::EngineStartup(engine()),
+            Bootstrap::App(engine().into()),
+            Bootstrap::EngineConfig(crate::command::CommandConfigError::EmptyIniKey),
+            Bootstrap::PhpIni(crate::app::RequestError::Entrypoint {
+                path: "public/index.php".into(),
+                source: full(),
+            }),
+            Bootstrap::PhpStartedBeforeServing,
+        ] {
+            assert!(error.source().is_none(), "{error}");
+            let worker = ripht_php_worker::WorkerError::Bootstrap(Box::new(error));
+            let error = ApplicationWorkerError::worker(worker);
+            assert!(error.source().is_none(), "{error}");
+        }
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("the settings are not readable")]
+        struct Unreadable(#[source] std::io::Error);
+
+        let error = ApplicationWorkerError::configure(Unreadable(full()));
+        let cause = error.source().expect("the disk");
+        assert_eq!(cause.to_string(), full().to_string());
     }
 
     fn application_plan() -> ApplicationPlan {
@@ -2376,7 +2500,7 @@ mod tests {
     }
 
     #[test]
-    fn only_runtime_bundle_kinds_are_worker_command_failures() {
+    fn only_php_build_kinds_are_worker_command_failures() {
         let kinds = [
             (ServeErrorKind::MissingBindAddress, false),
             (ServeErrorKind::Application, false),
@@ -2448,7 +2572,12 @@ mod tests {
 
         assert_eq!(error.kind(), ServeErrorKind::Extensions);
         assert!(error.to_string().contains("/api/v1"));
-        assert!(error.source().is_some());
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|refusal| refusal.is::<ripht_host::ServeError>())
+        );
+        assert!(error.source().is_none(), "the text holds every cause");
         assert_eq!(
             ServeError::host(ripht_host::ServeError::ListenerStopped).kind(),
             ServeErrorKind::Host
@@ -2477,7 +2606,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_passes_only_with_the_linked_php_release() {
+    fn a_php_build_passes_only_with_the_linked_php_release() {
         let linked = ripht_php_sapi::PHP_VERSION;
 
         PhpVersionMismatch::ensure_match(linked).expect("the linked release passes");
@@ -2495,7 +2624,11 @@ mod tests {
                 error.to_string(),
                 format!("PHP build records PHP {recorded}, but this binary links PHP {linked}")
             );
-            assert!(Error::source(&error).is_some_and(|source| source.is::<PhpVersionMismatch>()));
+            assert!(
+                error
+                    .get_ref()
+                    .is_some_and(|source| source.is::<PhpVersionMismatch>())
+            );
         }
     }
 
@@ -2508,8 +2641,10 @@ mod tests {
             "RIPHT_WORKER_CHILD_ENTRY",
             "RIPHT_WORKER_CHILD_AUTOLOAD",
             "RIPHT_LINKED_WORKER",
-            "RIPHT_CHILD_PROCESS",
         ];
+        if cfg!(feature = "native") {
+            names.push("RIPHT_CHILD_PROCESS");
+        }
         if cfg!(windows) {
             names.push("ripht_worker_drain_on_signal");
         }

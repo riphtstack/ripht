@@ -2,6 +2,8 @@
 
 use std::error::Error;
 
+#[cfg(feature = "native")]
+use crate::extension::floor::EngineProcessError;
 use ripht_app::{Config, ConfigSource};
 use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
@@ -74,7 +76,7 @@ pub(crate) fn first_difference<'a>(
     missing(left, right).or_else(|| missing(right, left))
 }
 
-/// Names the first of `entries` that PHP can't read or doesn't know, once PHP
+/// Names the first of `entries` that PHP cannot read or does not know, once PHP
 /// has `started` with them. Any other startup error is the caller's to return.
 pub(crate) fn check<E: Error + 'static>(
     entries: &[PhpIniEntry],
@@ -86,16 +88,19 @@ pub(crate) fn check<E: Error + 'static>(
     }
 }
 
-/// The one of `entries` whose value PHP can't read, when that caused `error`.
+/// The one of `entries` whose value PHP cannot read, when that caused `error`.
 pub(crate) fn unreadable(
     entries: &[PhpIniEntry],
     error: &(dyn Error + 'static),
 ) -> Option<RequestError> {
-    let mut causes = std::iter::successors(Some(error), |&error| error.source());
-    let directive = causes.find_map(|error| match error.downcast_ref() {
-        Some(SapiError::UnreadableIniDirective(directive)) => Some(directive),
-        _ => None,
-    })?;
+    #[cfg(feature = "native")]
+    let error = match error.downcast_ref() {
+        Some(EngineProcessError::Engine(engine)) => engine,
+        _ => error,
+    };
+    let Some(SapiError::UnreadableIniDirective(directive)) = error.downcast_ref() else {
+        return None;
+    };
     let entry = entries.iter().find(|entry| entry.name == *directive)?;
     Some(RequestError::UnreadableIniDirective {
         directive: entry.name.clone(),

@@ -3,7 +3,7 @@
 //! fails.
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
-//! `cargo run -p ripht --features full --example compile_transform`
+//! `cargo run -p ripht --features transform --example compile_transform`
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -51,7 +51,7 @@ impl Transform for NoEval {
     }
 
     fn transform(&self, file: &SourceFile<'_>) -> Result<Vec<Edit>, Rejection> {
-        // A byte search also finds `eval(` in comments and strings; a PHP parser doesn't.
+        // A byte search also finds `eval(` in comments and strings; a PHP parser does not.
         let found = file.source().windows(5).position(|bytes| bytes == b"eval(");
 
         match found {

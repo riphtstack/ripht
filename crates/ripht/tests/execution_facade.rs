@@ -1,6 +1,5 @@
 #![cfg(feature = "run")]
 
-use std::error::Error as _;
 use std::path::PathBuf;
 
 use ripht::advanced::execution::SapiError;
@@ -27,7 +26,7 @@ fn overlapping_entry_has_one_facade_reason_code() {
 }
 
 #[test]
-fn other_failures_preserve_typed_sources() {
+fn other_failures_keep_their_typed_error() {
     let execution = Error::from(SapiExecutionError::ScriptNotFound(PathBuf::from(
         "missing.php",
     )));
@@ -37,37 +36,16 @@ fn other_failures_preserve_typed_sources() {
     let initialization = Error::from(SapiError::NotInitialized);
     let command = Error::from(CommandExecutionError::InvalidOperand);
 
-    assert!(matches!(execution, Error::Execution(_)));
+    assert!(matches!(
+        execution,
+        Error::Execution(SapiExecutionError::ScriptNotFound(_))
+    ));
     assert!(matches!(
         lazy_initialization,
         Error::Initialization(SapiError::InvalidSapiName(_))
     ));
     assert!(matches!(initialization, Error::Initialization(_)));
     assert!(matches!(command, Error::Command(_)));
-    assert!(
-        lazy_initialization
-            .source()
-            .and_then(|source| source.downcast_ref::<SapiError>())
-            .is_some()
-    );
-    assert!(
-        execution
-            .source()
-            .and_then(|source| source.downcast_ref::<SapiExecutionError>())
-            .is_some()
-    );
-    assert!(
-        initialization
-            .source()
-            .and_then(|source| source.downcast_ref::<SapiError>())
-            .is_some()
-    );
-    assert!(
-        command
-            .source()
-            .and_then(|source| source.downcast_ref::<CommandExecutionError>())
-            .is_some()
-    );
 }
 
 #[test]
@@ -84,14 +62,4 @@ fn run_collects_the_buffered_php_result() {
         result.try_text().expect("UTF-8 body"),
         "{\"hello\":\"world\",\"engine\":\"ripht\"}\n"
     );
-}
-
-#[cfg(feature = "native")]
-#[test]
-fn native_registration_is_available_from_advanced_execution() {
-    fn accepts_function(_: ripht::advanced::execution::native::Function) {}
-    fn accepts_arg_info(_: ripht::advanced::execution::native::ArgInfo) {}
-
-    let _ = accepts_function;
-    let _ = accepts_arg_info;
 }

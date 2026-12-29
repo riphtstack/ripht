@@ -230,7 +230,7 @@ fn an_invalid_endpoint_name_is_refused_with_the_extension_name_rule() {
 
     assert_eq!(
         endpoint_refusal("1x").to_string(),
-        "extension alpha made an invalid duplex registration: must start with a lowercase ASCII letter"
+        "extension alpha cannot register \"1x\" in duplex: must start with a lowercase ASCII letter"
     );
 }
 

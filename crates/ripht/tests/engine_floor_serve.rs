@@ -1,6 +1,6 @@
 //! The runtime floor inside a real `serve` worker.
 //!
-//! This binary is its own PHP worker and its own PHP child: the runtime bundle
+//! This binary is its own PHP worker and its own PHP child: the PHP build
 //! copies the test executable, a worker start re-enters `main`, and a
 //! `ripht_process_run` inside a worker re-executes the worker. It runs without the
 //! libtest harness, so the process exit code is the result.

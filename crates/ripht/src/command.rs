@@ -578,6 +578,7 @@ fn finish(action: CommandAction, startup: CommandStartup) -> Result<Command, Com
 /// [`CommandAction::prepare`]. [`CommandAction::Help`] and
 /// [`CommandAction::Serve`] are handled by the caller instead.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CommandAction {
     /// Execute a PHP script passed as a positional path or with `-f`.
     Script {
@@ -680,6 +681,7 @@ pub enum LineAction {
 /// [`execute_to_writer`](Self::execute_to_writer), or
 /// [`execute_to_stdout`](Self::execute_to_stdout).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PreparedCommand {
     /// A script file prepared as an [`ExecutionContext`].
     Script(ExecutionContext),
@@ -778,9 +780,9 @@ impl fmt::Display for CommandExecutionError {
 impl Error for CommandExecutionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Request(error) => Some(error),
-            Self::Execution(error) => Some(error),
-            Self::Output(error) | Self::Delivery { error, .. } => Some(error),
+            Self::Request(error) => error.source(),
+            Self::Execution(error) => error.source(),
+            Self::Output(error) | Self::Delivery { error, .. } => error.source(),
             Self::InvalidOperand | Self::UnsupportedAction => None,
         }
     }
@@ -1170,6 +1172,7 @@ fn command_bytes(value: OsString) -> Result<Vec<u8>, CommandExecutionError> {
 
 /// The target of a PHP CLI reflection option.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReflectionTarget {
     /// A PHP function (`--rf`).
     Function,
@@ -1186,6 +1189,7 @@ pub enum ReflectionTarget {
 /// PHP startup options parsed from a CLI command before initializing [`Engine`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct CommandStartup {
     /// How PHP should locate `php.ini` (`-c`, `-n`, or default search).
     pub ini: IniSelection,
@@ -1241,8 +1245,12 @@ impl CommandStartup {
     }
 
     /// Builds a CLI [`SapiConfig`](ripht_php_sapi::SapiConfig) like
-    /// [`sapi_config`](Self::sapi_config), starting from `base`'s existing
-    /// settings while applying `-c` / `-n` and `-d` entries on top.
+    /// [`sapi_config`](Self::sapi_config), with `base`'s other settings kept and
+    /// `-c` / `-n` and `-d` entries applied on top.
+    ///
+    /// `php-cli`'s defaults replace those in `base`: its
+    /// [`ini_defaults`](ripht_php_sapi::SapiConfig::ini_defaults) and its
+    /// `display_errors` and `log_errors` entries are dropped.
     ///
     /// # Errors
     ///
@@ -1307,7 +1315,7 @@ impl CommandStartup {
 }
 
 /// `value` as `php -d` writes it into its INI text: in quotes unless it starts
-/// with a letter, a digit or a quote, so that `/logs/a~1` isn't an expression.
+/// with a letter, a digit or a quote, so that `/logs/a~1` is not an expression.
 pub(crate) fn define_value(value: &str) -> Cow<'_, str> {
     match value.bytes().next() {
         Some(first) if !first.is_ascii_alphanumeric() && !matches!(first, b'"' | b'\'') => {
@@ -1330,7 +1338,7 @@ fn executable_root() -> Option<PathBuf> {
     None
 }
 
-/// The `extension_dir` default for a release tarball or runtime bundle rooted
+/// The `extension_dir` default for a release tarball or PHP build rooted
 /// at `root`: its `lib/php/extensions`. The compiled-in one names the build
 /// machine's prefix. A canonical Windows root loses its `\\?\` prefix, which
 /// PHP cannot open.
@@ -1403,6 +1411,7 @@ impl CommandTracePatterns {
 /// How PHP locates `php.ini` files at startup (`-c`, `-n`, or default search).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum IniSelection {
     /// Use PHP's standard `php.ini` search rules.
     #[default]

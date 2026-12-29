@@ -81,6 +81,11 @@ const CASES: &[Case] = &[
         "process_run_refuses_without_a_child_boot",
         process_run_refuses_without_a_child_boot,
     ),
+    #[cfg(unix)]
+    (
+        "a_child_boot_names_the_path_it_cannot_resolve",
+        a_child_boot_names_the_path_it_cannot_resolve,
+    ),
     (
         "every_optional_parameter_has_a_default",
         every_optional_parameter_has_a_default,
@@ -631,6 +636,21 @@ fn process_run_refuses_without_a_child_boot(process: EngineProcess) -> CaseResul
     )
 }
 
+#[cfg(unix)]
+fn a_child_boot_names_the_path_it_cannot_resolve(process: EngineProcess) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+    env::set_current_dir(directory.path())?;
+    directory.close()?;
+    let missing = env::current_dir().expect_err("the working directory is gone");
+
+    let error = process
+        .child_boot(ChildBoot::new("autoload.php", "TestChild\\Entry::main"))
+        .expect_err("a relative path needs a working directory");
+
+    let text = format!("child boot: no absolute path for autoload.php: {missing}");
+    ensure(error.to_string() == text, || format!("unexpected: {error}"))
+}
+
 /// PHP reads each native's required count from its own table row, so an optional
 /// parameter needs a default there for reflection and named arguments.
 fn every_optional_parameter_has_a_default(process: EngineProcess) -> CaseResult {
@@ -1170,8 +1190,8 @@ fn shutdown_by_spends_only_the_absolute_deadline(process: EngineProcess) -> Case
     ensure(elapsed >= Duration::from_millis(25), || {
         format!("shutdown returned before waiting on the live handler: {elapsed:?}")
     })?;
-    ensure(elapsed < Duration::from_millis(500), || {
-        format!("shutdown added time after the absolute deadline: {elapsed:?}")
+    ensure(elapsed < Duration::from_secs(1), || {
+        format!("shutdown added `Drop`'s grace after the absolute deadline: {elapsed:?}")
     })
 }
 

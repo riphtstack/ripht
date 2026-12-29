@@ -79,7 +79,7 @@ windows-sys = { workspace = true, optional = true, features = [
     "Win32_System_Threading",
 ] }
 
-# The runtime store `php-build` reads. Runtime generations are built by
+# The store of PHP builds that `php-build` reads. They are built by
 # static-php-cli on macOS and Linux only; the `build` feature refuses to compile
 # anywhere else.
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
@@ -291,6 +291,12 @@ name = "app_php_ini"
 path = "tests/app_php_ini.rs"
 harness = false
 required-features = ["serve", "native"]
+
+[[test]]
+name = "app_server_signals"
+path = "tests/app_server_signals.rs"
+harness = false
+required-features = ["serve"]
 
 [[test]]
 name = "app_worker_roll"

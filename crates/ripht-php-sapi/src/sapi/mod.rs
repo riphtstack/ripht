@@ -30,6 +30,8 @@ mod process_title;
 pub(crate) mod response;
 pub(crate) mod server_context;
 pub(crate) mod server_vars;
+#[cfg(unix)]
+mod signal_action;
 mod working_directory;
 
 pub use compile_transform::{CompileTransform, Compiled};
@@ -44,6 +46,9 @@ pub use server_vars::php_path;
 pub(crate) use server_vars::{
     ServerVars, ServerVarsCString, c_path, path_bytes, path_from_bytes,
 };
+#[cfg(unix)]
+#[doc(hidden)]
+pub use signal_action::signal_action;
 
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,

@@ -11,9 +11,14 @@
 //!
 //! A server raises its limit of open files for its connections.
 //! [`restore_open_file_limit`] gives a child the limit from before.
+//!
+//! A server that answers `SIGHUP` no longer ignores it, as `nohup` made it do.
+//! [`restore_ignored_hangup`] has its workers ignore the signal again.
 
 use std::os::fd::RawFd;
 use std::sync::OnceLock;
+#[cfg(feature = "http")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The limit of open files when this process started to serve: mirrors the one
 /// limit the operating system keeps per process.
@@ -33,6 +38,30 @@ pub(crate) fn restore_open_file_limit() {
     if let Some(limit) = OPEN_FILE_LIMIT.get() {
         // SAFETY: `limit` is a live `rlimit`.
         unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) };
+    }
+}
+
+/// Whether this process ignored `SIGHUP` until it began to answer it: mirrors
+/// the one action the operating system keeps per process and signal.
+#[cfg(feature = "http")]
+static HANGUP_WAS_IGNORED: AtomicBool = AtomicBool::new(false);
+
+/// Has the workers this process starts ignore `SIGHUP`. Call it before a handler
+/// replaces the ignored signal.
+#[cfg(feature = "http")]
+pub fn keep_hangup_ignored() {
+    HANGUP_WAS_IGNORED.store(true, Ordering::Relaxed);
+}
+
+/// Has a child ignore `SIGHUP` after [`keep_hangup_ignored`].
+///
+/// Runs between fork and exec. It reads a value set before the fork and makes
+/// one async-signal-safe call.
+#[cfg(feature = "http")]
+pub(crate) fn restore_ignored_hangup() {
+    if HANGUP_WAS_IGNORED.load(Ordering::Relaxed) {
+        // SAFETY: `SIG_IGN` is not a handler.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     }
 }
 

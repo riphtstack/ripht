@@ -7,7 +7,7 @@
 //! directive runs in a child of this example.
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
-//! `cargo run -p ripht --features full --example engine_ini`
+//! `cargo run -p ripht --example engine_ini`
 
 use std::error::Error;
 use std::path::PathBuf;

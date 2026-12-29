@@ -18,7 +18,7 @@
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set, optionally
 //! passing the number of requests (2000 by default):
-//! `cargo run -p ripht --features full --example worker_churn -- 20000`
+//! `cargo run -p ripht --features serve --example worker_churn -- 20000`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;

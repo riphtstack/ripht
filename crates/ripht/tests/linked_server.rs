@@ -138,7 +138,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .err()
             .expect("a hostname is not a numeric listener");
         assert!(matches!(error, ripht::Error::Serve(error)
-            if error.kind() == ripht::ServeErrorKind::Address && error.source().is_some()));
+            if error.kind() == ripht::ServeErrorKind::Address && error.source().is_some()
+                && error.to_string().contains("\"localhost:8000\"")));
         let error = ripht::App::discover(&root)?
             .serve("127.0.0.1:0")
             .workers(0)
@@ -214,7 +215,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let address = unused_address()?;
     let mut child = spawn(project.path(), address, "send first")?;
-    assert!(response(address, &mut child.0)?.ends_with(directory));
+    assert!(response(address, &mut child.0)?.ends_with(expected));
     stop(&mut child.0)?;
 
     let output = command(project.path(), unused_address()?, "worker")

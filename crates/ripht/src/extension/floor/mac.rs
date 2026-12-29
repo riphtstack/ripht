@@ -196,7 +196,7 @@ impl fmt::Display for SecretError {
 impl std::error::Error for SecretError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Read(error) => Some(error),
+            Self::Read(error) => error.source(),
             _ => None,
         }
     }

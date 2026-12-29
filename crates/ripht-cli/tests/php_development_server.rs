@@ -458,6 +458,15 @@ fn a_signal_ends_the_server_as_it_ends_php() {
         );
     }
 
+    // SIGHUP ends php; Ripht exits with the status a shell reports for that.
+    let php = serving(Server::start(stock_php(), &["-t", "root"], None, cwd));
+    let server = serving(Server::start(ripht(), &["run", "-t", "root"], None, cwd));
+    assert_eq!(php.stop_by(libc::SIGHUP).1.signal(), Some(libc::SIGHUP));
+    assert_eq!(
+        server.stop_by(libc::SIGHUP).1.code(),
+        Some(128 + libc::SIGHUP)
+    );
+
     // SIGINT lets the request in flight finish.
     let in_flight = |program: PathBuf, prefix: &[&str]| {
         let [held, release] = ["held", "release"].map(|name| cwd.join("root").join(name));
@@ -495,6 +504,20 @@ fn a_signal_ends_the_server_as_it_ends_php() {
         in_flight(ripht(), &["run", "-t", "root"]),
         in_flight(stock_php(), &["-t", "root"])
     );
+}
+
+#[test]
+fn nohup_keeps_the_server_running_through_sighup() {
+    let directory = fixture();
+    let ripht = ripht();
+    let command = [ripht.to_str().expect("UTF-8 path"), "run", "-t", "root"];
+    let server = Server::start("/usr/bin/nohup".into(), &command, None, directory.path());
+
+    // SAFETY: `kill` takes the exact PID of the child `server` owns.
+    unsafe { libc::kill(server.child.id() as libc::pid_t, libc::SIGHUP) };
+    thread::sleep(Duration::from_millis(500));
+
+    assert!(server.request("GET", "/").status.contains("200"));
 }
 
 #[test]

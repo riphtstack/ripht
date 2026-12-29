@@ -231,7 +231,7 @@ fn refuses_a_reserved_name_ignoring_case() {
 
     assert_eq!(
         error.to_string(),
-        "extension base made an invalid php_native registration: a function name is reserved by Ripht"
+        r#"extension base cannot register "FastCGI_Finish_Request" in php_native: a function name is reserved by Ripht"#
     );
 }
 
@@ -383,7 +383,7 @@ fn every_native_error_displays_its_text() {
         (
             refusal(Natives::new(declaring("base"), &EMPTY)),
             "extension_invalid_registration",
-            "extension base made an invalid php_native registration: the name is empty",
+            "extension base cannot register \"\" in php_native: the name is empty",
         ),
     ];
 

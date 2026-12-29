@@ -89,9 +89,9 @@ impl EmbeddedApp {
         let cache = open_cache(&id, preferred, fallback)?;
         let unpacked = cache.extract_expecting(&id, self.archive)?;
         let root = unpacked.root();
-        let damaged = |source: Box<dyn Error + Send + Sync>| EmbeddedAppError::Damaged {
+        let damaged = |reason: Box<dyn Error + Send + Sync>| EmbeddedAppError::Damaged {
             path: root.to_owned(),
-            source,
+            reason,
         };
 
         if self.verify_on_start && unpacked.disposition() == ExtractionDisposition::Reused {
@@ -129,18 +129,24 @@ pub enum EmbeddedAppError {
     #[error(
         "cannot unpack the embedded application: {0}; EmbeddedApp::cache_dir picks another directory"
     )]
-    Unpack(#[from] ApplicationBundleError),
+    Unpack(ApplicationBundleError),
     /// The files unpacked earlier are incomplete, or failed the check
     /// [`EmbeddedApp::verify_on_start`] asks for.
     #[error(
-        "the embedded application's files in {path} are damaged: {source}; stop the processes that use them, delete that directory and start again to unpack them"
+        "the embedded application's files in {path} are damaged: {reason}; stop the processes that use them, delete that directory and start again to unpack them"
     )]
     Damaged {
         /// The directory holding the files.
         path: PathBuf,
         /// What is wrong with them.
-        source: Box<dyn Error + Send + Sync>,
+        reason: Box<dyn Error + Send + Sync>,
     },
+}
+
+impl From<ApplicationBundleError> for EmbeddedAppError {
+    fn from(error: ApplicationBundleError) -> Self {
+        Self::Unpack(error)
+    }
 }
 
 impl App {

@@ -64,7 +64,10 @@ impl PhpRegistry<'_> {
             let key = self.validate(function.name())?;
 
             if !seen.insert(key.clone()) {
-                return Err(self.invalid("a function name repeats within one registration"));
+                return Err(self.invalid(
+                    function.name(),
+                    "a function name repeats within one registration",
+                ));
             }
 
             added.push(key);
@@ -128,8 +131,10 @@ impl PhpRegistry<'_> {
         let owned =
             unsafe { OwnedFunction::new(name, arg_info, num_args, handler) }.map_err(|error| {
                 match error {
-                    SapiError::InvalidNativeFunction { reason, .. } => self.invalid(reason),
-                    _ => self.invalid("the function cannot be built"),
+                    SapiError::InvalidNativeFunction { reason, .. } => {
+                        self.invalid(Some(name), reason)
+                    }
+                    _ => self.invalid(Some(name), "the function cannot be built"),
                 }
             })?;
 
@@ -144,17 +149,17 @@ impl PhpRegistry<'_> {
     /// Returns the lowercase byte key of `name`, or the reason to refuse it.
     fn validate(&self, name: Option<&CStr>) -> Result<Vec<u8>, ExtensionError> {
         let Some(name) = name else {
-            return Err(self.invalid("a function has no name"));
+            return Err(self.invalid(None, "a function has no name"));
         };
 
         if let Some(reason) = php_name_problem(name.to_bytes()) {
-            return Err(self.invalid(reason));
+            return Err(self.invalid(Some(name), reason));
         }
 
         if builtin_function_names()
             .any(|builtin| builtin.to_bytes().eq_ignore_ascii_case(name.to_bytes()))
         {
-            return Err(self.invalid("a function name is reserved by Ripht"));
+            return Err(self.invalid(Some(name), "a function name is reserved by Ripht"));
         }
 
         let key = name.to_bytes().to_ascii_lowercase();
@@ -170,10 +175,11 @@ impl PhpRegistry<'_> {
         }
     }
 
-    fn invalid(&self, reason: &'static str) -> ExtensionError {
+    fn invalid(&self, name: Option<&CStr>, reason: &'static str) -> ExtensionError {
         ExtensionError::InvalidRegistration {
             extension: self.extension.clone(),
             capability: Capability::PhpNative,
+            key: name.unwrap_or_default().to_string_lossy().into_owned(),
             reason,
         }
     }
