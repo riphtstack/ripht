@@ -277,7 +277,6 @@ pub(super) fn main() -> Outcome {
 fn worker(validate_timestamps: bool) -> Outcome {
     Engine::configure(
         SapiConfig::new()
-            .sapi_name("embed")
             .ini_entry("opcache.enable", "1")
             .ini_entry("opcache.revalidate_freq", "0")
             .ini_entry("opcache.file_update_protection", "0")
@@ -310,7 +309,7 @@ fn worker(validate_timestamps: bool) -> Outcome {
 }
 
 fn threaded_worker() -> Outcome {
-    Engine::configure(SapiConfig::new().sapi_name("embed"))?;
+    Engine::configure(SapiConfig::new())?;
     PhpWorker::new(|_init: TestInit| {
         Engine::start().expect("engine starts");
         std::thread::spawn(|| {

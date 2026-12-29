@@ -216,7 +216,7 @@ pub(super) fn main() -> Outcome {
 }
 
 fn worker() -> Outcome {
-    Engine::configure(SapiConfig::new().sapi_name("embed"))?;
+    Engine::configure(SapiConfig::new())?;
     PhpWorker::new(|_init: TestInit| {
         Engine::start().expect("engine starts");
         Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(

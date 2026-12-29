@@ -97,7 +97,6 @@ fn main() -> TestResult {
 fn worker() -> TestResult {
     Engine::configure(
         SapiConfig::new()
-            .sapi_name("embed")
             .ini_entry("post_max_size", "0")
             .ini_entry("upload_max_filesize", "128M"),
     )?;

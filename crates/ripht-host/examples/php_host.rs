@@ -99,11 +99,7 @@ mod private_php_worker {
     }
 
     pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
-        Engine::configure(
-            SapiConfig::new()
-                .sapi_name("embed")
-                .function_tracing(is_trace_observer_requested()),
-        )?;
+        Engine::configure(SapiConfig::new().function_tracing(is_trace_observer_requested()))?;
         // The bootstrap owns engine startup, so a worker that cannot start its
         // engine never announces itself ready.
         PhpWorker::new(|_init: DemoInit| {

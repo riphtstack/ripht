@@ -110,11 +110,7 @@ pub(super) fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn worker() -> Result<(), Box<dyn std::error::Error>> {
-    Engine::configure(
-        SapiConfig::new()
-            .sapi_name("embed")
-            .function_tracing(is_trace_observer_requested()),
-    )?;
+    Engine::configure(SapiConfig::new().function_tracing(is_trace_observer_requested()))?;
     PhpWorker::new(|_init: TestInit| {
         Engine::start().expect("engine failed to start");
         Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(

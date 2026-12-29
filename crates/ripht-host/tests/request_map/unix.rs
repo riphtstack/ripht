@@ -502,9 +502,7 @@ where
 
 fn worker() -> Result<(), Box<dyn std::error::Error>> {
     Engine::configure(
-        SapiConfig::new()
-            .sapi_name("embed")
-            .function_tracing(ripht_php_worker::is_trace_observer_requested()),
+        SapiConfig::new().function_tracing(ripht_php_worker::is_trace_observer_requested()),
     )?;
     // The same loop the engine ships, so this exercises what production runs
     // rather than a second implementation that happens to agree with it.
