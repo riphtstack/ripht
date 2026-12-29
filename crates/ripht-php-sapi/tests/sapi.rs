@@ -2942,6 +2942,7 @@ fn test_env_vars_visible_via_getenv() {
 
     assert_eq!(json["TEST_ENV_KEY"], "hello-env");
     assert!(json["MISSING_ENV_KEY"].is_null());
+    assert_eq!(json["listed"], false);
 }
 
 fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {

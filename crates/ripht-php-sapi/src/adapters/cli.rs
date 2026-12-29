@@ -214,7 +214,8 @@ impl CliRequest {
         self
     }
 
-    /// Adds an environment variable visible to PHP via `getenv()` and `$_ENV`.
+    /// Adds an environment variable that PHP reads with `getenv('NAME')`.
+    /// `$_ENV` and `getenv()` without a name do not list it.
     #[must_use]
     pub fn env(
         mut self,

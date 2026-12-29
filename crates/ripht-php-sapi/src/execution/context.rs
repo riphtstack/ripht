@@ -50,7 +50,8 @@ pub struct ExecutionContext {
     pub script_path: PathBuf,
     /// CGI-style server variables backing `$_SERVER`.
     pub(crate) server_vars: ServerVars,
-    /// Environment variables exposed to PHP via `getenv()` and `$_ENV`.
+    /// Environment variables that PHP reads with `getenv('NAME')`. `$_ENV` and
+    /// `getenv()` without a name do not list them.
     ///
     /// A NUL byte in a name or value rejects the request with
     /// [`ExecutionError::InvalidEnvironmentVariable`].
@@ -186,8 +187,7 @@ impl ExecutionContext {
         self
     }
 
-    /// Adds one environment variable exposed to PHP via `getenv()` and `$_ENV`.
-    /// See [`env_vars`](Self::env_vars).
+    /// Adds one environment variable. See [`env_vars`](Self::env_vars).
     #[must_use]
     pub fn env(
         mut self,
