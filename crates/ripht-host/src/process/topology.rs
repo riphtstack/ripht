@@ -39,7 +39,8 @@ impl ProcessSignal {
 }
 
 /// Error returned when delivering a [`ProcessSignal`] to a specific
-/// [`ProcessIdentity`] failed.
+/// [`ProcessIdentity`] failed: the operating system refused the signal, or the
+/// identity could not be checked.
 #[derive(Debug)]
 pub struct ProcessSignalError {
     identity: ProcessIdentity,
@@ -63,8 +64,8 @@ impl fmt::Display for ProcessSignalError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "exact process {} refused {:?}: {}",
-            self.identity, self.signal, self.source
+            "could not send {:?} to process {}: {}",
+            self.signal, self.identity, self.source
         )
     }
 }
@@ -295,23 +296,16 @@ impl ProcessTopology {
     /// Sends `signal` to every captured member that is still running with its
     /// original start token.
     ///
-    /// Attempts every matching member independently and collects any
-    /// per-process signal failures into the returned `Vec`, so one failure
-    /// never aborts teardown of the rest of the tree.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessTopologyError::Identity`] if revalidating captured
-    /// members fails before signaling.
-    pub fn signal_all(
-        &self,
-        signal: ProcessSignal,
-    ) -> Result<Vec<ProcessSignalError>, ProcessTopologyError> {
-        Ok(self
-            .matching()?
-            .into_iter()
-            .filter_map(|identity| signal_exact(identity, signal).err())
-            .collect())
+    /// Attempts every member independently and returns the ones it could not
+    /// signal, so one failure never aborts teardown of the rest of the tree. A
+    /// member whose identity cannot be checked is not signaled and is among
+    /// them: macOS lets only root read a setuid program.
+    #[must_use]
+    pub fn signal_all(&self, signal: ProcessSignal) -> Vec<ProcessSignalError> {
+        self.processes
+            .values()
+            .filter_map(|identity| signal_exact(*identity, signal).err())
+            .collect()
     }
 
     #[cfg(unix)]
@@ -609,9 +603,7 @@ mod tests {
             processes: BTreeMap::from([(recycled.pid().get(), recycled)]),
         };
 
-        let refused = topology
-            .signal_all(ProcessSignal::Kill)
-            .expect("signal a recycled member");
+        let refused = topology.signal_all(ProcessSignal::Kill);
 
         assert!(refused.is_empty());
         assert!(live.is_current().expect("revalidate sentinel"));
@@ -707,6 +699,66 @@ mod tests {
                 .process_count
                 >= 2
         );
+    }
+
+    /// A shell that [`run_top`] turns into `top`, a setuid program, which macOS
+    /// lets only root read.
+    #[cfg(target_os = "macos")]
+    fn shell_before_top() -> std::process::Child {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "read -r _; exec /usr/bin/top -l 0 -s 1 -n 1"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the shell")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_top(shell: &mut std::process::Child) {
+        drop(shell.stdin.take());
+
+        while ProcessIdentity::read(shell.id()).is_ok() {
+            assert!(shell.try_wait().expect("check the shell").is_none());
+            std::thread::yield_now();
+        }
+    }
+
+    /// Ends `top`, which stops at its next sample once nobody reads its output.
+    #[cfg(target_os = "macos")]
+    fn stop_top(mut top: std::process::Child) {
+        drop(top.stdout.take());
+        let _ = top.kill();
+        top.wait().expect("reap top");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_member_that_cannot_be_read_is_reported_and_the_others_are_ended() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut shell = shell_before_top();
+        let mut other = idle_child();
+        let [unreadable, readable] = [&shell, &other].map(|child| {
+            ProcessIdentity::read(child.id())
+                .expect("read a child")
+                .expect("running child")
+        });
+        let topology = ProcessTopology {
+            root: ProcessIdentity::current().expect("current identity"),
+            processes: BTreeMap::from(
+                [unreadable, readable].map(|child| (child.pid().get(), child)),
+            ),
+        };
+
+        run_top(&mut shell);
+        let refused = topology.signal_all(ProcessSignal::Kill);
+        stop_top(shell);
+        let ended = other.wait().expect("reap the other child");
+
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].identity(), unreadable);
+        assert_eq!(ended.signal(), Some(libc::SIGKILL));
     }
 
     /// An ended process keeps its PID and its identity while a handle to it is
