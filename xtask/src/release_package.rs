@@ -85,6 +85,9 @@ const PORTION_LICENSES: [(&str, &str, &str); 2] = [
 /// The PHP License 3.01 text, identical in every crate that carries it.
 const PHP_LICENSE_TEXT: &str = "crates/ripht-php-sapi/LICENSE-PHP";
 
+/// The licenses of Composer and of the software in its PHAR.
+const COMPOSER_LICENSES: &str = "crates/ripht-composer/LICENSES.txt";
+
 /// The file whose header holds the PostgreSQL License notice Ripht carries.
 const POSTGRESQL_NOTICE: &str = "crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c";
 
@@ -158,6 +161,8 @@ struct Licensing {
     /// The license texts at the tarball root, by file name.
     texts: Vec<(String, Vec<u8>)>,
     portions: Vec<Portion>,
+    /// The licenses of the software in `composer.phar`.
+    composer: Vec<u8>,
 }
 
 /// A license beside MIT and the files of Ripht's own crates under it.
@@ -330,7 +335,8 @@ fn entries(
 }
 
 /// The archive root, Ripht's license texts, NOTICE and `THIRD-PARTY/`: the
-/// PHP build's lock and licenses, and the Rust crate notices.
+/// PHP build's lock and licenses, Composer's licenses, and the Rust crate
+/// notices.
 fn notice_entries(
     release: &Release,
     root: &str,
@@ -360,10 +366,16 @@ fn notice_entries(
     for (name, bytes) in licenses {
         entries.push(file(format!("{root}/THIRD-PARTY/php/{name}"), bytes));
     }
-    entries.push(file(
-        format!("{root}/THIRD-PARTY/rust.txt"),
-        rust_notices.to_vec(),
-    ));
+    entries.extend([
+        file(
+            format!("{root}/THIRD-PARTY/composer.txt"),
+            release.licensing.composer.clone(),
+        ),
+        file(
+            format!("{root}/THIRD-PARTY/rust.txt"),
+            rust_notices.to_vec(),
+        ),
+    ]);
     Ok(entries)
 }
 
@@ -732,6 +744,7 @@ fn notice(
             .texts
             .iter()
             .map(|(name, _)| name.as_str())
+            .chain(["THIRD-PARTY/composer.txt"])
             .collect::<Vec<_>>()
             .join(", "),
         version = release.version,
@@ -748,6 +761,10 @@ fn notice(
             text.push_str(&format!("  {file}\n"));
         }
     }
+    text.push_str(
+        "\nThe composer.phar in ripht-composer holds Composer and other software, under the\n\
+         licenses in THIRD-PARTY/composer.txt.\n",
+    );
     text.push_str(&format!(
         "\n{binary} statically links PHP {php} and the libraries static-php-cli built\n\
          with it, under the licenses in THIRD-PARTY/php: SUMMARY.json lists each\n\
@@ -1056,6 +1073,7 @@ fn licensing(
             ),
         ],
         portions,
+        composer: git_blob(workspace, commit, COMPOSER_LICENSES)?,
     })
 }
 
@@ -1221,6 +1239,7 @@ mod tests {
                     files: vec!["crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c".to_string()],
                 },
             ],
+            composer: b"Composer terms".to_vec(),
         }
     }
 
@@ -1362,6 +1381,7 @@ mod tests {
                 file("R/THIRD-PARTY/php/SUMMARY.json", 0o644),
                 file("R/THIRD-PARTY/php/php-src_LICENSE.txt", 0o644),
                 file("R/THIRD-PARTY/php/zlib_LICENSE.txt", 0o644),
+                file("R/THIRD-PARTY/composer.txt", 0o644),
                 file("R/THIRD-PARTY/rust.txt", 0o644),
                 directory("R/bin"),
                 (
@@ -1376,6 +1396,28 @@ mod tests {
                 directory("R/lib/php/extensions"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_tarball_holds_composer_s_licenses_unchanged() {
+        let licenses = fs::read(workspace_root().unwrap().join(COMPOSER_LICENSES)).unwrap();
+        let mut release = release();
+        release.licensing.composer = licenses.clone();
+        let artifact = artifact(false);
+        let entries = entries(&release, b"binary", b"crates", artifact.path(), &[]).unwrap();
+        let bytes = tarball(&entries, TIMESTAMP).unwrap();
+
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+        let mut packaged = archive
+            .entries()
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.path().unwrap().ends_with("THIRD-PARTY/composer.txt"))
+            .unwrap();
+        let mut text = Vec::new();
+        io::Read::read_to_end(&mut packaged, &mut text).unwrap();
+        assert!(text == licenses);
     }
 
     #[cfg(unix)]
@@ -1470,7 +1512,10 @@ mod tests {
             "\nThe PostgreSQL portions, under LICENSE-PostgreSQL, are in:\n\n  crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c\n"
         ), "{text}");
         assert!(text.contains(
-            "\nLICENSE, LICENSE-PHP, LICENSE-PostgreSQL hold those licenses' terms.\n\nRipht 0.3.0-beta.1's source is ripht-0.3.0-beta.1-source.tar.gz, released with this\ntarball, and https://github.com/riphtstack/ripht at commit 0123456789abcdef0123456789abcdef01234567.\n"
+            "\nThe composer.phar in ripht-composer holds Composer and other software, under the\nlicenses in THIRD-PARTY/composer.txt.\n"
+        ), "{text}");
+        assert!(text.contains(
+            "\nLICENSE, LICENSE-PHP, LICENSE-PostgreSQL, THIRD-PARTY/composer.txt hold those licenses' terms.\n\nRipht 0.3.0-beta.1's source is ripht-0.3.0-beta.1-source.tar.gz, released with this\ntarball, and https://github.com/riphtstack/ripht at commit 0123456789abcdef0123456789abcdef01234567.\n"
         ), "{text}");
         assert!(
             text.contains("bin/ripht statically links PHP 8.5.12 "),
@@ -1904,7 +1949,7 @@ mod tests {
         let licensing = super::licensing(&workspace, "HEAD", &metadata).unwrap();
         assert_eq!(
             crate_licenses(&licensing.crates),
-            "MIT; ripht, ripht-host: MIT AND PHP-3.01; ripht-php-sapi: MIT AND PostgreSQL AND PHP-3.01"
+            "MIT; ripht-composer: MIT AND BSD-3-Clause AND MPL-2.0; ripht, ripht-host: MIT AND PHP-3.01; ripht-php-sapi: MIT AND PostgreSQL AND PHP-3.01"
         );
         let files = |license| {
             licensing
@@ -1920,6 +1965,11 @@ mod tests {
         assert!(
             files("PostgreSQL")
                 .contains(&"crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c".to_string())
+        );
+        assert!(
+            licensing
+                .composer
+                .starts_with(b"composer.phar holds Composer")
         );
         let postgresql = &licensing.texts[2];
         assert_eq!(postgresql.0, "LICENSE-PostgreSQL");
