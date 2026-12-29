@@ -714,7 +714,8 @@ final class Entry
             usleep(10000);
             clearstatcache();
         }
-        ripht_fd_write($page, 'inner');
+        pcntl_sigprocmask(SIG_UNBLOCK, [SIGURG], $blocked);
+        ripht_fd_write($page, 'inner ' . json_encode($blocked));
 
         return 0;
     }
@@ -748,7 +749,7 @@ fn serve_drains_a_request_that_waits_for_its_children() {
         let (status, body) = Server::read_response(response);
         assert_eq!(
             (status, String::from_utf8_lossy(&body).as_ref()),
-            (200, r#"inner and outer|{"ok":true,"exit":0}"#),
+            (200, r#"inner [] and outer|{"ok":true,"exit":0}"#),
             "{stop}"
         );
         assert!(
