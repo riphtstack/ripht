@@ -194,6 +194,7 @@ impl From<PhpBuild> for WorkerSource {
 /// 4. After `fastcgi_finish_request()` returns `true`, later output is
 ///    discarded without aborting the script even without
 ///    `ignore_user_abort(true)`.
+#[must_use = "`run` or `start` serves the application"]
 pub struct AppServer {
     app: App,
     address: ListenAddress,

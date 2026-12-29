@@ -526,6 +526,7 @@ fn finish(action: CommandAction, startup: CommandStartup) -> Result<Command, Com
 /// [`CommandAction::prepare`]. [`CommandAction::Help`] and
 /// [`CommandAction::Serve`] are handled by the caller instead.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CommandAction {
     /// Execute a PHP script passed as a positional path or with `-f`.
     Script {
@@ -628,6 +629,7 @@ pub enum LineAction {
 /// [`execute_to_writer`](Self::execute_to_writer), or
 /// [`execute_to_stdout`](Self::execute_to_stdout).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PreparedCommand {
     /// A script file prepared as an [`ExecutionContext`].
     Script(ExecutionContext),
@@ -1119,6 +1121,7 @@ fn command_bytes(value: OsString) -> Result<Vec<u8>, CommandExecutionError> {
 
 /// The target of a PHP CLI reflection option.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReflectionTarget {
     /// A PHP function (`--rf`).
     Function,
@@ -1135,6 +1138,7 @@ pub enum ReflectionTarget {
 /// PHP startup options parsed from a CLI command before initializing [`Engine`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct CommandStartup {
     /// How PHP should locate `php.ini` (`-c`, `-n`, or default search).
     pub ini: IniSelection,
@@ -1341,6 +1345,7 @@ impl CommandTracePatterns {
 /// How PHP locates `php.ini` files at startup (`-c`, `-n`, or default search).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum IniSelection {
     /// Use PHP's standard `php.ini` search rules.
     #[default]

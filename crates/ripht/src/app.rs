@@ -290,6 +290,7 @@ impl App {
     /// request only. Without this call, served workers get the server's own
     /// environment.
     #[cfg(feature = "run")]
+    #[must_use]
     pub fn env_vars(mut self, env_vars: EnvVars) -> Self {
         self.env_vars = Some(env_vars);
         self
@@ -315,6 +316,7 @@ impl App {
     /// `send()` and `output()` return
     /// `Error::Trace(TraceError::NotRegistered)`.
     #[cfg(feature = "run")]
+    #[must_use]
     pub fn trace(mut self, patterns: crate::execution::TracePatterns) -> Self {
         self.trace = Some(patterns);
         self
@@ -349,6 +351,7 @@ impl App {
     ///   `main` and return early if [`crate::worker::dispatch_with`] returns
     ///   `Ok(true)`, before creating the Tokio runtime.
     #[cfg(feature = "serve")]
+    #[must_use]
     pub fn extensions<F>(mut self, build: F) -> Self
     where
         F: Fn() -> Result<crate::extension::RegisteredExtensions, crate::extension::ExtensionError>

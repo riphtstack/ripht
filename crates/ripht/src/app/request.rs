@@ -399,6 +399,7 @@ impl App {
 /// terminating your Rust process. Because Ripht links non-thread-safe PHP,
 /// only one request may execute per process at a time; concurrent calls from
 /// another thread return [`Error::ConcurrentEntry`](crate::Error::ConcurrentEntry).
+#[must_use = "`send` runs the request"]
 pub struct AppWebRequest<'app> {
     app: &'app App,
     request: WebRequest,
@@ -542,6 +543,7 @@ impl AppWebRequest<'_> {
 /// process's inherited `STDIN` descriptor). The returned [`ExecutionResult`]
 /// carries the buffered stdout bytes and the PHP exit code (`exit_status()`,
 /// or `255` after a fatal error).
+#[must_use = "`output` runs the command"]
 pub struct AppCommand<'app> {
     app: &'app App,
     request: CliRequest,
