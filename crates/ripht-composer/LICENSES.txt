@@ -1,5 +1,9 @@
 composer.phar holds Composer and the software below. Each section names a package
-or a file in it, its license, and the full license text.
+or a file in it, its license, and the full license text. The package
+symfony/console also holds the program
+vendor/symfony/console/Resources/bin/hiddeninput.exe from
+https://github.com/Seldaek/hidden-input, which its author puts in the public
+domain.
 
 ================================================================================
 composer/composer

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -160,8 +160,8 @@ fn openssl(dir: &Path, args: &str) -> DynResult<()> {
 }
 
 /// Fails unless `licenses`, the text of `LICENSES.txt`, has the section of every package in the
-/// PHAR and no other. A section named for a file in the PHAR is extra: the PHAR lacks that license
-/// text.
+/// PHAR and no other, and names every program and certificate list the PHAR holds. A section named
+/// for a file in the PHAR is extra: the PHAR lacks that license text.
 fn ensure_licenses(phar: &BTreeMap<&str, &[u8]>, licenses: &str) -> DynResult<()> {
     let present: BTreeMap<_, _> = licenses
         .split(&format!("{RULE}\n"))
@@ -182,6 +182,22 @@ fn ensure_licenses(phar: &BTreeMap<&str, &[u8]>, licenses: &str) -> DynResult<()
             ));
         }
     }
+
+    let held: BTreeSet<_> = phar
+        .keys()
+        .copied()
+        .filter(|path| may_have_own_license(path))
+        .collect();
+    let named: BTreeSet<_> = licenses
+        .split_whitespace()
+        .filter(|word| may_have_own_license(word))
+        .collect();
+    for path in held.difference(&named) {
+        edits.push_str(&format!("\nName {path}, its source and its license.\n"));
+    }
+    for path in named.difference(&held) {
+        edits.push_str(&format!("\nRemove what names {path}.\n"));
+    }
     if edits.is_empty() {
         return Ok(());
     }
@@ -191,6 +207,13 @@ fn ensure_licenses(phar: &BTreeMap<&str, &[u8]>, licenses: &str) -> DynResult<()
          again.\n{edits}"
     )
     .into())
+}
+
+/// Whether `path` is a program, a library or a certificate list, which a package can take from
+/// another project under another license.
+fn may_have_own_license(path: &str) -> bool {
+    let extensions = [".exe", ".dll", ".so", ".dylib", ".pem", ".crt"];
+    extensions.iter().any(|extension| path.ends_with(extension))
 }
 
 /// The license identifier and text of Composer and of each package in its PHAR.
@@ -493,7 +516,25 @@ const SHA256: &str = "0000";
             let edit = format!("Remove the section {removed}.\n");
             assert!(error.contains(&edit), "{error}");
         }
+        assert!(
+            error.contains("Remove what names vendor/cedar/cable/roots.pem.\n"),
+            "{error}"
+        );
         assert!(!error.contains("composer/composer\n"), "{error}");
+    }
+
+    #[test]
+    fn a_program_that_the_license_file_does_not_name_is_refused() {
+        for added in ["vendor/cedar/cable/bin/pump.exe", "res/roots.crt"] {
+            let mut files = composer("2.12.0", "Cable's text");
+            files.push((added, "program".into()));
+            let phar = phar(&files);
+
+            let error = ensure_licenses(&phar_files(&phar).unwrap(), LICENSES).unwrap_err();
+
+            let edit = format!("Name {added}, its source and its license.\n");
+            assert!(error.to_string().contains(&edit), "{error}");
+        }
     }
 
     #[test]
