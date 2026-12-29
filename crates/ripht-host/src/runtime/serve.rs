@@ -6,7 +6,8 @@ use super::*;
 ///
 /// A client connection without an open request is closed after 75 seconds, and
 /// one whose client stops reading its answers after 60 seconds. Up to 1,024 are
-/// open at once; the one idle longest makes room for the next.
+/// open at once; the one idle longest makes room for the next. On Unix, this
+/// raises the process's soft limit of open files to what they need.
 pub async fn serve_router(
     listener: TcpListener,
     router: Router,
