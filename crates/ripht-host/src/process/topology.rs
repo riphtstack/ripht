@@ -6,6 +6,8 @@ use std::io;
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
+#[cfg(windows)]
+use super::descendants;
 use super::{
     ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, descendant_pids,
 };
@@ -137,6 +139,13 @@ impl From<ProcessIdentityError> for ProcessTopologyError {
 /// left alone. Linux and Windows hold on to the checked process while they
 /// signal it. macOS cannot: a PID recycled between the check and the signal
 /// would still be signaled.
+///
+/// Windows gives the PID of an ended process to a new one, while the children
+/// of the ended process still name that PID as their parent's. A process that
+/// started before its parent is therefore not in the tree, and neither is one
+/// that Windows protects from being read. Start times follow the system clock,
+/// so after the clock was set back the tree can hold a stranger or miss a child.
+/// To end a tree you started on Windows, start it in a job object.
 #[derive(Clone, Debug)]
 pub struct ProcessTopology {
     root: ProcessIdentity,
@@ -181,7 +190,7 @@ impl ProcessTopology {
         if !root.is_current()? {
             return Err(ProcessTopologyError::RootMissing(root_pid));
         }
-        let owned = descendant_pids(&system, root_pid);
+        let owned = descendant_pids(&system, root);
 
         if let Some(pid) = advertised.iter().find(|pid| !owned.contains(pid)) {
             return Err(ProcessTopologyError::NotDescendant {
@@ -191,12 +200,14 @@ impl ProcessTopology {
         }
 
         let mut topology = Self::rooted_at(root);
-        for pid in advertised {
-            let identity =
-                ProcessIdentity::read(*pid)?.ok_or(ProcessTopologyError::MemberMissing(*pid))?;
-            topology.processes.insert(*pid, identity);
+        topology.merge_descendants(&system)?;
+
+        if let Some(pid) = advertised
+            .iter()
+            .find(|pid| !topology.contains_captured(**pid))
+        {
+            return Err(ProcessTopologyError::MemberMissing(*pid));
         }
-        topology.merge_descendants(&system, root_pid)?;
 
         Ok(topology)
     }
@@ -234,8 +245,8 @@ impl ProcessTopology {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessTopologyError::Identity`] if a visible descendant's
-    /// identity cannot be read.
+    /// Returns [`ProcessTopologyError::Identity`] if the root's identity cannot
+    /// be read or, on Unix, a descendant's.
     pub fn refresh_descendants(&mut self) -> Result<(), ProcessTopologyError> {
         let system = process_census();
         // Checked after the census, so the PID was the root's while it ran.
@@ -243,7 +254,7 @@ impl ProcessTopology {
             return Ok(());
         }
 
-        self.merge_descendants(&system, self.root.pid().get())
+        self.merge_descendants(&system)
     }
 
     /// Returns all captured members that are still alive with their original
@@ -303,20 +314,24 @@ impl ProcessTopology {
             .collect())
     }
 
-    fn merge_descendants(
-        &mut self,
-        system: &System,
-        root_pid: u32,
-    ) -> Result<(), ProcessTopologyError> {
-        for pid in descendant_pids(system, root_pid) {
-            if pid == root_pid {
-                self.processes.insert(pid, self.root);
+    #[cfg(unix)]
+    fn merge_descendants(&mut self, system: &System) -> Result<(), ProcessTopologyError> {
+        for pid in descendant_pids(system, self.root) {
+            // Another process can have the root's PID by now.
+            if pid == self.root.pid().get() {
                 continue;
             }
             if let Some(identity) = ProcessIdentity::read(pid)? {
                 self.processes.insert(pid, identity);
             }
         }
+
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn merge_descendants(&mut self, system: &System) -> Result<(), ProcessTopologyError> {
+        self.processes.extend(descendants(system, self.root));
 
         Ok(())
     }
@@ -523,6 +538,25 @@ fn has_exited(process: &std::os::windows::io::OwnedHandle) -> bool {
 mod tests {
     use super::*;
 
+    /// A child that runs until it is killed.
+    fn idle_child() -> std::process::Child {
+        #[cfg(unix)]
+        let mut command = std::process::Command::new("/bin/sleep");
+        #[cfg(unix)]
+        command.arg("30");
+
+        // `pause` waits on its piped stdin.
+        #[cfg(windows)]
+        let mut command = std::process::Command::new("cmd");
+        #[cfg(windows)]
+        command
+            .args(["/d", "/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null());
+
+        command.spawn().expect("start an idle child")
+    }
+
     #[test]
     fn current_process_is_a_one_member_topology() {
         let topology = ProcessTopology::capture(std::process::id(), &BTreeSet::new())
@@ -563,19 +597,7 @@ mod tests {
     /// come back refused rather than killed.
     #[test]
     fn a_recycled_member_identifier_is_never_signaled() {
-        #[cfg(unix)]
-        let mut sentinel = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sentinel");
-        // `pause` waits on its piped stdin until the sentinel is killed.
-        #[cfg(windows)]
-        let mut sentinel = std::process::Command::new("cmd")
-            .args(["/d", "/c", "pause"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn sentinel");
+        let mut sentinel = idle_child();
         let live = ProcessIdentity::read(sentinel.id())
             .expect("read sentinel identity")
             .expect("live sentinel");
@@ -644,19 +666,7 @@ mod tests {
 
     #[test]
     fn a_refresh_ignores_the_children_of_a_process_that_took_the_roots_pid() {
-        #[cfg(unix)]
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn child");
-        // `pause` waits on its piped stdin until the child is killed.
-        #[cfg(windows)]
-        let mut child = std::process::Command::new("cmd")
-            .args(["/d", "/c", "pause"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn child");
+        let mut child = idle_child();
         let current = ProcessIdentity::current().expect("current identity");
         let ended = ProcessIdentity::from_start_token(
             current.pid().get(),
@@ -674,17 +684,37 @@ mod tests {
         assert!(!topology.contains_captured(child.id()));
     }
 
-    /// Worker teardown kills its remembered tree while the worker's own handle
-    /// is still open, so an ended member is still visible with its identity.
+    #[test]
+    fn a_running_child_belongs_to_the_tree() {
+        let mut child = idle_child();
+
+        let topology = ProcessTopology::capture(std::process::id(), &BTreeSet::from([child.id()]));
+        let sample = ProcessIdentity::current()
+            .and_then(|current| ProcessSampler::default().sample_tree(current));
+
+        child.kill().expect("stop child");
+        child.wait().expect("reap child");
+
+        assert!(
+            topology
+                .expect("capture the tree")
+                .contains_captured(child.id())
+        );
+        assert!(
+            sample
+                .expect("sample the tree")
+                .expect("running tree")
+                .process_count
+                >= 2
+        );
+    }
+
+    /// An ended process keeps its PID and its identity while a handle to it is
+    /// open, as `sentinel`'s is here.
     #[cfg(windows)]
     #[test]
     fn a_windows_member_is_only_killed_and_an_ended_one_is_not_refused() {
-        let mut sentinel = std::process::Command::new("cmd")
-            .args(["/d", "/c", "pause"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn sentinel");
+        let mut sentinel = idle_child();
         let live = ProcessIdentity::read(sentinel.id())
             .expect("read sentinel identity")
             .expect("live sentinel");

@@ -21,11 +21,13 @@ const DESCENDANT_READ_INTERVAL: Duration = Duration::from_secs(5);
 /// signal name one exact process instead of whatever now answers to that PID.
 #[derive(Clone, Default)]
 pub(super) struct WorkerDescendants {
-    /// `None` for a worker that ended before its identity was read, or whose
-    /// identity could not be read. The programs that worker started then stay
-    /// unknown and outlive it, except on Windows, where its job ends them. The
-    /// identity is not read again, because the PID can name another program by
-    /// then.
+    /// `None` on Windows, where closing the worker's job ends every process the
+    /// worker started.
+    ///
+    /// Elsewhere `None` for a worker that ended before its identity was read,
+    /// or whose identity could not be read. The programs that worker started
+    /// then stay unknown and outlive it. The identity is not read again,
+    /// because the PID can name another program by then.
     pub(super) topology: Option<ProcessTopology>,
     read_at: Option<tokio::time::Instant>,
 }
@@ -36,6 +38,10 @@ impl WorkerDescendants {
     /// Its start token is read here, because a forked worker's PID can name
     /// another program as soon as the template has reaped the worker.
     pub(super) fn of(pid: NonZeroU32) -> Self {
+        if cfg!(windows) {
+            return Self::default();
+        }
+
         Self {
             topology: ProcessIdentity::read(pid.get())
                 .ok()
@@ -59,11 +65,12 @@ impl WorkerDescendants {
         }
     }
 
-    /// Reports whether the tree has gone unread for a full interval.
+    /// Reports whether there is a tree that has gone unread for a full interval.
     fn is_read_due(&self, now: tokio::time::Instant) -> bool {
-        self.read_at.is_none_or(|read_at| {
-            now.saturating_duration_since(read_at) >= DESCENDANT_READ_INTERVAL
-        })
+        self.topology.is_some()
+            && self.read_at.is_none_or(|read_at| {
+                now.saturating_duration_since(read_at) >= DESCENDANT_READ_INTERVAL
+            })
     }
 
     /// Kills every remembered member that still carries its recorded identity.
@@ -129,7 +136,8 @@ pub(crate) struct ChildWorker {
 /// stop, a forced stop, a worker that died on its own, and a slot actor that
 /// panicked all converge here — so this is the one place that cannot be
 /// forgotten. It runs before the fields drop, so the worker is still holding
-/// its children when they are signaled and cannot fork more of them.
+/// its children when they are signaled and cannot fork more of them. On Windows
+/// the drop closes the worker's job, which ends the tree.
 impl Drop for ChildWorker {
     fn drop(&mut self) {
         self.descendants.reap();
@@ -1314,5 +1322,19 @@ async fn stop_deadline(deadline: &mut watch::Receiver<tokio::time::Instant>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_workers_tree_is_left_to_its_job() {
+        let pid = NonZeroU32::new(std::process::id()).expect("nonzero PID");
+        let descendants = WorkerDescendants::of(pid);
+
+        assert!(descendants.topology.is_none());
+        assert!(!descendants.is_read_due(tokio::time::Instant::now()));
     }
 }
