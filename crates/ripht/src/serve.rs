@@ -672,6 +672,7 @@ pub struct DevelopmentServer {
     workers: NonZeroU32,
     linked_natives: LinkedNatives,
     child_entry: Option<String>,
+    child_autoload: Option<PathBuf>,
     init: DevelopmentWorkerInit,
 }
 
@@ -696,6 +697,7 @@ impl DevelopmentServer {
             workers: NonZeroU32::MIN,
             linked_natives: LinkedNatives::new(),
             child_entry: None,
+            child_autoload: None,
             init: DevelopmentWorkerInit {
                 startup: crate::command::CommandStartup {
                     trace: None,
@@ -745,6 +747,17 @@ impl DevelopmentServer {
     #[must_use]
     pub fn child_entry(mut self, entry: impl Into<String>) -> Self {
         self.child_entry = Some(entry.into());
+        self
+    }
+
+    /// Hands workers the absolute path of the Composer autoload file that
+    /// `ripht_process_run` children load, since `document_root` need not be
+    /// below the directory the workers start in.
+    ///
+    /// The worker program reads it with [`take_worker_child_autoload`].
+    #[must_use]
+    pub fn child_autoload(mut self, file: impl Into<PathBuf>) -> Self {
+        self.child_autoload = Some(file.into());
         self
     }
 
@@ -801,6 +814,10 @@ impl DevelopmentServer {
                     .env(
                         WORKER_CHILD_ENTRY_ENV,
                         self.child_entry.as_deref().unwrap_or(""),
+                    )
+                    .env(
+                        WORKER_CHILD_AUTOLOAD_ENV,
+                        self.child_autoload.as_deref().unwrap_or(Path::new("")),
                     )
                     .function_tracing(false)
                     .extension_fingerprint(&extension_fingerprint),
@@ -1010,6 +1027,7 @@ pub(crate) fn serving_sapi_config() -> ripht_php_sapi::SapiConfig {
 const APP_SERVER_WORKER_ENV: &str = "RIPHT_APP_SERVER_WORKER";
 const DRAIN_WORKER_ON_SIGNAL_ENV: &str = "RIPHT_WORKER_DRAIN_ON_SIGNAL";
 const WORKER_CHILD_ENTRY_ENV: &str = "RIPHT_WORKER_CHILD_ENTRY";
+const WORKER_CHILD_AUTOLOAD_ENV: &str = "RIPHT_WORKER_CHILD_AUTOLOAD";
 const SERVER_INSTANCE_ENV: &str = "RIPHT_SERVER_INSTANCE";
 
 /// Marks a worker of [`AppServer`] or [`AppPool`], which run this executable.
@@ -1020,7 +1038,7 @@ const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
 const HELD_STREAMS_WORKER_ENV: &str = "RIPHT_WORKER_HELD_STREAMS";
 
 /// Every variable that tells a worker how to start.
-const WORKER_STARTUP_ENV: [&str; 12] = [
+const WORKER_STARTUP_ENV: [&str; 13] = [
     ripht_php_worker::WORKER_ENV,
     ripht_php_worker::WORKER_TRACE_ENV,
     ripht_php_worker::WORKER_CHANNEL_ENV,
@@ -1030,6 +1048,7 @@ const WORKER_STARTUP_ENV: [&str; 12] = [
     APP_SERVER_WORKER_ENV,
     DRAIN_WORKER_ON_SIGNAL_ENV,
     WORKER_CHILD_ENTRY_ENV,
+    WORKER_CHILD_AUTOLOAD_ENV,
     SERVER_INSTANCE_ENV,
     LINKED_WORKER_ENV,
     HELD_STREAMS_WORKER_ENV,
@@ -1062,6 +1081,23 @@ pub fn take_worker_child_entry() -> Result<Option<String>, ApplicationWorkerErro
     Ok(entry)
 }
 
+/// Reads and removes the autoload file that
+/// [`DevelopmentServer::child_autoload`] handed this worker process.
+///
+/// Returns `Ok(None)` when unset or empty.
+///
+/// # Errors
+///
+/// Returns [`ApplicationWorkerError`] if another thread is already running.
+pub fn take_worker_child_autoload() -> Result<Option<PathBuf>, ApplicationWorkerError> {
+    let file = std::env::var_os(WORKER_CHILD_AUTOLOAD_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    crate::process_env::remove_while_single_threaded(&[WORKER_CHILD_AUTOLOAD_ENV])
+        .map_err(ApplicationWorkerError::environment)?;
+    Ok(file)
+}
+
 pub(super) struct WorkerSettings {
     function_tracing: bool,
     app_server: bool,
@@ -1092,6 +1128,7 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
         APP_SERVER_WORKER_ENV,
         DRAIN_WORKER_ON_SIGNAL_ENV,
         WORKER_CHILD_ENTRY_ENV,
+        WORKER_CHILD_AUTOLOAD_ENV,
     ])
     .map_err(ApplicationWorkerError::environment)?;
     #[cfg(windows)]
@@ -1698,6 +1735,7 @@ fn worker_commands_with(
     let command = command
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
         .env(WORKER_CHILD_ENTRY_ENV, child_entry.unwrap_or(""))
+        .env(WORKER_CHILD_AUTOLOAD_ENV, "")
         .function_tracing(function_tracing)
         .extension_fingerprint(extension_fingerprint);
 
@@ -2462,6 +2500,7 @@ mod tests {
             "RIPHT_WORKER",
             "RIPHT_WORKER_TEMPLATE",
             "RIPHT_WORKER_CHILD_ENTRY",
+            "RIPHT_WORKER_CHILD_AUTOLOAD",
             "RIPHT_LINKED_WORKER",
             "RIPHT_CHILD_PROCESS",
         ];

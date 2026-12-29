@@ -580,6 +580,61 @@ fn a_server_refuses_trace_options() {
 }
 
 #[test]
+fn the_child_entry_is_an_option_until_the_program_is_named() {
+    let entry = Some(OsString::from("App\\Task::run"));
+
+    assert!(matches!(
+        Command::parse(&["--child-entry=App\\Task::run".into(), "main.php".into()]),
+        Err(CommandParseError::Option(_))
+    ));
+
+    for args in [
+        &["--child-entry", "App\\Task::run", "main.php"][..],
+        &["--child-entry=App\\Task::run", "-f", "main.php"],
+        &[
+            "-d",
+            "memory_limit=64M",
+            "--trace",
+            "strlen",
+            "--child-entry",
+            "App\\Task::run",
+            "main.php",
+        ],
+        &["--child-entry", "App\\Task::run", "-S", "x:1"],
+        &["-S", "x:1", "-t", "public", "--child-entry=App\\Task::run"],
+        &["-R", "echo 1;", "--child-entry", "App\\Task::run"],
+    ] {
+        let command = parse_with_trace(args).expect("PHP command");
+        assert_eq!(command.startup.child_entry, entry, "{args:?}");
+    }
+
+    let later = ["--child-entry", "App\\Task::run", "-S", "x:1"];
+    for program in [
+        &["main.php"][..],
+        &["-f", "main.php"],
+        &["-r", "echo 1;"],
+        &["--"],
+    ] {
+        let command = parse_with_trace(&[program, &later].concat()).expect("PHP command");
+        assert_eq!(command.startup.child_entry, None, "{program:?}");
+        let (CommandAction::Script { arguments, .. }
+        | CommandAction::Inline { arguments, .. }
+        | CommandAction::Stdin { arguments }) = command.action
+        else {
+            panic!("{program:?} runs no program");
+        };
+        assert_eq!(arguments, later.map(OsString::from), "{program:?}");
+    }
+
+    assert_eq!(
+        parse_with_trace(&["--child-entry"]),
+        Err(CommandParseError::MissingOperand {
+            option: "--child-entry"
+        })
+    );
+}
+
+#[test]
 fn conflicting_modes_refuse_with_php_messages() {
     for (args, message) in [
         (

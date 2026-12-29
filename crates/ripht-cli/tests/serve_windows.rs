@@ -479,6 +479,52 @@ fn the_app_s_paths_take_backslashes() {
 }
 
 #[test]
+fn a_request_starts_a_child_with_the_entry_serve_names() {
+    let release = Release::new();
+    release.setup();
+    let app = release.app();
+    fs::create_dir(app.join("vendor")).unwrap();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(
+        app.join("vendor").join("autoload.php"),
+        r#"<?php
+final class Task
+{
+    public static function run(): int
+    {
+        ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), 'from the child');
+
+        return 0;
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("public").join("child.php"),
+        r#"<?php
+$child = ripht_process_run();
+echo isset($child['handle']) ? ripht_fd_read($child['handle'], 64)['data'] : json_encode($child);
+"#,
+    )
+    .unwrap();
+
+    let server = Server::start_in(
+        &release,
+        &app,
+        &["--child-entry", "Task::run"],
+        CREATE_NEW_PROCESS_GROUP,
+    );
+
+    assert_eq!(
+        get(server.address, "/child.php").as_deref(),
+        Ok("from the child"),
+        "{}",
+        server.log()
+    );
+}
+
+#[test]
 fn ctrl_break_drains_the_request_in_flight() {
     if !has_console() {
         return;

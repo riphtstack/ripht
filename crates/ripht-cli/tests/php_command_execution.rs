@@ -415,11 +415,14 @@ fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
-/// `ripht run`'s output with its usage text's command name read as `php`'s.
+/// `ripht run`'s output with its usage text's command name read as `php`'s and
+/// without the options that only Ripht has, which come last.
 fn as_php(mut output: Output) -> Output {
-    output.stdout = String::from_utf8_lossy(&output.stdout)
-        .replace("ripht run", "php")
-        .into_bytes();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let php_s = stdout
+        .split_once("Options of ripht run, ")
+        .map_or(&*stdout, |(php_s, _)| php_s);
+    output.stdout = php_s.replace("ripht run", "php").into_bytes();
     output
 }
 

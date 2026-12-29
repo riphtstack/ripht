@@ -1237,9 +1237,6 @@ fn doctor_probes_a_ripht_worker() {
     assert_eq!(report["data"]["application_probe"]["status"], 200);
 }
 
-/// Without `--child-entry`, `ripht serve` ignores any `RIPHT_WORKER_CHILD_ENTRY`
-/// in the parent environment, never leaks it into PHP, and `ripht_process_run`
-/// answers `child_boot_unavailable`.
 #[test]
 fn serve_and_doctor_name_the_variables_ripht_does_not_read() {
     let fixture = Fixture::new();
@@ -1276,6 +1273,9 @@ fn serve_and_doctor_name_the_variables_ripht_does_not_read() {
     assert_eq!(event["message"], warning);
 }
 
+/// Without `--child-entry`, `ripht serve` ignores any `RIPHT_WORKER_CHILD_ENTRY`
+/// in the parent environment, never leaks it into PHP, and `ripht_process_run`
+/// answers `child_boot_unavailable`.
 #[test]
 fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
     let fixture = Fixture::new();
@@ -1358,8 +1358,21 @@ fn serve_and_doctor_refuse_child_entry_without_autoload() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!output.status.success(), "{command}: {text}");
-        assert!(text.contains("composer install"), "{command}: {text}");
+        assert!(text.contains("child_autoload_missing"), "{command}: {text}");
         assert!(started.elapsed() < WORKER_STARTUP_TIMEOUT);
+
+        if command == "doctor" {
+            let error = &json_report(&output, "doctor", false)["error"];
+            assert_eq!(error["code"], "child_autoload_missing", "{error}");
+            assert_eq!(error["phase"], "application", "{error}");
+            assert_eq!(
+                error["next"],
+                serde_json::json!(["composer", "install"]),
+                "{error}"
+            );
+        } else {
+            assert_eq!(text.matches("composer install").count(), 1, "{text}");
+        }
     }
 }
 

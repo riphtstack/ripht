@@ -14,6 +14,6 @@ Options:
       --probe-path <PATH>            Request path used for the application probe (for example, /health) [default: /]
       --dev                          Include Composer require-dev platform requirements
       --composer <PATH>              Composer executable or PHAR used for the application platform check
-      --child-entry <CLASS::METHOD>  Static method called in PHP child processes (for example, App\Task::run)
+      --child-entry <CLASS::METHOD>  Static method called in PHP child processes (for example, App\Task::run); doctor does not check that it exists
       --json                         Emit machine-readable output
   -h, --help                         Print help (see more with '--help')

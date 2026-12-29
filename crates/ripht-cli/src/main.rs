@@ -46,7 +46,7 @@ use clap::error::ErrorKind;
 use clap::{Arg, Args, Parser, Subcommand, ValueEnum};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::extension::exit_by_signal;
-use ripht::advanced::extension::{EngineProcess, FingerprintSecret};
+use ripht::advanced::extension::{ChildBoot, EngineProcess, FingerprintSecret};
 use serde::Serialize;
 
 mod app;
@@ -257,7 +257,7 @@ struct ServeArgs {
 }
 
 fn child_entry(value: &str) -> Result<String, String> {
-    if ripht::advanced::extension::ChildBoot::is_valid_entry(value) {
+    if ChildBoot::is_valid_entry(value) {
         Ok(value.to_owned())
     } else {
         Err(format!(
@@ -370,7 +370,8 @@ struct DoctorArgs {
     /// Composer executable or PHAR used for the application platform check.
     #[arg(long = "composer", value_name = "PATH")]
     composer: Option<PathBuf>,
-    /// Static method called in PHP child processes (for example, App\Task::run).
+    /// Static method called in PHP child processes (for example, App\Task::run);
+    /// doctor does not check that it exists.
     #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
     child_entry: Option<String>,
     /// Emit machine-readable output.
@@ -585,19 +586,24 @@ fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitC
 
 /// Runs the worker half of `ripht serve`, `ripht doctor`, and `php -S`.
 ///
-/// Because the host starts the worker in the application root, any child
-/// process spawned via `ripht_process_run` boots with the app's Composer
-/// `vendor/autoload.php` and the `--child-entry` method supplied by the host.
+/// Children that `ripht_process_run` starts load the Composer autoload file that
+/// the development server names, or the one of the application root, where the
+/// host starts every other worker.
 /// Mints a per-worker ephemeral [`FingerprintSecret`] inherited by forked
 /// children out of band.
 fn serve_as_worker(
     process: &EngineProcess,
     php_binary: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn Error>> {
-    if let Some(entry) = ripht::advanced::serve::take_worker_child_entry()?
-        && let Some(boot) = run::directory_child_boot(&std::env::current_dir()?, &entry)
-    {
-        process.child_boot(boot)?;
+    let autoload = ripht::advanced::serve::take_worker_child_autoload()?;
+    if let Some(entry) = ripht::advanced::serve::take_worker_child_entry()? {
+        let autoload = match autoload {
+            Some(file) => Some(file),
+            None => run::child_autoload(&std::env::current_dir()?),
+        };
+        if let Some(autoload) = autoload {
+            process.child_boot(ChildBoot::new(autoload, entry))?;
+        }
     }
 
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;

@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::doctor_builds::{self, DoctorBuilds};
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
-    elapsed_millis, ensure_child_autoload, ensure_fork_ini_fits, host_pool_config,
+    elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config,
     load_current_build, load_leased_build, profile_message, resolve_config, serve_problem,
     unknown_variable_warning, unknown_variables,
 };
@@ -198,6 +198,10 @@ pub(crate) fn run(
     let resolver_config =
         application_resolver_config(config.public_root(), config.front_controller())
             .map_err(|error| failed(ProblemPhase::Resolver, *error))?;
+    if let Some(entry) = &args.child_entry {
+        ensure_child_autoload(&app, entry)
+            .map_err(|error| failed(ProblemPhase::Application, *error))?;
+    }
     let builds = DoctorBuilds::inspect(&config, config_file, &bundle, build);
     let composer = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
     let probe = probe_application(ProbeRequest {
@@ -373,18 +377,10 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
     )
     .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
     if let Some(entry) = child_entry {
-        ensure_child_autoload(app, entry)
-            .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
         server = server.child_entry(entry);
+        ensure_child_ini_fits(&server, build, bundle.metadata().php_version())
+            .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
     }
-    ensure_fork_ini_fits(
-        app,
-        &server,
-        build,
-        bundle.metadata().php_version(),
-        child_entry,
-    )
-    .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

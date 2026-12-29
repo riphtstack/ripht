@@ -16,7 +16,7 @@ use tracing_subscriber::EnvFilter;
 use super::request_log;
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
-    elapsed_millis, ensure_child_autoload, ensure_fork_ini_fits, host_pool_config,
+    elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config,
     load_current_build, load_leased_build, resolve_config, serve_problem, unknown_variable_warning,
     unknown_variables,
 };
@@ -200,14 +200,8 @@ fn run_serve(
     if let Some(entry) = args.child_entry.as_deref() {
         ensure_child_autoload(&app, entry)?;
         server = server.child_entry(entry);
+        ensure_child_ini_fits(&server, build, bundle.metadata().php_version())?;
     }
-    ensure_fork_ini_fits(
-        &app,
-        &server,
-        build,
-        bundle.metadata().php_version(),
-        args.child_entry.as_deref(),
-    )?;
     let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
     server = server.function_tracing(traced);
     if traced {

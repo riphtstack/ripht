@@ -69,6 +69,7 @@ fn a_php_named_symlink_takes_php_cli_arguments() {
     let php = directory.path().join("php");
     let usage = stdout(&run(&php, &["-h"], directory.path()));
     assert!(usage.starts_with("Usage: php [options]"), "{usage}");
+    assert!(!usage.contains("ripht"), "{usage}");
 
     // A tool merely named like php stays ripht.
     let phpunit = link(directory.path(), "phpunit");

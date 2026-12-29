@@ -893,7 +893,8 @@ pub mod advanced {
         pub use crate::serve::{
             ApplicationWorkerInit, ConfiguredPhpBuildServer, DevelopmentServer,
             DevelopmentWorkerInit, PhpBuildServer, is_development_worker, run_application_worker,
-            run_application_worker_with, serve, serve_directory, take_worker_child_entry,
+            run_application_worker_with, serve, serve_directory, take_worker_child_autoload,
+            take_worker_child_entry,
         };
         #[doc(hidden)]
         pub use crate::serve::{RollSignal, StopSignal, StopSignals};

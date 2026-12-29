@@ -240,37 +240,28 @@ pub(super) fn application_server(
         ))
 }
 
+/// Checks that the PHP children of `app` have a Composer autoload file to load.
 pub(super) fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<Problem>> {
-    if crate::run::directory_child_boot(app, entry).is_some() {
+    if crate::run::child_autoload(app).is_some() {
         return Ok(());
     }
     Err(Box::new(
         Problem::reported(
             CliProblemCode::ChildAutoloadMissing,
-            format!(
-                "No vendor/autoload.php was found for --child-entry {entry}. Run composer install first."
-            ),
+            format!("No vendor/autoload.php was found for --child-entry {entry}."),
         )
         .next(["composer", "install"]),
     ))
 }
 
-/// Verifies on Unix that `[php.ini]` entries fit within the 2,048-byte limit
-/// passed to forked PHP children when `--child-entry` is set.
+/// Checks that the `[php.ini]` entries fit in what a worker hands a PHP child it
+/// forks: 2,048 bytes.
 #[cfg(unix)]
-pub(super) fn ensure_fork_ini_fits(
-    app: &Path,
+pub(super) fn ensure_child_ini_fits(
     server: &PhpBuildServer,
     build: Option<&LeasedBuild>,
     selected: &str,
-    child_entry: Option<&str>,
 ) -> Result<(), Box<Problem>> {
-    let Some(entry) = child_entry else {
-        return Ok(());
-    };
-    if crate::run::directory_child_boot(app, entry).is_none() {
-        return Ok(());
-    }
     match server.fits_child_ini(build.and_then(LeasedBuild::php_binary)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(Problem::reported(
@@ -281,13 +272,13 @@ pub(super) fn ensure_fork_ini_fits(
     }
 }
 
+/// The library checks this on Unix only. A Windows worker over the limit does not
+/// start.
 #[cfg(windows)]
-pub(super) fn ensure_fork_ini_fits(
-    _app: &Path,
+pub(super) fn ensure_child_ini_fits(
     _server: &PhpBuildServer,
-    _worker: Option<&LeasedBuild>,
+    _build: Option<&LeasedBuild>,
     _selected: &str,
-    _child_entry: Option<&str>,
 ) -> Result<(), Box<Problem>> {
     Ok(())
 }
