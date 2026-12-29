@@ -765,7 +765,7 @@ impl Problem {
                 "Ripht can't finish an interrupted change to your PHP builds.",
             )
             .external(Source::Ripht, reason)
-            .next(["rm", "-r", &path.to_string_lossy()]),
+            .next(["rm", "-r", &php_path(path).to_string_lossy()]),
             BuildStoreError::Storage(BuildPublicationStoreError::Io { path, source, .. }) => {
                 Self::io(
                     ProblemCode::Library(code),

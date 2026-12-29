@@ -608,6 +608,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_problem_names_a_path_as_windows_shows_it() {
+        use ripht::advanced::build::BuildPublicationStoreError;
+
         let temp = tempfile::tempdir().unwrap();
         let config = Config::load(temp.path()).unwrap();
         let path = || Path::new(r"\\?\C:\builds\worker.exe").to_path_buf();
@@ -635,6 +637,13 @@ mod tests {
             crate::bundled::verify(&path(), &path())
                 .unwrap_err()
                 .to_string(),
+            Problem::store(&BuildStoreError::<PhpBuildError>::Storage(
+                BuildPublicationStoreError::TransactionRetained {
+                    path: path(),
+                    reason: "unsupported publication intent schema".to_owned(),
+                },
+            ))
+            .log_message(),
         ] {
             assert!(!message.contains(r"\\?\"), "{message}");
             assert!(message.contains(r"C:\"), "{message}");
