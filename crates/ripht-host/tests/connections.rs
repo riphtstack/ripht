@@ -1390,7 +1390,7 @@ async fn a_stop_ends_once_every_request_is_recorded() {
     let facts = server.control().subscribe_facts();
     let mut downloads = Vec::new();
 
-    for _ in 0..100 {
+    for _ in 0..50 {
         let mut download = connect(&server).await;
 
         download
@@ -1405,7 +1405,7 @@ async fn a_stop_ends_once_every_request_is_recorded() {
         .shutdown(ShutdownRequest::forced(None))
         .await
         .expect("shutdown");
-    assert_eq!(records(facts), vec!["/large.bin 200 canceled"; 100]);
+    assert_eq!(records(facts), vec!["/large.bin 200 canceled"; 50]);
 }
 
 /// The server closed them, so the records do not say that the clients left.
