@@ -27,6 +27,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 const PTY_DRAW: &str = include_str!("fixtures/console/pty_draw.php");
 const DRAW_UNTIL_SIGNAL: &str = include_str!("fixtures/console/draw_until_signal.php");
+const FRAMES: &str = include_str!("fixtures/frames.php");
 const DUPLEX: &str = include_str!("fixtures/console/duplex.php");
 const FORK_CHILD_AUTOLOAD: &str = include_str!("fixtures/console/fork_child_autoload.php");
 const SESSION_CONFIG: &str = include_str!("../../ripht-console/tests/fixtures/session-config.json");
@@ -101,6 +102,7 @@ fn a_console_session_draws_in_process_and_restores_the_pty() {
         fs::write(app.path().join(name), contents).expect("write fixture file");
     };
     write("main.php", PTY_DRAW);
+    write("frames.php", FRAMES);
     write("duplex.php", DUPLEX);
     write("session-config.json", SESSION_CONFIG);
     fs::create_dir(app.path().join("vendor")).expect("create vendor");

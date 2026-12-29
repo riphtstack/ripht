@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace TestChild;
 
+require __DIR__ . '/../frames.php';
+
 /**
  * A stand-in for the runtime library's fork-child entry, installed as a test
  * application's `vendor/autoload.php`, so `ripht run`'s fork is tested without
@@ -21,7 +23,7 @@ final class Entry
         }
 
         $handle = (int) $handle;
-        $init = self::readFrame($handle);
+        $init = readFrame($handle);
 
         if ($init === null) {
             return 95;
@@ -34,54 +36,6 @@ final class Entry
             'verify' => ripht_fingerprint_verify($wire['body'], $wire['fp']),
         ], JSON_THROW_ON_ERROR);
 
-        return self::writeFrame($handle, $reply) ? 0 : 94;
-    }
-
-    private static function readFrame(int $handle): ?string
-    {
-        $prefix = self::readExact($handle, 4);
-
-        if ($prefix === null) {
-            return null;
-        }
-
-        /** @var array{1: int} $length */
-        $length = unpack('N', $prefix);
-
-        return self::readExact($handle, $length[1]);
-    }
-
-    private static function readExact(int $handle, int $length): ?string
-    {
-        $buffer = '';
-
-        while (strlen($buffer) < $length) {
-            $read = ripht_fd_read($handle, $length - strlen($buffer));
-
-            if (($read['ok'] ?? false) !== true || $read['data'] === '') {
-                return null;
-            }
-
-            $buffer .= $read['data'];
-        }
-
-        return $buffer;
-    }
-
-    private static function writeFrame(int $handle, string $body): bool
-    {
-        $frame = pack('N', strlen($body)) . $body;
-
-        while ($frame !== '') {
-            $written = ripht_fd_write($handle, $frame);
-
-            if (($written['ok'] ?? false) !== true) {
-                return false;
-            }
-
-            $frame = substr($frame, $written['written']);
-        }
-
-        return true;
+        return writeFrame($handle, $reply) ? 0 : 94;
     }
 }

@@ -21,6 +21,7 @@ use tempfile::TempDir;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
+const FRAMES: &str = include_str!("fixtures/frames.php");
 const DUPLEX: &str = include_str!("fixtures/console/duplex.php");
 const OFF_TTY: &str = include_str!("fixtures/console/off_tty.php");
 #[cfg(unix)]
@@ -37,6 +38,7 @@ fn application(script: &str, fork_child: bool) -> TempDir {
     };
 
     write("main.php", script);
+    write("frames.php", FRAMES);
     write("duplex.php", DUPLEX);
     write("session-config.json", SESSION_CONFIG);
 

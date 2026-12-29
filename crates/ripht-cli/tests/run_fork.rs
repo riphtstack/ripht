@@ -25,6 +25,8 @@ use tempfile::TempDir;
 
 const CASE_DEADLINE: Duration = Duration::from_secs(30);
 
+const FRAMES: &str = include_str!("fixtures/frames.php");
+
 const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
 
 const FORK_ROUND_TRIP: &str = include_str!("fixtures/run_fork/fork_round_trip.php");
@@ -35,6 +37,7 @@ fn application(script: &str, composer: bool) -> TempDir {
     let root = tempfile::tempdir().expect("temporary application directory");
 
     fs::write(root.path().join("main.php"), script).expect("write main.php");
+    fs::write(root.path().join("frames.php"), FRAMES).expect("write frames.php");
 
     if composer {
         fs::create_dir(root.path().join("vendor")).expect("create vendor");

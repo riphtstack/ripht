@@ -13,26 +13,16 @@ final class Entry
 {
     public static function main(): int
     {
+        require __DIR__ . '/../duplex.php';
+
         $handle = (int) getenv('RIPHT_CHILD_HANDLE');
-        $prefix = ripht_fd_read($handle, 4);
-        if (($prefix['ok'] ?? false) !== true || strlen($prefix['data']) !== 4) {
+        if (readFrame($handle) === null) {
             return 95;
         }
-        ripht_fd_read($handle, unpack('N', $prefix['data'])[1]);
 
-        require __DIR__ . '/../duplex.php';
         $config = file_get_contents(__DIR__ . '/../session-config.json');
         $body = json_encode(\consoleExchange($config === false ? '' : $config), JSON_THROW_ON_ERROR);
 
-        $frame = pack('N', strlen($body)) . $body;
-        while ($frame !== '') {
-            $written = ripht_fd_write($handle, $frame);
-            if (($written['ok'] ?? false) !== true) {
-                return 94;
-            }
-            $frame = substr($frame, $written['written']);
-        }
-
-        return 0;
+        return writeFrame($handle, $body) ? 0 : 94;
     }
 }
