@@ -6,10 +6,9 @@ use std::io;
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
-#[cfg(windows)]
-use super::descendants;
 use super::{
-    ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, descendant_pids,
+    Parents, ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, descendants,
+    parents,
 };
 
 /// Portable signal that can be delivered to an exact [`ProcessIdentity`].
@@ -39,7 +38,8 @@ impl ProcessSignal {
 }
 
 /// Error returned when delivering a [`ProcessSignal`] to a specific
-/// [`ProcessIdentity`] failed.
+/// [`ProcessIdentity`] failed: the operating system refused the signal, or the
+/// identity could not be checked.
 #[derive(Debug)]
 pub struct ProcessSignalError {
     identity: ProcessIdentity,
@@ -63,8 +63,8 @@ impl fmt::Display for ProcessSignalError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "exact process {} refused {:?}: {}",
-            self.identity, self.signal, self.source
+            "could not send {:?} to process {}: {}",
+            self.signal, self.identity, self.source
         )
     }
 }
@@ -81,16 +81,15 @@ impl std::error::Error for ProcessSignalError {
 pub enum ProcessTopologyError {
     /// The requested root PID was not running when the snapshot was taken.
     RootMissing(u32),
-    /// One of the PIDs passed in `advertised` is not a descendant of
-    /// `root_pid`.
+    /// One of the PIDs passed in `advertised` names a process outside the tree
+    /// of `root_pid`.
     NotDescendant {
         /// Root PID whose tree was being captured.
         root_pid: u32,
         /// PID that did not descend from `root_pid`.
         pid: u32,
     },
-    /// An advertised descendant exited before its [`ProcessIdentity`] could be
-    /// recorded.
+    /// No process has this PID, which was passed in `advertised`.
     MemberMissing(u32),
     /// Reading or revalidating a process identity failed.
     Identity(ProcessIdentityError),
@@ -107,7 +106,7 @@ impl fmt::Display for ProcessTopologyError {
                 )
             }
             Self::MemberMissing(pid) => {
-                write!(formatter, "owned process {pid} is no longer running")
+                write!(formatter, "advertised process {pid} is not running")
             }
             Self::Identity(error) => error.fmt(formatter),
         }
@@ -140,12 +139,19 @@ impl From<ProcessIdentityError> for ProcessTopologyError {
 /// signal it. macOS cannot: a PID recycled between the check and the signal
 /// would still be signaled.
 ///
+/// A process that cannot be read is not in the tree: Windows protects some, and
+/// macOS lets only root read a setuid program.
+///
+/// While the tree is read on Linux or macOS, a new process can get the PID of a
+/// member that just ended. It is left out, unless the parent of that member
+/// ended in the same moment.
+///
 /// Windows gives the PID of an ended process to a new one, while the children
 /// of the ended process still name that PID as their parent's. A process that
-/// started before its parent is therefore not in the tree, and neither is one
-/// that Windows protects from being read. Start times follow the system clock,
-/// so after the clock was set back the tree can hold a stranger or miss a child.
-/// To end a tree you started on Windows, start it in a job object.
+/// started before its parent is therefore not in the tree. Start times follow
+/// the system clock, so after the clock was set back the tree can hold a
+/// stranger or miss a child. To end a tree you started on Windows, start it in a
+/// job object.
 #[derive(Clone, Debug)]
 pub struct ProcessTopology {
     root: ProcessIdentity,
@@ -159,8 +165,8 @@ impl ProcessTopology {
     /// # Errors
     ///
     /// Returns [`ProcessTopologyError`] if `root_pid` is missing, any
-    /// `advertised` PID is outside the root's tree or exited during capture,
-    /// or process identity lookup fails.
+    /// `advertised` PID is outside the root's tree or names no process, or the
+    /// root cannot be read.
     pub fn capture(
         root_pid: u32,
         advertised: &BTreeSet<u32>,
@@ -185,31 +191,29 @@ impl ProcessTopology {
         advertised: &BTreeSet<u32>,
     ) -> Result<Self, ProcessTopologyError> {
         let root_pid = root.pid().get();
-        let system = process_census();
+        let parents = process_census();
         // The census names the root by PID alone.
         if !root.is_current()? {
             return Err(ProcessTopologyError::RootMissing(root_pid));
         }
-        let owned = descendant_pids(&system, root);
-
-        if let Some(pid) = advertised.iter().find(|pid| !owned.contains(pid)) {
-            return Err(ProcessTopologyError::NotDescendant {
-                root_pid,
-                pid: *pid,
-            });
-        }
 
         let mut topology = Self::rooted_at(root);
-        topology.merge_descendants(&system)?;
+        topology.processes.extend(descendants(&parents, root));
 
-        if let Some(pid) = advertised
+        let outside = advertised
             .iter()
-            .find(|pid| !topology.contains_captured(**pid))
-        {
-            return Err(ProcessTopologyError::MemberMissing(*pid));
-        }
+            .find(|pid| !topology.contains_captured(**pid));
+        let Some(&pid) = outside else {
+            return Ok(topology);
+        };
 
-        Ok(topology)
+        // Windows still finds the identity of an ended process while a handle to
+        // it is open, but lists only running ones.
+        Err(if process_census().contains_key(&pid) {
+            ProcessTopologyError::NotDescendant { root_pid, pid }
+        } else {
+            ProcessTopologyError::MemberMissing(pid)
+        })
     }
 
     /// Returns the exact [`ProcessIdentity`] of the tree's root process.
@@ -246,15 +250,15 @@ impl ProcessTopology {
     /// # Errors
     ///
     /// Returns [`ProcessTopologyError::Identity`] if the root's identity cannot
-    /// be read or, on Unix, a descendant's.
+    /// be read.
     pub fn refresh_descendants(&mut self) -> Result<(), ProcessTopologyError> {
-        let system = process_census();
+        let parents = process_census();
         // Checked after the census, so the PID was the root's while it ran.
-        if !self.root.is_current()? {
-            return Ok(());
+        if self.root.is_current()? {
+            self.processes.extend(descendants(&parents, self.root));
         }
 
-        self.merge_descendants(&system)
+        Ok(())
     }
 
     /// Returns all captured members that are still alive with their original
@@ -295,56 +299,28 @@ impl ProcessTopology {
     /// Sends `signal` to every captured member that is still running with its
     /// original start token.
     ///
-    /// Attempts every matching member independently and collects any
-    /// per-process signal failures into the returned `Vec`, so one failure
-    /// never aborts teardown of the rest of the tree.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessTopologyError::Identity`] if revalidating captured
-    /// members fails before signaling.
-    pub fn signal_all(
-        &self,
-        signal: ProcessSignal,
-    ) -> Result<Vec<ProcessSignalError>, ProcessTopologyError> {
-        Ok(self
-            .matching()?
-            .into_iter()
-            .filter_map(|identity| signal_exact(identity, signal).err())
-            .collect())
-    }
-
-    #[cfg(unix)]
-    fn merge_descendants(&mut self, system: &System) -> Result<(), ProcessTopologyError> {
-        for pid in descendant_pids(system, self.root) {
-            // Another process can have the root's PID by now.
-            if pid == self.root.pid().get() {
-                continue;
-            }
-            if let Some(identity) = ProcessIdentity::read(pid)? {
-                self.processes.insert(pid, identity);
-            }
-        }
-
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn merge_descendants(&mut self, system: &System) -> Result<(), ProcessTopologyError> {
-        self.processes.extend(descendants(system, self.root));
-
-        Ok(())
+    /// Attempts every member independently and returns the ones it could not
+    /// signal, so one failure never aborts teardown of the rest of the tree. A
+    /// member whose identity cannot be checked is not signaled and is among
+    /// them: macOS lets only root read a setuid program.
+    #[must_use]
+    pub fn signal_all(&self, signal: ProcessSignal) -> Vec<ProcessSignalError> {
+        self.processes
+            .values()
+            .filter_map(|identity| signal_exact(*identity, signal).err())
+            .collect()
     }
 }
 
-fn process_census() -> System {
+fn process_census() -> Parents {
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing().without_tasks(),
     );
-    system
+
+    parents(&system)
 }
 
 /// Signals an exact process, which may be another program's child.
@@ -609,9 +585,7 @@ mod tests {
             processes: BTreeMap::from([(recycled.pid().get(), recycled)]),
         };
 
-        let refused = topology
-            .signal_all(ProcessSignal::Kill)
-            .expect("signal a recycled member");
+        let refused = topology.signal_all(ProcessSignal::Kill);
 
         assert!(refused.is_empty());
         assert!(live.is_current().expect("revalidate sentinel"));
@@ -707,6 +681,138 @@ mod tests {
                 .process_count
                 >= 2
         );
+    }
+
+    #[test]
+    fn an_advertised_process_that_has_ended_is_missing() {
+        let mut child = idle_child();
+        child.kill().expect("stop child");
+        child.wait().expect("reap child");
+
+        assert!(matches!(
+            ProcessTopology::capture(std::process::id(), &BTreeSet::from([child.id()])),
+            Err(ProcessTopologyError::MemberMissing(pid)) if pid == child.id()
+        ));
+    }
+
+    /// A shell that [`run_top`] turns into `top`, a setuid program, which macOS
+    /// lets only root read.
+    #[cfg(target_os = "macos")]
+    fn shell_before_top() -> std::process::Child {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "read -r _; exec /usr/bin/top -l 0 -s 1 -n 1"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the shell")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_top(shell: &mut std::process::Child) {
+        drop(shell.stdin.take());
+
+        while ProcessIdentity::read(shell.id()).is_ok() {
+            assert!(shell.try_wait().expect("check the shell").is_none());
+            std::thread::yield_now();
+        }
+    }
+
+    /// Ends `top`, which stops at its next sample once nobody reads its output.
+    #[cfg(target_os = "macos")]
+    fn stop_top(mut top: std::process::Child) {
+        drop(top.stdout.take());
+        let _ = top.kill();
+        top.wait().expect("reap top");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_member_that_cannot_be_read_is_reported_and_the_others_are_ended() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut shell = shell_before_top();
+        let mut other = idle_child();
+        let [unreadable, readable] = [&shell, &other].map(|child| {
+            ProcessIdentity::read(child.id())
+                .expect("read a child")
+                .expect("running child")
+        });
+        let topology = ProcessTopology {
+            root: ProcessIdentity::current().expect("current identity"),
+            processes: BTreeMap::from(
+                [unreadable, readable].map(|child| (child.pid().get(), child)),
+            ),
+        };
+
+        run_top(&mut shell);
+        let refused = topology.signal_all(ProcessSignal::Kill);
+        stop_top(shell);
+        let ended = other.wait().expect("reap the other child");
+
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].identity(), unreadable);
+        assert_eq!(ended.signal(), Some(libc::SIGKILL));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_that_cannot_be_read_keeps_no_other_child_out() {
+        let mut shell = shell_before_top();
+        let mut other = idle_child();
+        let parents = process_census();
+
+        run_top(&mut shell);
+        let members = descendants(
+            &parents,
+            ProcessIdentity::current().expect("current identity"),
+        );
+        let unreadable = shell.id();
+        stop_top(shell);
+        other.kill().expect("stop the other child");
+        other.wait().expect("reap the other child");
+
+        assert!(members.contains_key(&other.id()));
+        assert!(!members.contains_key(&unreadable));
+    }
+
+    /// `child` is listed below `parent`, but this process is the parent of both.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_with_another_parent_is_a_member_only_once_its_listed_parent_ended() {
+        let mut parent = idle_child();
+        let mut child = idle_child();
+        let root = ProcessIdentity::current().expect("current identity");
+        let parents = Parents::from([
+            (root.pid().get(), None),
+            (parent.id(), Some(root.pid().get())),
+            (child.id(), Some(parent.id())),
+        ]);
+        let is_member = || descendants(&parents, root).contains_key(&child.id());
+
+        let while_the_parent_runs = is_member();
+        parent.kill().expect("stop the parent");
+        // SAFETY: `siginfo_t` is plain data, for which all zeros is a value.
+        let mut ended: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `ended` is writable, and `WNOWAIT` leaves the child unreaped.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                parent.id(),
+                &mut ended,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        let before_it_is_reaped = is_member();
+        parent.wait().expect("reap the parent");
+        let after_it_is_reaped = is_member();
+        child.kill().expect("stop the child");
+        child.wait().expect("reap the child");
+
+        assert_eq!(waited, 0);
+        assert!(!while_the_parent_runs);
+        assert!(before_it_is_reaped);
+        assert!(after_it_is_reaped);
     }
 
     /// An ended process keeps its PID and its identity while a handle to it is
