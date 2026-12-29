@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ripht_app::{ApplicationPlan, Config, PlanError, ServeLimits, WebEntrypoint};
+use ripht_app::{
+    ApplicationPlan, Config, ConfigKey, ConfigSource, PlanError, ServeLimits, WebEntrypoint,
+};
 use ripht_host::{
     DynamicRequest, ForwardedHeader, HeldStreams, HostCalls, HostRouterConfig, PhpBuild,
     PhpBuildError, PhpRequestPayload, PhpResponseEvent, PoolConfig, ProxyNetwork, ResolverConfig,
@@ -70,8 +72,13 @@ fn configured_trace_patterns(config: &Config) -> Option<TracePatterns> {
         .then(|| TracePatterns::from_lists(includes.to_vec(), excludes.to_vec()))
 }
 
-/// The reverse proxies `[serve.trusted_proxies]` in `config` names.
-fn configured_trusted_proxies(config: &Config) -> TrustedProxies {
+/// Trusts the reverse proxies of `[serve.trusted_proxies]` in `config`, if it has
+/// that section.
+fn trust_proxies(router: HostRouterConfig, config: &Config) -> HostRouterConfig {
+    let is_default = |key| config.origin(key).winner().source == ConfigSource::Default;
+    if is_default(ConfigKey::TrustedProxyNetworks) && is_default(ConfigKey::TrustedProxyHeaders) {
+        return router;
+    }
     let networks = config
         .trusted_proxy_networks()
         .iter()
@@ -87,7 +94,7 @@ fn configured_trusted_proxies(config: &Config) -> TrustedProxies {
     .into_iter()
     .filter(|header| config.trusted_proxy_headers().contains(&header.name()));
 
-    TrustedProxies::new(networks, headers)
+    router.trusted_proxies(TrustedProxies::new(networks, headers))
 }
 
 /// The router settings of a server that follows `config`.
@@ -97,8 +104,7 @@ fn configured_router(config: Option<&Config>) -> HostRouterConfig {
     );
 
     match config {
-        Some(config) => limit_bodies(router, config.limits())
-            .trusted_proxies(configured_trusted_proxies(config)),
+        Some(config) => trust_proxies(limit_bodies(router, config.limits()), config),
         None => router,
     }
 }
@@ -263,14 +269,13 @@ impl PhpBuildServer {
     }
 
     /// Applies the limits ([`Config::limits`]) and the trusted reverse proxies of
-    /// `[serve]` in `config`, but not its workers or address.
+    /// `[serve]` in `config`, but not its workers or address. A setting that
+    /// `config` lacks keeps its value.
     ///
     /// [`new`](Self::new) does this with the configuration of its application plan.
     #[must_use]
     pub fn http_settings(mut self, config: &Config) -> Self {
-        self.router = self
-            .router
-            .trusted_proxies(configured_trusted_proxies(config));
+        self.router = trust_proxies(self.router, config);
         self.set_limits(config.limits())
     }
 
@@ -2552,8 +2557,11 @@ mod tests {
         ];
 
         assert_eq!(
-            format!("{:?}", configured_trusted_proxies(&config)),
-            format!("{:?}", TrustedProxies::new(networks, headers))
+            format!("{:?}", configured_router(Some(&config))),
+            format!(
+                "{:?}",
+                configured_router(None).trusted_proxies(TrustedProxies::new(networks, headers))
+            )
         );
     }
 

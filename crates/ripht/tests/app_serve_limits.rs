@@ -9,7 +9,11 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ripht::{App, AppServer, HeldStreams, PhpBuild, ServeErrorKind, TrustedProxies};
+use ripht::advanced::serve::PhpBuildServer;
+use ripht::{
+    App, AppServer, Config, ForwardedHeader, HeldStreams, PhpBuild, ProxyNetwork, RunningServer,
+    ServeErrorKind, TrustedProxies,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -61,12 +65,12 @@ fn main() -> TestResult {
 
     tokio::runtime::Runtime::new()?.block_on(async {
         for separate_build in [false, true] {
-            the_configuration_applies(server(root, separate_build)?).await?;
+            these_settings_apply(server(root, separate_build)?.start().await?).await?;
             a_method_overrides_the_configuration(server(root, separate_build)?).await?;
             a_timeout_of_zero_is_an_invalid_setting(|| server(root, separate_build)).await?;
         }
 
-        Ok(())
+        a_setting_the_configuration_lacks_stays(root).await
     })
 }
 
@@ -84,8 +88,8 @@ fn server(root: &Path, separate_build: bool) -> TestResult<AppServer> {
     })
 }
 
-async fn the_configuration_applies(server: AppServer) -> TestResult {
-    let server = server.start().await?;
+/// The settings of [`SETTINGS`].
+async fn these_settings_apply(server: RunningServer) -> TestResult {
     let address = server.local_address();
 
     let answer = post(address, 1024).await?;
@@ -111,6 +115,26 @@ async fn the_configuration_applies(server: AppServer) -> TestResult {
 
     let control = server.control();
     stop(server, control).await
+}
+
+async fn a_setting_the_configuration_lacks_stays(root: &Path) -> TestResult {
+    let bytes = |count| NonZeroUsize::new(count).ok_or("zero");
+    let proxies = TrustedProxies::new(
+        [ProxyNetwork::new([127, 0, 0, 0].into(), 8)?],
+        [ForwardedHeader::For, ForwardedHeader::Proto],
+    );
+    let server = PhpBuildServer::directory(root, PhpBuild::open(root.join("build"))?)
+        .bind(([127, 0, 0, 1], 0).into())
+        .connection_idle_timeout(Duration::from_secs(1))
+        .max_connections(bytes(2)?)
+        .request_body_limit(bytes(1024)?)
+        .response_buffer_limit(bytes(65_536)?)
+        .trusted_proxies(proxies)
+        .http_settings(&Config::builder(root.join("public")).build()?)
+        .start()
+        .await?;
+
+    these_settings_apply(server).await
 }
 
 async fn a_method_overrides_the_configuration(server: AppServer) -> TestResult {
