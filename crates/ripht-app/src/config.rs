@@ -190,6 +190,7 @@ impl ConfigSourceSite {
 
 /// `file` and the position in it, for an error message.
 fn place(file: &Path, location: Option<SourceLocation>) -> String {
+    let file = dunce::simplified(file);
     match location {
         Some(location) => format!("{} ({location})", file.display()),
         None => file.display().to_string(),
@@ -417,7 +418,7 @@ impl fmt::Debug for ConfigOverrides {
 pub enum ConfigError {
     /// The application root or invocation directory does not exist or is not a
     /// directory.
-    #[error("the {kind} {} can't be opened: {reason}", path.display())]
+    #[error("the {kind} {} can't be opened: {reason}", dunce::simplified(path).display())]
     Directory {
         /// Whether the application root or invocation directory failed.
         kind: ConfigDirectory,
@@ -427,7 +428,7 @@ pub enum ConfigError {
         reason: io::ErrorKind,
     },
     /// A `ripht.toml` file could not be read from disk.
-    #[error("{} can't be read: {reason}", file.display())]
+    #[error("{} can't be read: {reason}", dunce::simplified(file).display())]
     ReadFile {
         /// Path to the unreadable configuration file.
         file: PathBuf,
