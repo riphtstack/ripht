@@ -1,5 +1,4 @@
-//! `ripht use` on Windows names a PHP build that is not installed, and the
-//! command that installs it.
+//! What `ripht use` on Windows says when it cannot select a PHP build.
 
 #![cfg(windows)]
 
@@ -7,7 +6,7 @@ use std::fs;
 
 mod support;
 
-use support::{isolated_command, tempdir};
+use support::{isolated_command, json_report, tempdir};
 
 #[test]
 fn a_missing_build_names_the_command_that_installs_it() {
@@ -52,6 +51,32 @@ fn a_missing_build_names_the_command_that_installs_it() {
                 "error: PHP build {chosen} is not installed in '{}'.{next}",
                 store.display()
             )
+        );
+    }
+}
+
+#[test]
+fn a_relative_home_is_refused_with_and_without_a_project() {
+    let temp = tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("ripht.toml"), "[php]\nbuild = \"8.4\"\n").unwrap();
+
+    for (directory, arguments) in [(&root, &["use", "8.5"][..]), (&project, &["use"])] {
+        let output = isolated_command(env!("CARGO_BIN_EXE_ripht"), &root.join("home"))
+            .env("RIPHT_HOME", "home")
+            .args(arguments)
+            .args(["--build-store", "store", "--json"])
+            .current_dir(directory)
+            .output()
+            .unwrap();
+
+        let report = json_report(&output, "use", false);
+        assert_eq!(report["error"]["code"], "php_home_unavailable", "{report}");
+        assert_eq!(
+            report["error"]["message"],
+            "RIPHT_HOME must be an absolute path."
         );
     }
 }
