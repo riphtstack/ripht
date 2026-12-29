@@ -154,7 +154,7 @@ fn a_refused_release_setting_is_named_with_its_file_and_line() {
         ),
         (
             "release.base_url = 'https://ana@127.0.0.1'\n",
-            base_url(1, "must name a server, without a user name or password"),
+            base_url(1, "must name a host, without a username or password"),
         ),
         (
             "[release]\nbase_url = '127.0.0.1 '\n",

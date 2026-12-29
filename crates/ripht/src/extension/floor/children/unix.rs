@@ -96,7 +96,7 @@ impl OwnProgram {
 
         if device_and_inode(&program).ok() != self.0 {
             return Err(format!(
-                "worker executable {} changed; restart the server",
+                "program executable {} was replaced; restart the program",
                 program.display()
             ));
         }

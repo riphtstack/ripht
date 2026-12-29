@@ -278,7 +278,7 @@ fn a_switch_that_cannot_connect_cargo_says_why() {
     for (text, reason) in [
         (
             "[env]\nRIPHT_PHP_PROJECT = 'other/ripht.toml'\n",
-            "RIPHT_PHP_PROJECT is already set. This Cargo workspace can use one Ripht project file.",
+            "RIPHT_PHP_PROJECT is already set. This Cargo workspace can use only one Ripht project file.",
         ),
         ("env = 3\n", "[env] must be a table"),
     ] {

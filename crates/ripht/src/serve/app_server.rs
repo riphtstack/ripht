@@ -719,8 +719,8 @@ impl AppServer {
     ///   remaining workers to stop, and exits within 10 seconds. A closed console
     ///   window on Windows drains for up to 3 seconds, since Windows ends the
     ///   process after 5.
-    /// - **Stopping a start:** The same signals stop a server whose workers are still
-    ///   starting, at once.
+    /// - **Stopping a start:** The same signals immediately stop a server whose
+    ///   workers are still starting.
     /// - **Immediate shutdown:** A second `SIGINT`/`SIGTERM` or
     ///   `Ctrl-C`/`Ctrl-Break` stops at once. Closing the terminal during a
     ///   shutdown changes nothing.

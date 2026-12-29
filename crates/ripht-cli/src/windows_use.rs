@@ -110,7 +110,7 @@ impl UseCommand {
                 Problem::reported(
                     CliProblemCode::SelectorInvalid,
                     format!(
-                        "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.",
+                        "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes, or underscores, starting with a letter or number, and not `builtin`.",
                         printable(requested)
                     ),
                 ),
