@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn a_cause_in_the_text_is_not_a_source() {
         let full = || std::io::Error::other("the disk is full");
-        let mut errors = vec![
+        let errors = [
             Error::from(SapiError::NotInitialized),
             Error::from(SapiExecutionError::StartupFailed),
             Error::from(TraceError::InvalidPattern("A".to_owned())),
@@ -288,21 +288,19 @@ mod tests {
             Error::from(CommandExecutionError::Execution(
                 SapiExecutionError::StartupFailed,
             )),
+            #[cfg(feature = "app")]
+            Error::from(crate::app::RequestError::Entrypoint {
+                path: "public/index.php".into(),
+                source: full(),
+            }),
+            #[cfg(all(feature = "app", feature = "native"))]
+            Error::from(crate::PhpNativeError::from(SapiError::NotInitialized)),
+            #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
+            Error::from(crate::app::EmbeddedAppError::Damaged {
+                path: "ripht/apps".into(),
+                reason: "composer.json is missing".into(),
+            }),
         ];
-        #[cfg(feature = "app")]
-        errors.push(Error::from(crate::app::RequestError::Entrypoint {
-            path: "public/index.php".into(),
-            source: full(),
-        }));
-        #[cfg(all(feature = "app", feature = "native"))]
-        errors.push(Error::from(crate::PhpNativeError::from(
-            SapiError::NotInitialized,
-        )));
-        #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
-        errors.push(Error::from(crate::app::EmbeddedAppError::Damaged {
-            path: "ripht/apps".into(),
-            reason: "composer.json is missing".into(),
-        }));
 
         for error in errors {
             let source = std::error::Error::source(&error);

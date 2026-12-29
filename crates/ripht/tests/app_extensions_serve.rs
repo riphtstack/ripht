@@ -564,12 +564,18 @@ final class Task
 fn in_process_refusals(root: &Path) -> Result<(), Box<dyn Error>> {
     let app = App::discover(root)?.extensions(|| ExtensionSet::new().add(Health).build());
     let clone = app.clone();
-    let mut refusals = vec![clone.get("/").send(), app.command(["--quiet"]).output()];
-    #[cfg(feature = "native")]
-    {
-        let boot = ripht::advanced::extension::ChildBoot::new("vendor/autoload.php", "Task::run");
-        refusals.push(App::discover(root)?.children(boot).get("/").send());
-    }
+    let refusals = [
+        clone.get("/").send(),
+        app.command(["--quiet"]).output(),
+        #[cfg(feature = "native")]
+        App::discover(root)?
+            .children(ripht::advanced::extension::ChildBoot::new(
+                "vendor/autoload.php",
+                "Task::run",
+            ))
+            .get("/")
+            .send(),
+    ];
     for refused in refusals {
         assert_eq!(
             refused.expect_err("only workers run them").to_string(),

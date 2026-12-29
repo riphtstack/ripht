@@ -611,6 +611,7 @@ pub(crate) fn register_all(
 
 /// Converts typed classes into owned registrations, as [`register_all`] does
 /// for functions.
+#[cfg(feature = "serve")]
 pub(crate) fn register_classes(
     classes: &[NativeClass],
 ) -> Result<Vec<native::OwnedClass>, PhpNativeError> {
