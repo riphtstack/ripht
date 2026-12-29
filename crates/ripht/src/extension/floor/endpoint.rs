@@ -196,10 +196,12 @@ impl DuplexStdStream {
 
 impl Read for DuplexStdStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        #[cfg(target_os = "macos")]
-        if !buffer.is_empty() {
-            sys::unix::wait_for_data(&self.0, self.0.read_timeout()?)?;
+        // On Linux `recv` waits for data even when it is asked for none.
+        if buffer.is_empty() {
+            return Ok(0);
         }
+        #[cfg(target_os = "macos")]
+        sys::unix::wait_for_data(&self.0, self.0.read_timeout()?)?;
 
         self.0.read(buffer)
     }
@@ -447,7 +449,6 @@ mod tests {
     }
 
     /// A read of no bytes returns at once, however quiet the other end is.
-    #[cfg(unix)]
     #[test]
     fn an_empty_read_does_not_wait_for_data() {
         let (near, _far) = DuplexSocket::pair().expect("pair");
