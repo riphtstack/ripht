@@ -824,7 +824,7 @@ fn redaction_stays_fast_on_a_long_line() {
 
         redactor.redact(&line);
 
-        assert!(started.elapsed() < Duration::from_secs(10), "{piece}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{piece}");
     }
 
     let line = "token=x&page=2&".repeat(100_000);
