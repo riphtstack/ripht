@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use clap::CommandFactory;
-use clap::error::{ContextKind, ErrorKind};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use serde::Serialize;
 
 use ripht::PhpBuildError;
@@ -540,10 +540,6 @@ impl Problem {
             ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
                 ("invalid value", Some(ContextKind::InvalidArg))
             }
-            ErrorKind::ArgumentConflict => (
-                "arguments cannot be used together",
-                Some(ContextKind::InvalidArg),
-            ),
             ErrorKind::TooManyValues | ErrorKind::TooFewValues | ErrorKind::WrongNumberOfValues => {
                 (
                     "incorrect number of values for",
@@ -577,7 +573,7 @@ impl Problem {
 
         let mut problem = Self::reported(CliProblemCode::UsageInvalid, what);
         problem.why = (!why.is_empty()).then_some(why);
-        if let Some(what) = too_large(error) {
+        if let Some(what) = too_large(error).or_else(|| conflict(error)) {
             problem.what = what.into();
             problem.why = None;
         }
@@ -983,6 +979,26 @@ fn too_large(error: &clap::Error) -> Option<String> {
     ))
 }
 
+/// Which flag was given more than once, or cannot be used with which others.
+fn conflict(error: &clap::Error) -> Option<String> {
+    if error.kind() != ErrorKind::ArgumentConflict {
+        return None;
+    }
+    let flag = |argument: &str| format!("`{}`", argument.split(' ').next().unwrap_or_default());
+    let given = flag(&error.get(ContextKind::InvalidArg)?.to_string());
+    let others = match error.get(ContextKind::PriorArg)? {
+        ContextValue::String(other) => vec![flag(other)],
+        ContextValue::Strings(others) => others.iter().map(|other| flag(other)).collect(),
+        _ => return None,
+    };
+
+    Some(if others == [given.as_str()] {
+        format!("{given} was given more than once.")
+    } else {
+        format!("{given} cannot be used with {}.", others.join(" or "))
+    })
+}
+
 fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
     if let ConfigError::ReadFile {
         file,
@@ -1175,6 +1191,34 @@ mod tests {
                     r"invalid value '{shown}' for '--child-entry <CLASS::METHOD>' (invalid --child-entry `{shown}`: expected Class::method or Namespace\Class::method)"
                 )
             );
+        }
+    }
+
+    #[test]
+    fn a_repeated_flag_and_flags_that_exclude_each_other_are_named() {
+        for (arguments, message) in [
+            (
+                &["ripht", "serve", "--workers", "2", "--workers", "3"][..],
+                "`--workers` was given more than once.",
+            ),
+            (
+                &["ripht", "builds", "--json", "--json"],
+                "`--json` was given more than once.",
+            ),
+            (
+                &["ripht", "--config", "a", "--config", "b", "builds"],
+                "`--config` was given more than once.",
+            ),
+            (
+                &["ripht", "doctor", "--cargo", "--public", "web"],
+                "`--cargo` cannot be used with `--public`.",
+            ),
+            (
+                &["ripht", "doctor", "--cargo", "--dev", "--build-store", "b"],
+                "`--cargo` cannot be used with `--dev` or `--build-store`.",
+            ),
+        ] {
+            assert_eq!(usage_message(arguments), message);
         }
     }
 
