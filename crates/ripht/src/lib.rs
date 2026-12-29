@@ -653,9 +653,6 @@ pub mod host {
         RequestOutcome, RequestRoute, RequestTrace, ShutdownSnapshot, TraceFunctionTypes,
         TraceTypeSet, TraceValueKind, WorkerIdentity, WorkerState, WorkerStatus, WorkerStopReason,
     };
-
-    #[cfg(unix)]
-    pub use ripht_host::managed_service::{Exit, Outcome, Readiness, Refusal};
 }
 
 #[cfg(feature = "extension")]
@@ -932,8 +929,8 @@ pub mod advanced {
         pub mod managed_service {
             pub use ripht_host::managed_service::{
                 Cleanup, CleanupCompletion, CleanupError, Completion, Config, Control,
-                ControlError, Drain, FailureGuard, Health, LaunchError, Phase, Service, Status,
-                Stop, Wait, WaitError,
+                ControlError, Drain, Exit, FailureGuard, Health, LaunchError, Outcome, Phase,
+                Readiness, Refusal, Service, Status, Stop, Wait, WaitError,
             };
         }
 

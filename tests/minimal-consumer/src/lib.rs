@@ -493,7 +493,7 @@ pub fn accepts_managed_service_support(
     _: ripht::advanced::serve::managed_service::CleanupCompletion,
     _: ripht::advanced::serve::managed_service::CleanupError,
     _: ripht::advanced::serve::managed_service::Completion,
-    _: ripht::host::Exit,
+    _: ripht::advanced::serve::managed_service::Exit,
     _: ripht::advanced::serve::managed_service::Health,
 ) {
 }
@@ -503,7 +503,7 @@ pub fn accepts_managed_service_support(
 pub fn accepts_managed_service_outcomes(
     _: ripht::advanced::serve::managed_service::LaunchError,
     _: ripht::advanced::serve::managed_service::Phase,
-    _: ripht::host::Refusal,
+    _: ripht::advanced::serve::managed_service::Refusal,
     _: ripht::advanced::serve::managed_service::WaitError,
 ) {
 }

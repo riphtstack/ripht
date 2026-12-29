@@ -119,6 +119,10 @@
 | `ForwardedHeader`, `ProxyNetwork`, `ProxyNetworkError` and `TrustedProxies` in `ripht::advanced::serve` | the same names in `ripht` |
 | `TraceError` and `TracePatterns` in `ripht::advanced::execution` | the same names in `ripht::execution` |
 | `MountPrefix`, `MountPrefixError` and `RouteMount` in `ripht::advanced::extension` | the same names in `ripht::advanced::serve` |
+| `ripht::host::ManagedServiceExit` | `ripht::advanced::serve::managed_service::Exit` |
+| `ripht::host::ManagedServiceOutcome` | `ripht::advanced::serve::managed_service::Outcome` |
+| `ripht::host::ManagedServiceReadiness` | `ripht::advanced::serve::managed_service::Readiness` |
+| `ripht::host::ManagedServiceRefusal` | `ripht::advanced::serve::managed_service::Refusal` |
 | `ripht::advanced::serve::worker` | `ripht::advanced::serve::php_worker` |
 | `ripht::advanced::serve::is_worker_process` | `ripht::advanced::serve::php_worker::is_worker_process` |
 
