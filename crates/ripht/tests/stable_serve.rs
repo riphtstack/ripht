@@ -95,7 +95,7 @@ async fn the_configuration_of_a_plan_serves_unless_the_builder_overrides_it(
     let configuration = root.join("ripht.toml");
     fs::write(
         &configuration,
-        "[serve]\nworkers = 2\nrequest_timeout = \"2s\"\n[serve.trace]\ninclude = [\"strtoupper\"]\n",
+        "[serve]\nworkers = 2\nrequest_timeout = \"5s\"\n[serve.trace]\ninclude = [\"strtoupper\"]\n",
     )?;
     let serve = || -> Result<_, Box<dyn Error>> {
         let application = ripht::advanced::app::plan(
@@ -131,7 +131,7 @@ async fn the_configuration_of_a_plan_serves_unless_the_builder_overrides_it(
         })
         .await;
         let started = control.snapshot()?.workers().len();
-        let response = request(server.local_address(), "/?seconds=3").await?;
+        let response = request(server.local_address(), "/?seconds=6").await?;
         stop(server, control).await?;
 
         assert_eq!(started, workers);

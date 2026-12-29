@@ -25,7 +25,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SETTINGS: &str = r#"
 [serve]
-request_timeout = "2s"
+request_timeout = "5s"
 connection_idle_timeout = "1s"
 max_connections = 2
 request_body_limit = "1K"
@@ -147,7 +147,7 @@ async fn a_setting_the_configuration_lacks_stays(root: &Path, build: &PhpBuild) 
         [ForwardedHeader::For, ForwardedHeader::Proto],
     );
     let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .request_timeout(Duration::from_secs(2))
+        .request_timeout(Duration::from_secs(5))
         .build()?;
     let server = PhpBuildServer::directory(root, build.clone())
         .bind(([127, 0, 0, 1], 0).into())
@@ -177,7 +177,7 @@ async fn a_method_overrides_the_configuration(server: AppServer) -> TestResult {
     let response = post(address, 1025).await?;
     assert!(response.ends_with("127.0.0.1 off 1025"), "{response}");
     the_next_client_waits_for([upload(address).await?], address).await?;
-    let response = exchange(address, "GET /?seconds=3", "").await?;
+    let response = exchange(address, "GET /?seconds=6", "").await?;
     assert!(response.ends_with("done"), "{response}");
 
     let control = server.control();
