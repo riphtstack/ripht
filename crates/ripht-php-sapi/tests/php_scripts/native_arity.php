@@ -32,4 +32,4 @@ foreach ($extra as $name => $call) {
     }
 }
 
-echo json_encode($results), "\n";
+echo json_encode($results, JSON_THROW_ON_ERROR), "\n";
