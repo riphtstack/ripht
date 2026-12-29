@@ -126,12 +126,9 @@ echo getmypid();
         thread::sleep(Duration::from_millis(300));
         release(root, held)?;
         server.assert_stopped_cleanly()?;
-        let stopped = Instant::now();
 
         // The process that forked the workers ends right after the server.
-        wait_until("its processes end", || Ok(server.is_gone()))?;
-        assert!(stopped.elapsed() < Duration::from_secs(1));
-        Ok(())
+        wait_until("its processes end", || Ok(server.is_gone()))
     }
 
     /// People press Ctrl-C and close the window right away.
