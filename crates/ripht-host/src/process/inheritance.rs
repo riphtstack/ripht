@@ -8,8 +8,33 @@
 //! close-on-exec. [`ChildDescriptors`] snapshots descriptor storage before
 //! `fork` and marks every descriptor above the child's stdio close-on-exec
 //! right before `exec`, using only async-signal-safe system calls.
+//!
+//! A server raises its limit of open files for its connections.
+//! [`restore_open_file_limit`] gives a child the limit from before.
 
 use std::os::fd::RawFd;
+use std::sync::OnceLock;
+
+/// The limit of open files when this process started to serve: mirrors the one
+/// limit the operating system keeps per process.
+static OPEN_FILE_LIMIT: OnceLock<libc::rlimit> = OnceLock::new();
+
+/// Keeps `limit` for the children. Only the first one counts.
+pub(crate) fn keep_open_file_limit(limit: libc::rlimit) {
+    let _ = OPEN_FILE_LIMIT.set(limit);
+}
+
+/// Gives a child the limit that [`keep_open_file_limit`] kept.
+///
+/// Runs between fork and exec, after [`ChildDescriptors::close_on_exec_above`],
+/// which may count up to the limit. It reads a value set before the fork and
+/// makes one system call.
+pub(crate) fn restore_open_file_limit() {
+    if let Some(limit) = OPEN_FILE_LIMIT.get() {
+        // SAFETY: `limit` is a live `rlimit`.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) };
+    }
+}
 
 /// What marking descriptors close-on-exec after fork needs, allocated before it.
 pub(crate) struct ChildDescriptors {

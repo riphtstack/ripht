@@ -22,8 +22,8 @@
 //! - **15-second keepalive**: idle held streams receive an SSE comment (`:\n\n`)
 //!   every 15 seconds so reverse proxies do not time out the connection.
 //! - **Slow clients**: a stream that falls more than `queue` messages behind is
-//!   closed so it cannot slow down other subscribers. To also reclaim sockets
-//!   from clients that stop reading TCP altogether, set
+//!   closed so it cannot slow down other subscribers. A client that stops
+//!   reading altogether is closed after
 //!   [`ServerBuilder::write_timeout`](crate::ServerBuilder::write_timeout).
 //! - **Graceful shutdown**: every held stream closes automatically when the
 //!   host starts draining.
@@ -114,6 +114,10 @@ impl HeldStreams {
     pub fn max_streams(mut self, streams: NonZeroUsize) -> Self {
         self.max_streams = streams.get().min(Semaphore::MAX_PERMITS);
         self
+    }
+
+    pub(crate) fn limit(self) -> usize {
+        self.max_streams
     }
 
     /// Sets how many published messages one stream may fall behind: a stream

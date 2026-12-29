@@ -291,26 +291,6 @@ fn runtime_error_preserves_nested_sources() {
     );
 }
 
-#[tokio::test]
-async fn accepted_tcp_socket_has_nodelay_before_handoff() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-    let address = listener.local_addr().expect("listener address");
-    let mut listener = NoDelayTcpListener(listener);
-    let client = tokio::spawn(TcpStream::connect(address));
-    let (accepted, peer) = Listener::accept(&mut listener).await;
-
-    assert_eq!(
-        peer,
-        client
-            .await
-            .expect("client task")
-            .expect("client")
-            .local_addr()
-            .expect("client address")
-    );
-    assert!(accepted.nodelay().expect("TCP_NODELAY state"));
-}
-
 fn input_identity() -> WorkerIdentity {
     WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN)
 }

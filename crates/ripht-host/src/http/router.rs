@@ -87,16 +87,10 @@ where
 {
     let (parts, body) = request.into_parts();
     let is_head = parts.method == Method::HEAD;
-    let request_id = match state.runtime.next_request_id() {
-        Ok(request_id) => request_id,
+    let observer = match state.runtime.observe(&parts) {
+        Ok(observer) => observer,
         Err(error) => return runtime_error_response(error),
     };
-    let observer = AccessObserver::new(
-        request_id,
-        parts.method.as_str(),
-        parts.uri.path(),
-        state.runtime.fact_publisher(),
-    );
     discard_unread_body(body, &parts.headers).await;
     if !is_head && parts.method != Method::GET {
         observer.set_route(RequestRoute::MethodNotAllowed);
@@ -190,16 +184,10 @@ where
         .map_or("/", |path| path.as_str())
         .to_string();
     let path = parts.uri.path().to_string();
-    let request_id = match state.runtime.next_request_id() {
-        Ok(request_id) => request_id,
+    let observer = match state.runtime.observe(&parts) {
+        Ok(observer) => observer,
         Err(error) => return runtime_error_response(error),
     };
-    let observer = AccessObserver::new(
-        request_id,
-        method.as_str(),
-        &path,
-        state.runtime.fact_publisher(),
-    );
     let accept_encoding = parts
         .headers
         .get_all(ACCEPT_ENCODING)
@@ -238,7 +226,17 @@ where
 
     // The file lookups stay on this thread, like nginx's: on a local disk,
     // handing them to a blocking thread costs as much as they do.
-    let plan = state.runtime.resolve(&serve_request);
+    let plan = match state.runtime.resolve(&serve_request) {
+        // Only a Rust route can open a tunnel.
+        ServePlan::PhpFrontController(_) | ServePlan::PhpScriptFile(_)
+            if method == Method::CONNECT =>
+        {
+            ServePlan::MethodNotAllowed {
+                allow: "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+            }
+        }
+        plan => plan,
+    };
     let development = state.runtime.is_development_server();
     let logged = development.then(|| {
         (
@@ -280,7 +278,26 @@ where
         }
         ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
             observer.set_route(route_kind);
-            let read = read_request_body(body, &parts.headers, &state.request_body_limits).await;
+            let arrival = match state.runtime.arrive() {
+                Ok(arrival) => arrival,
+                Err(error) => {
+                    discard_unread_body(body, &parts.headers).await;
+                    observer.mark_runtime_error(&error);
+                    observer.mark_not_running();
+                    return finalize_response(is_head, runtime_error_response(error), observer);
+                }
+            };
+            let read = tokio::select! {
+                biased;
+                read = read_request_body(body, &parts.headers, &state.request_body_limits) => read,
+                () = state.runtime.arrivals_canceled() => {
+                    let error = RuntimeError::RequestCanceled;
+
+                    observer.mark_runtime_error(&error);
+                    observer.mark_not_running();
+                    return finalize_response(is_head, runtime_error_response(error), observer);
+                }
+            };
             let RequestBody { bytes, lease } = match read {
                 Ok(body) => body,
                 Err(error) => {
@@ -289,7 +306,7 @@ where
                     return finalize_response(is_head, error.response(), observer);
                 }
             };
-            let reservation = match state.runtime.try_reserve() {
+            let reservation = match state.runtime.try_reserve(arrival) {
                 Ok(reservation) => reservation,
                 Err(error) => {
                     observer.mark_runtime_error(&error);
@@ -326,7 +343,7 @@ where
             let dispatch = state
                 .runtime
                 .begin_dispatch_reserved(
-                    request_id,
+                    observer.request_id(),
                     reservation,
                     dynamic,
                     (state.adapter_factory)(),
@@ -482,7 +499,9 @@ pub(super) struct ProjectedHead {
 
 enum BufferedResponseError {
     Projection(RuntimeError),
-    Aborted,
+    Aborted(WorkerAbortReason),
+    /// The worker stopped before the end of its answer.
+    Unfinished,
 }
 
 async fn prepare_dynamic_response<A>(
@@ -498,17 +517,14 @@ where
     A::Response: Send + 'static,
 {
     let Some(frame) = dispatch.next_frame().await else {
-        return match dispatch.finish().await {
-            Ok(_) => runtime_error_response(projection_error("worker omitted response head")),
-            Err(error) => runtime_error_response(error),
-        };
+        return unfinished_response(dispatch).await;
     };
     if let Err(error) = dispatch.emit(&frame) {
         return finalize_failed_dispatch(dispatch, error).await;
     }
-    if matches!(frame, WorkerResponseFrame::ResponseAbort { .. }) {
+    if let WorkerResponseFrame::ResponseAbort { reason, .. } = frame {
         tokio::spawn(complete_background_dispatch(dispatch));
-        return runtime_error_response(projection_error("worker aborted response delivery"));
+        return aborted_response(reason);
     }
     if matches!(frame, WorkerResponseFrame::RouterDeclined { .. }) {
         tokio::spawn(complete_background_dispatch(dispatch));
@@ -588,10 +604,11 @@ where
             BufferedResponseError::Projection(error) => {
                 finalize_failed_dispatch(dispatch, error).await
             }
-            BufferedResponseError::Aborted => {
+            BufferedResponseError::Aborted(reason) => {
                 tokio::spawn(complete_background_dispatch(dispatch));
-                runtime_error_response(projection_error("worker aborted response delivery"))
+                aborted_response(reason)
             }
+            BufferedResponseError::Unfinished => unfinished_response(dispatch).await,
         };
     }
 
@@ -634,9 +651,7 @@ where
 {
     loop {
         let Some(frame) = dispatch.next_frame().await else {
-            return Err(BufferedResponseError::Projection(projection_error(
-                "worker response ended before response_end",
-            )));
+            return Err(BufferedResponseError::Unfinished);
         };
         if let Err(error) = dispatch.emit(&frame) {
             return Err(BufferedResponseError::Projection(error));
@@ -669,8 +684,8 @@ where
             }
             WorkerResponseFrame::Flush { .. } => {}
             WorkerResponseFrame::ResponseEnd { .. } => return Ok(()),
-            WorkerResponseFrame::ResponseAbort { .. } => {
-                return Err(BufferedResponseError::Aborted);
+            WorkerResponseFrame::ResponseAbort { reason, .. } => {
+                return Err(BufferedResponseError::Aborted(reason));
             }
             // The worker transport answers a `HostRequest` or a `HostCall` and never forwards
             // it, and `emit` above refuses one that arrives anyway; the arm
@@ -988,6 +1003,31 @@ fn response_from_head(head: ProjectedHead, body: Body) -> Response {
     response
 }
 
+/// Answers for a worker that gave its answer up.
+fn aborted_response(reason: WorkerAbortReason) -> Response {
+    runtime_error_response(match reason {
+        WorkerAbortReason::DeadlineExceeded => RuntimeError::RequestTimeout,
+        WorkerAbortReason::HostAbort => RuntimeError::RequestCanceled,
+        WorkerAbortReason::ClientClosed | WorkerAbortReason::SinkFailure => {
+            projection_error("worker aborted response delivery")
+        }
+    })
+}
+
+/// Answers for a worker whose frames ended too early, with why it stopped.
+async fn unfinished_response<Request, A>(dispatch: OwnedDispatch<Request, A>) -> Response
+where
+    A: RuntimeAdapter<Request>,
+{
+    let error = dispatch
+        .finish()
+        .await
+        .err()
+        .unwrap_or_else(|| projection_error("worker response ended before response_end"));
+
+    runtime_error_response(error)
+}
+
 async fn finalize_failed_dispatch<Request: 'static, A>(
     dispatch: OwnedDispatch<Request, A>,
     error: RuntimeError,
@@ -998,7 +1038,12 @@ where
 {
     dispatch.mark_runtime_error(&error);
     if let RuntimeError::ResponseProjection(reason) = &error {
-        tracing::warn!(target: "ripht::server", event = "response.refused", "{reason}");
+        tracing::warn!(
+            target: "ripht::server",
+            event = "response.refused",
+            request_id = dispatch.request_id().map(|id| id.get()),
+            "{reason}"
+        );
     }
     send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
     tokio::spawn(complete_background_dispatch(dispatch));

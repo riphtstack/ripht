@@ -66,22 +66,6 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Connection {
     }
 }
 
-impl Connected<IncomingStream<'_, NoDelayTcpListener>> for Connection {
-    fn connect_info(stream: IncomingStream<'_, NoDelayTcpListener>) -> Self {
-        Self::from_socket(*stream.remote_addr(), stream.io().local_addr().ok(), false)
-    }
-}
-
-impl Connected<IncomingStream<'_, WriteDeadlineListener<NoDelayTcpListener>>> for Connection {
-    fn connect_info(stream: IncomingStream<'_, WriteDeadlineListener<NoDelayTcpListener>>) -> Self {
-        Self::from_socket(
-            *stream.remote_addr(),
-            stream.io().get_ref().local_addr().ok(),
-            false,
-        )
-    }
-}
-
 pub(super) fn finalize_response(
     is_head: bool,
     mut response: Response,

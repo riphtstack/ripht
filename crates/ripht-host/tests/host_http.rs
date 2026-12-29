@@ -31,6 +31,11 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
+#[path = "support/smoke_worker.rs"]
+mod smoke_worker;
+
+use smoke_worker::smoke_worker;
+
 #[derive(Clone, Serialize)]
 struct TestInit {
     application: &'static str,
@@ -534,25 +539,7 @@ impl RuntimeAdapter<&'static str> for PathAdapter {
 }
 
 fn command(marker: &Path) -> WorkerCommand {
-    command_mode("normal", marker)
-}
-
-fn command_mode(mode: &str, marker: &Path) -> WorkerCommand {
-    static FIRST_RUN: std::sync::Once = std::sync::Once::new();
-    let program = env!("CARGO_BIN_EXE_ripht-host-smoke");
-
-    // macOS checks a new executable on its first run, which can outlast a start limit.
-    FIRST_RUN.call_once(|| {
-        std::process::Command::new(program)
-            .output()
-            .expect("run the smoke program");
-    });
-
-    WorkerCommand::new(PathBuf::from(program))
-        .expect("command")
-        .arg("--worker")
-        .arg(mode)
-        .arg(marker.as_os_str())
+    smoke_worker("normal", marker)
 }
 
 fn config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
@@ -647,7 +634,7 @@ async fn server(
 ) -> (
     std::net::SocketAddr,
     oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    tokio::task::JoinHandle<()>,
 ) {
     server_with_config(
         runtime,
@@ -664,7 +651,7 @@ async fn server_with_config(
 ) -> (
     std::net::SocketAddr,
     oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    tokio::task::JoinHandle<()>,
 ) {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0")
         .await
@@ -681,7 +668,7 @@ fn held_response_server(
 ) -> (
     std::net::SocketAddr,
     oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    tokio::task::JoinHandle<()>,
 ) {
     let socket = tokio::net::TcpSocket::new_v4().expect("listener socket");
 
@@ -715,7 +702,7 @@ fn serve_on(
 ) -> (
     std::net::SocketAddr,
     oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    tokio::task::JoinHandle<()>,
 ) {
     let router = host_router(
         runtime,
@@ -843,7 +830,7 @@ async fn a_missing_script_is_a_plain_not_found() {
     assert!(response.ends_with("\r\n\r\nnot found\n"), "{response}");
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -896,7 +883,7 @@ async fn the_development_server_serves_through_a_link_out_of_the_root_only_under
         }
 
         shutdown.send(()).expect("server shutdown");
-        task.await.expect("server task").expect("server");
+        task.await.expect("server task");
         runtime
             .shutdown(ShutdownRequest::forced(Some("test".to_string())))
             .await
@@ -946,7 +933,7 @@ async fn dynamic_http_projects_buffered_headers_and_lengths() {
     }
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -987,6 +974,7 @@ async fn a_response_with_too_many_headers_is_refused_and_logged() {
                 event.get("event").map(String::as_str) == Some("response.refused")
                     && event.get("message").map(String::as_str)
                         == Some("worker response has too many headers")
+                    && event.contains_key("request_id")
             })
     );
     assert!(
@@ -997,7 +985,7 @@ async fn a_response_with_too_many_headers_is_refused_and_logged() {
     assert_eq!(worker(), pid);
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -1063,7 +1051,7 @@ async fn ordinary_response_waits_for_response_end_and_enforces_host_buffer_limit
     assert!(follow_up.ends_with("ordinary"));
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -1101,7 +1089,7 @@ async fn ordinary_response_lease_releases_at_exact_body_boundary_after_drain() {
     assert!(second.ends_with("ordinary"));
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -1176,7 +1164,7 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     signal_marker(&marker, "ordinary_done");
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -1230,7 +1218,7 @@ async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -1421,7 +1409,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -1437,7 +1425,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
     let runtime = Arc::new(
         start_runtime(
             config(1, 1, Duration::from_secs(5)),
-            vec![command_mode("blocked-replacement-ready", &marker).function_tracing(true)],
+            vec![smoke_worker("blocked-replacement-ready", &marker).function_tracing(true)],
             TestInit {
                 application: "http",
             },
@@ -1489,7 +1477,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -1558,8 +1546,8 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
         start_runtime(
             config(2, 2, Duration::from_secs(5)),
             vec![
-                command_mode("no-read-once-hold", &marker).function_tracing(true),
-                command_mode("hold-request", &marker).function_tracing(true),
+                smoke_worker("no-read-once-hold", &marker).function_tracing(true),
+                smoke_worker("hold-request", &marker).function_tracing(true),
             ],
             TestInit {
                 application: "http",
@@ -1652,7 +1640,7 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(identities.len(), 2);
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     tokio::time::timeout(
         Duration::from_secs(10),
         runtime.shutdown(ShutdownRequest::forced(Some("test".to_string()))),
@@ -1671,7 +1659,7 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
     let runtime = Arc::new(
         start_runtime(
             config(1, 1, Duration::from_secs(10)),
-            vec![command_mode("hold-response-no-read", &marker).function_tracing(true)],
+            vec![smoke_worker("hold-response-no-read", &marker).function_tracing(true)],
             TestInit {
                 application: "http",
             },
@@ -1754,7 +1742,7 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     tokio::time::timeout(
         Duration::from_secs(10),
         runtime.shutdown(ShutdownRequest::forced(Some("test".to_string()))),
@@ -1774,8 +1762,8 @@ async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests()
         start_runtime(
             config(2, 2, Duration::from_secs(10)),
             vec![
-                command_mode("hold-request", &marker).function_tracing(true),
-                command_mode("hold-request", &marker).function_tracing(true),
+                smoke_worker("hold-request", &marker).function_tracing(true),
+                smoke_worker("hold-request", &marker).function_tracing(true),
             ],
             TestInit {
                 application: "http",
@@ -1865,7 +1853,7 @@ async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests()
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -1881,7 +1869,7 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
     let runtime = Arc::new(
         start_runtime(
             config(1, 1, Duration::from_secs(5)),
-            vec![command_mode("unarmed-trace", &marker)],
+            vec![smoke_worker("unarmed-trace", &marker)],
             TestInit {
                 application: "http",
             },
@@ -1933,7 +1921,7 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -1951,7 +1939,7 @@ async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
         let runtime = Arc::new(
             start_runtime(
                 config(1, 1, Duration::from_secs(5)),
-                vec![command_mode(mode, &marker)],
+                vec![smoke_worker(mode, &marker)],
                 TestInit {
                     application: "http",
                 },
@@ -2002,7 +1990,7 @@ async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
         .expect("replacement after stale refusal");
 
         shutdown.send(()).expect("server shutdown");
-        task.await.expect("server task").expect("server");
+        task.await.expect("server task");
         runtime
             .shutdown(ShutdownRequest::forced(Some("test".to_string())))
             .await
@@ -2057,7 +2045,7 @@ async fn detached_projection_failures_are_observable_and_recoverable() {
     assert!(status.contains("\"background_failures\":2"));
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2121,7 +2109,7 @@ async fn a_script_goes_on_when_its_client_leaves_the_download() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2188,7 +2176,7 @@ async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done()
     }
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2241,7 +2229,7 @@ async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2297,7 +2285,7 @@ async fn a_head_request_is_answered_by_the_headers() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2393,7 +2381,7 @@ async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2464,7 +2452,7 @@ async fn host_request_runtime(
     let marker = temp.path().join("pids");
     let runtime = start_runtime(
         config,
-        vec![command_mode("host-request", &marker)],
+        vec![smoke_worker("host-request", &marker)],
         TestInit {
             application: "http",
         },
@@ -2640,7 +2628,7 @@ async fn slow_sse_reader_backpressures_the_worker_pipe() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2653,7 +2641,7 @@ async fn request_frame_server(
 ) -> (
     std::net::SocketAddr,
     oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    tokio::task::JoinHandle<()>,
 ) {
     let router = host_router(
         runtime,
@@ -2737,7 +2725,7 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2794,7 +2782,7 @@ async fn a_trusted_proxys_headers_name_the_client() {
         }
 
         shutdown.send(()).expect("server shutdown");
-        task.await.expect("server task").expect("server");
+        task.await.expect("server task");
         runtime
             .shutdown(ShutdownRequest::forced(Some("test".to_string())))
             .await
@@ -2875,7 +2863,7 @@ async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2969,7 +2957,7 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     assert_eq!(final_status.workers()[0].request_count, 1);
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2984,8 +2972,8 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
         start_runtime(
             config(2, 2, Duration::from_secs(10)),
             vec![
-                command_mode("hold-request", &marker),
-                command_mode("hold-request", &marker),
+                smoke_worker("hold-request", &marker),
+                smoke_worker("hold-request", &marker),
             ],
             TestInit {
                 application: "http",
@@ -3039,7 +3027,7 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -3081,7 +3069,7 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
     assert!(php_response.starts_with("HTTP/1.1 200"));
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -3162,7 +3150,7 @@ async fn a_custom_status_body_is_served_and_still_observed() {
     let response = request(address, &format!("{prefix}/_host/status")).await;
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -3308,7 +3296,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     }
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
 }
 
 #[tokio::test]
@@ -3349,7 +3337,7 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     assert_has_date(&crash);
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -3403,7 +3391,7 @@ async fn a_worker_ended_by_the_php_hard_memory_limit_is_named_and_replaced() {
     assert!(request(address, "/").await.starts_with("HTTP/1.1 200"));
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -3518,7 +3506,7 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     let runtime = Arc::new(
         start_runtime(
             config(1, 1, Duration::from_secs(1)),
-            vec![command_mode("hang-replacement", &marker)],
+            vec![smoke_worker("hang-replacement", &marker)],
             TestInit {
                 application: "http",
             },
@@ -3545,7 +3533,7 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     assert!(unavailable.starts_with("HTTP/1.1 503"));
     assert!(unavailable.ends_with("dynamic response unavailable\n"));
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -3642,7 +3630,7 @@ async fn a_held_stream_frees_its_worker_and_carries_published_events() {
     wait_for_held(runtime.as_ref(), 0).await;
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -3726,7 +3714,7 @@ async fn a_server_without_held_streams_warns_once_about_a_grant() {
         (held_shutdown, held_task),
     ] {
         shutdown.send(()).expect("server shutdown");
-        task.await.expect("server task").expect("server");
+        task.await.expect("server task");
     }
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
@@ -3782,7 +3770,7 @@ async fn a_head_after_shutdown_is_requested_holds_nothing() {
     );
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime.control().wait_stopped().await.expect("drained");
 }
 
@@ -3977,7 +3965,7 @@ async fn every_response_leaves_its_connection_ready_for_the_next_request() {
     }
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -4098,7 +4086,7 @@ async fn every_request_body_leaves_its_connection_ready_for_the_next_request() {
     .await;
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -4149,7 +4137,7 @@ async fn an_expected_body_nothing_reads_is_refused_unsent() {
     }
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -4229,7 +4217,7 @@ async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
     .unwrap_or_else(|_| panic!("the script did not end: {:?}", states()));
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -4348,7 +4336,7 @@ async fn uploads_share_a_byte_budget() {
     .await;
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -4467,7 +4455,7 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
     drop(client);
     connection.abort();
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -4518,7 +4506,7 @@ async fn unfinished_uploads_leave_the_queue_and_the_request_timeout_alone() {
     }
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -4576,7 +4564,7 @@ async fn a_scripts_connection_headers_are_not_sent() {
     keep_alive_request(&mut stream, "/follow-up").await;
 
     shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
+    task.await.expect("server task");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -4832,9 +4820,9 @@ async fn a_stalled_http2_connection_is_closed() {
         .expect("server shutdown");
 }
 
-/// One HTTP/2 stream stalled on its own flow-control window leaves the
-/// connection's transport writing for the other streams, so the connection
-/// stays open past the timeout.
+/// One HTTP/2 stream stalled on its own flow-control window leaves its
+/// connection open past the timeout while the client takes the answers to its
+/// other requests.
 #[tokio::test]
 async fn an_isolated_http2_stream_stall_is_not_closed() {
     let events = access_events();
@@ -4871,7 +4859,7 @@ async fn an_isolated_http2_stream_stall_is_not_closed() {
     assert_eq!(stalled.status(), axum::http::StatusCode::OK);
     wait_for_server_held(&server, 1).await;
     flood(&server, "isolated", 16);
-    for _ in 0..3 {
+    for _ in 0..8 {
         let (response, _) = client
             .send_request(
                 axum::http::Request::get("http://localhost/follow-up")
@@ -4889,7 +4877,7 @@ async fn an_isolated_http2_stream_stall_is_not_closed() {
                 .release_capacity(chunk.len())
                 .expect("release capacity");
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     assert_eq!(write_timeouts(&events, peer), 0);

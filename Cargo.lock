@@ -2027,6 +2027,8 @@ dependencies = [
  "http-body-util",
  "http-range",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "libc",
  "mime_guess",
  "nix 0.31.3",

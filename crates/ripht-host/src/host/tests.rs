@@ -10,8 +10,8 @@ use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    AdmissionCapacity, HostControl, HostRuntime, PhpResponseEvent, RuntimeAdapter, Work,
-    reserve_admission,
+    AdmissionCapacity, Drain, HostControl, HostRuntime, MaintenanceWake, PhpResponseEvent,
+    RuntimeAdapter, Work, reserve_admission,
 };
 use crate::host_call::HostCalls;
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
@@ -104,9 +104,11 @@ fn unavailable_worker_reduces_capacity_before_released_permits_can_be_reused() {
 #[test]
 fn request_deadline_overflow_releases_admission_permit() {
     let capacity = AdmissionCapacity::new(1);
+    let drain = Drain::new(MaintenanceWake::channel().0);
+    let arrival = drain.arrive().expect("arrival");
 
     assert!(matches!(
-        reserve_admission(&capacity, Duration::MAX),
+        reserve_admission(arrival, &capacity, Duration::MAX),
         Err(RuntimeError::DeadlineOverflow(crate::TimeoutPhase::Request))
     ));
     assert!(capacity.try_acquire().is_ok());
@@ -168,7 +170,7 @@ fn a_stopped_listener_finds_its_stop_reason_delivered() {
 #[test]
 fn only_a_client_that_leaves_early_wakes_the_supervisor() {
     for left_early in [true, false] {
-        let (maintenance, mut wakes) = super::MaintenanceWake::channel();
+        let (maintenance, mut wakes) = MaintenanceWake::channel();
         let (sender, receiver) = mpsc::channel(1);
         let frames = super::ResponseFrames {
             receiver,
@@ -206,7 +208,8 @@ async fn canceled_shutdown_caller_cannot_cancel_delivery() {
         status,
         facts,
         listener_stop: Arc::new(std::sync::Mutex::new(None)),
-        streams: crate::stream::StreamHub::new(super::MaintenanceWake::channel().0),
+        streams: crate::stream::StreamHub::new(MaintenanceWake::channel().0),
+        drain: Drain::new(MaintenanceWake::channel().0),
     };
     let (listener_stop, listener_stopped) = tokio::sync::oneshot::channel();
     let (supervisor_stop, supervisor_stopped) = tokio::sync::oneshot::channel();
@@ -262,7 +265,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     )));
     let (status_tx, status) = watch::channel(initial_status.clone());
     let (admission, mut admission_rx) = mpsc::unbounded_channel();
-    let (maintenance, _maintenance_rx) = super::MaintenanceWake::channel();
+    let (maintenance, _maintenance_rx) = MaintenanceWake::channel();
     let background_failures = super::BackgroundFailures::new(maintenance.clone());
     let (control, _control_rx) = mpsc::channel(1);
     let facts = fact_channel(NonZeroUsize::MIN)
@@ -284,7 +287,8 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         status,
         facts,
         listener_stop: Arc::new(std::sync::Mutex::new(None)),
-        streams: crate::stream::StreamHub::new(super::MaintenanceWake::channel().0),
+        streams: crate::stream::StreamHub::new(MaintenanceWake::channel().0),
+        drain: Drain::new(MaintenanceWake::channel().0),
     };
     let host_port = server_control.host_request_port(Duration::from_secs(1), HostCalls::default());
     let runtime = HostRuntime {

@@ -599,16 +599,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        if path == "/response-abort" {
+        let aborts = match path {
+            "/response-abort" => Some(WorkerAbortReason::SinkFailure),
+            "/deadline-abort" | "/deadline-abort-after-head" => {
+                Some(WorkerAbortReason::DeadlineExceeded)
+            }
+            "/host-abort" => Some(WorkerAbortReason::HostAbort),
+            _ => None,
+        };
+
+        if let Some(reason) = aborts {
             let mut report = WorkerExecutionReport::success(500);
             report.aborted = true;
-            report.abort_reason = Some(WorkerAbortReason::SinkFailure);
+            report.abort_reason = Some(reason);
+
+            if path == "/deadline-abort-after-head" {
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::Head {
+                        request_id,
+                        identity,
+                        status: 200,
+                        headers: vec![("content-type".to_string(), b"text/plain".to_vec())],
+                    },
+                )?;
+            }
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::ResponseAbort {
                     request_id,
                     identity,
-                    reason: WorkerAbortReason::SinkFailure,
+                    reason,
                 },
             )?;
             write_frame(
