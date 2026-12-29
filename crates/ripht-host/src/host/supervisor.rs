@@ -1278,7 +1278,10 @@ where
             self.handle_slot_event(event).await;
         } else {
             self.event_open = false;
-            self.force_shutdown();
+            // A stop closes them itself, and keeps its reason and deadlines.
+            if self.shutdown_started.is_none() {
+                self.force_shutdown();
+            }
         }
     }
 

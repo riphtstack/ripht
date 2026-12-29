@@ -871,6 +871,7 @@ fn drain() -> ShutdownRequest {
     ShutdownRequest::graceful()
         .drain(Duration::from_secs(20))
         .deadline(Duration::from_secs(20))
+        .reason("test")
         .build()
         .expect("shutdown request")
 }
@@ -944,7 +945,12 @@ async fn a_graceful_stop_answers_every_request_that_began() {
     let rest = until_closed(&mut download).await;
 
     assert!(rest.len() as u64 > LARGE - 8192, "got {} bytes", rest.len());
-    stopping.await.expect("task").expect("shutdown");
+
+    let stopped = stopping.await.expect("task").expect("shutdown").snapshot;
+
+    assert_eq!(stopped.reason.as_deref(), Some("test"));
+    assert_eq!(stopped.soft_deadline, Some(Duration::from_secs(20)));
+    assert_eq!(stopped.hard_deadline, Some(Duration::from_secs(20)));
     assert_eq!(
         records(facts),
         [
@@ -1205,10 +1211,13 @@ async fn a_second_stop_ends_everything_at_once() {
     let started = Instant::now();
 
     control
-        .request_shutdown(ShutdownRequest::forced(None))
+        .request_shutdown(ShutdownRequest::forced(Some("second".to_string())))
         .await
         .expect("second stop");
-    stopping.await.expect("task").expect("shutdown");
+
+    let stopped = stopping.await.expect("task").expect("shutdown").snapshot;
+
+    assert_eq!(stopped.reason.as_deref(), Some("second"));
     assert!(started.elapsed() < LATE, "{:?}", started.elapsed());
     assert_eq!(
         records(facts),
