@@ -726,7 +726,7 @@ impl AppServer {
                 server.router_transform = self.router_transform;
                 server.app_server = true;
                 server.php_ini = php_ini;
-                server = server.function_tracing(true);
+                server = server.function_tracing(trace_patterns.is_some());
                 if let Some(selection) = trace_patterns {
                     server = server.trace_patterns(selection);
                 }
