@@ -38,7 +38,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 {{#each used_by}}
-  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} {{{crate.repository}}}{{/if}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} {{{crate.repository}}}{{/if}}{{#if (eq crate.name "ripht-composer")}} (copyright notices: composer.txt){{/if}}
 {{/each}}
 
 {{{text}}}
