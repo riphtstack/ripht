@@ -1524,7 +1524,7 @@ impl fmt::Display for ProtocolError {
             }
             Self::UnexpectedBytes { length } => write!(
                 formatter,
-                "worker frame has {length} bytes after its JSON, and its kind takes none"
+                "worker frame has {length} unexpected trailing bytes"
             ),
             Self::Version { expected, actual } => {
                 write!(
@@ -2779,7 +2779,7 @@ mod tests {
                 size,
                 3,
                 &[&flush[..], b"abc"].concat(),
-                "3 bytes after its JSON",
+                "3 unexpected trailing bytes",
             ),
         ];
 
