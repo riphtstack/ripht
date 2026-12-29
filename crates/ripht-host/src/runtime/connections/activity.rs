@@ -361,6 +361,8 @@ impl HttpBody for AnswerBody {
 mod tests {
     use super::*;
 
+    use http_body_util::BodyExt;
+
     use Open::{Answer, Answered, EventStream, Tunnel, Unread};
 
     const HTTP1: Version = Version::HTTP_11;
@@ -651,5 +653,24 @@ mod tests {
         };
 
         assert_eq!(ends, 20.0 + 1.0);
+    }
+
+    /// In one piece, its request would end before the client has taken any of it.
+    #[tokio::test]
+    async fn http2_gets_a_large_frame_in_pieces() {
+        for (version, sizes) in [(HTTP2, vec![PIECE, PIECE, 1]), (HTTP1, vec![2 * PIECE + 1])] {
+            let activity = Arc::new(Activity::new());
+            let open = OpenRequest::begin(&activity, version);
+            let mut answer = AnswerBody::new(Body::from(vec![0; 2 * PIECE + 1]), open);
+            let mut taken = Vec::new();
+
+            while !answer.is_end_stream() {
+                let frame = answer.frame().await.expect("a frame").expect("data");
+
+                taken.push(frame.into_data().expect("data").len());
+            }
+
+            assert_eq!(taken, sizes, "{version:?}");
+        }
     }
 }
