@@ -32,7 +32,7 @@ use ripht::advanced::build::PHP_SECURITY_FLOOR;
 use ripht::execution::PHP_VERSION;
 use ripht_php_protocol::{
     WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerInit, WorkerStartupFailed,
-    read_frame, write_frame,
+    read_versioned_frame, write_versioned_frame,
 };
 use serde_json::Value;
 
@@ -1889,7 +1889,7 @@ fn a_worker_refuses_a_build_recording_another_php() {
     let mut worker = command.spawn().expect("the worker starts");
     let mut stdin = worker.stdin.take().expect("stdin pipe");
 
-    write_frame(
+    write_versioned_frame(
         &mut stdin,
         &WorkerInit::new(
             0,
@@ -1912,7 +1912,7 @@ fn a_worker_refuses_a_build_recording_another_php() {
         "stderr:\n{stderr}"
     );
 
-    let failed: WorkerStartupFailed = read_frame(&mut output.stdout.as_slice())
+    let failed: WorkerStartupFailed = read_versioned_frame(&mut output.stdout.as_slice())
         .expect("a startup failure, not a ready frame")
         .expect("one frame");
 

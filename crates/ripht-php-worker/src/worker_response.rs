@@ -21,11 +21,10 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, TraceTypeSet, TraceValueKind,
-    WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity,
-    WorkerMessageLevel, WorkerResponseFrame, WorkerTraceNode, encode_frame_with_limit,
-    ensure_worker_body_frame_size_with_limit, is_event_stream,
-    worker_body_frame_chunk_capacity_with_limit, write_frame,
+    DEFAULT_FRAME_LIMIT, FrameBytes, ProtocolError, TraceFunctionTypes, TraceTypeSet,
+    TraceValueKind, WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport,
+    WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame, WorkerTraceNode, encode_frame_start,
+    is_event_stream, write_frame,
 };
 use ripht_php_sapi::{
     AbortReason, ExecutionMessage, ExecutionReport, ResponseHeader, ResponseSink, SinkResult,
@@ -39,8 +38,8 @@ use crate::host_port::{HostFrameWrite, HostFrameWriter, HostWriter};
 /// Default maximum byte size buffered for an ordinary (non-streaming) response.
 pub use ripht_php_protocol::DEFAULT_RESPONSE_BUFFER_LIMIT;
 
-/// The most body bytes one frame carries. Decoding a frame takes the host many
-/// times its size in memory.
+/// The most body bytes one frame has. The host passes a frame on once it has all
+/// of it, so a long response goes out in pieces.
 const BODY_FRAME_BYTES: usize = 64 * 1024;
 
 struct ResponseHead {
@@ -81,8 +80,8 @@ struct Shared<W> {
     request_id: u64,
     identity: WorkerIdentity,
     buffer_limit: usize,
-    frame_limit: usize,
-    writer: Mutex<W>,
+    /// Locked for a whole frame, also by writers outside this session.
+    writer: Arc<Mutex<W>>,
     state: Mutex<ResponseState>,
 }
 
@@ -111,29 +110,26 @@ where
         identity: WorkerIdentity,
         buffer_limit: usize,
     ) -> Self {
-        Self::with_limits(
-            writer,
+        Self::with_shared_writer(
+            Arc::new(Mutex::new(writer)),
             request_id,
             identity,
             buffer_limit,
-            DEFAULT_FRAME_LIMIT,
         )
     }
 
-    fn with_limits(
-        writer: W,
+    pub(crate) fn with_shared_writer(
+        writer: Arc<Mutex<W>>,
         request_id: u64,
         identity: WorkerIdentity,
         buffer_limit: usize,
-        frame_limit: usize,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 request_id,
                 identity,
                 buffer_limit,
-                frame_limit,
-                writer: Mutex::new(writer),
+                writer,
                 state: Mutex::new(ResponseState::default()),
             }),
             sink_available: true,
@@ -272,16 +268,7 @@ where
         limit: usize,
         still_active: &dyn Fn() -> bool,
     ) -> Result<HostFrameWrite, WorkerResponseError> {
-        let body = encode_frame_with_limit(frame, limit)?;
-
-        // One buffer, written under the writer lock, keeps the frame whole and
-        // out of the middle of a response frame.
-        let mut frame = Vec::with_capacity(body.len() + 4);
-
-        // The body is at most a host frame limit, far below `u32::MAX`.
-        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        frame.extend_from_slice(&body);
-
+        let start = encode_frame_start(frame, frame.bytes().len(), limit)?;
         let mut writer = lock(&self.writer)?;
 
         if !still_active() {
@@ -295,7 +282,7 @@ where
         // A failed write may have left part of the frame on the transport, so
         // the session is poisoned the way a failed response write poisons it:
         // the sink stops writing and completion reports the failure.
-        if let Err(error) = writer.write_all(&frame).and_then(|()| writer.flush()) {
+        if let Err(error) = write_parts(&mut *writer, &start, frame.bytes()) {
             record_failure(
                 self,
                 WorkerResponseError::Io(io::Error::new(error.kind(), error.to_string())),
@@ -352,24 +339,13 @@ where
         }
     }
 
-    fn emit_body(&self, mut bytes: &[u8]) -> SinkResult {
-        while !bytes.is_empty() {
-            let length = match body_chunk_length(&self.shared, bytes) {
-                Ok(length) => length,
-                Err(error) => {
-                    record_failure(&self.shared, error);
-                    return SinkResult::Abort;
-                }
-            };
-            let result = self.emit(&WorkerResponseFrame::Body {
-                request_id: self.shared.request_id,
-                identity: self.shared.identity,
-                bytes: bytes[..length].to_vec(),
-            });
-            if result != SinkResult::Continue {
-                return result;
+    fn emit_body(&self, bytes: &[u8]) -> SinkResult {
+        for chunk in bytes.chunks(BODY_FRAME_BYTES) {
+            if let Err(error) = emit_chunk(&self.shared, chunk) {
+                record_failure(&self.shared, error);
+
+                return SinkResult::Abort;
             }
-            bytes = &bytes[length..];
         }
 
         SinkResult::Continue
@@ -617,21 +593,30 @@ where
     write_frame(&mut *writer, frame).map_err(WorkerResponseError::Protocol)
 }
 
-fn body_chunk_length<W>(shared: &Shared<W>, bytes: &[u8]) -> Result<usize, WorkerResponseError> {
-    let capacity = worker_body_frame_chunk_capacity_with_limit(
-        shared.request_id,
-        shared.identity,
-        shared.frame_limit,
+/// Writes one `Body` frame from where PHP's output is.
+fn emit_chunk<W>(shared: &Shared<W>, chunk: &[u8]) -> Result<(), WorkerResponseError>
+where
+    W: Write,
+{
+    let start = encode_frame_start(
+        &WorkerResponseFrame::Body {
+            request_id: shared.request_id,
+            identity: shared.identity,
+            bytes: Vec::new(),
+        },
+        chunk.len(),
+        DEFAULT_FRAME_LIMIT,
     )?;
-    let length = bytes.len().min(capacity).min(BODY_FRAME_BYTES);
-    ensure_worker_body_frame_size_with_limit(
-        shared.request_id,
-        shared.identity,
-        &bytes[..length],
-        shared.frame_limit,
-    )?;
+    let mut writer = lock(&shared.writer)?;
 
-    Ok(length)
+    write_parts(&mut *writer, &start, chunk)
+        .map_err(|error| WorkerResponseError::Protocol(ProtocolError::Io(error)))
+}
+
+fn write_parts(writer: &mut impl Write, start: &[u8], bytes: &[u8]) -> io::Result<()> {
+    writer.write_all(start)?;
+    writer.write_all(bytes)?;
+    writer.flush()
 }
 
 fn record_failure<W>(shared: &Shared<W>, error: WorkerResponseError) {
@@ -819,6 +804,7 @@ pub enum WorkerResponseError {
 mod tests {
     use std::io::{self, Cursor};
     use std::num::{NonZeroU32, NonZeroU64};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use ripht_php_protocol::{
@@ -1128,118 +1114,37 @@ mod tests {
     }
 
     #[test]
-    fn worst_case_bytes_split_without_exceeding_raw_or_encoded_limits() {
-        for streaming in [false, true] {
+    fn a_large_answer_leaves_in_small_frames_with_every_byte() {
+        for content_type in ["application/octet-stream", "text/event-stream"] {
             let writer = SharedWriter::default();
-            let mut session =
-                WorkerResponseSession::with_limits(writer.clone(), 7, identity(), 64, 160);
+            let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
             let mut sink = session.take_sink().expect("response sink");
-            let content_type = if streaming {
-                "text/event-stream"
-            } else {
-                "application/octet-stream"
-            };
             let headers = [ResponseHeader::new("content-type", content_type)];
-            let body = vec![u8::MAX; 64];
+            let body = (0..=u8::MAX)
+                .cycle()
+                .take(1024 * 1024 + 1)
+                .collect::<Vec<_>>();
 
             assert_eq!(sink.send_headers(200, &headers), SinkResult::Continue);
-            assert_eq!(sink.write(&body[..31]), SinkResult::Continue);
-            assert_eq!(sink.write(&body[31..]), SinkResult::Continue);
-            let overflow = sink.write(&[u8::MAX]);
-            if streaming {
-                assert_eq!(overflow, SinkResult::Continue);
-                assert_eq!(sink.finish(), SinkResult::Continue);
-            } else {
-                assert_eq!(overflow, SinkResult::Abort);
-                sink.abort(AbortReason::SinkFailure);
-            }
+            assert_eq!(sink.write(&body), SinkResult::Continue);
+            assert_eq!(sink.finish(), SinkResult::Continue);
 
-            let frames = writer.frames();
-            let chunks = frames
-                .iter()
+            let chunks = writer
+                .frames()
+                .into_iter()
                 .filter_map(|frame| match frame {
                     WorkerResponseFrame::Body { bytes, .. } => Some(bytes),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            if streaming {
-                assert!(chunks.len() > 2);
-                let mut expected = body.clone();
-                expected.push(u8::MAX);
-                let actual = chunks
-                    .iter()
-                    .flat_map(|chunk| chunk.iter().copied())
-                    .collect::<Vec<_>>();
-                assert_eq!(actual, expected);
-            } else {
-                assert!(chunks.is_empty(), "ordinary body escaped before finish");
-            }
-            for chunk in chunks {
-                ensure_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
-                    .expect("bounded body frame");
-            }
+            let lengths = chunks.iter().map(Vec::len).collect::<Vec<_>>();
+
+            assert!(chunks.concat() == body, "{content_type}: {lengths:?}");
+            assert!(
+                lengths.iter().all(|length| *length <= 64 * 1024),
+                "{content_type}: {lengths:?}"
+            );
         }
-    }
-
-    #[test]
-    fn ordinary_finish_splits_worst_case_bytes_after_semantic_buffering() {
-        let writer = SharedWriter::default();
-        let mut session =
-            WorkerResponseSession::with_limits(writer.clone(), 7, identity(), 64, 160);
-        let mut sink = session.take_sink().expect("response sink");
-        let body = vec![u8::MAX; 64];
-
-        assert_eq!(sink.write(&body), SinkResult::Continue);
-        assert!(writer.frames().is_empty());
-        assert_eq!(sink.finish(), SinkResult::Continue);
-
-        let frames = writer.frames();
-        let chunks = frames
-            .iter()
-            .filter_map(|frame| match frame {
-                WorkerResponseFrame::Body { bytes, .. } => Some(bytes),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert!(chunks.len() > 1);
-        let actual = chunks
-            .iter()
-            .flat_map(|chunk| chunk.iter().copied())
-            .collect::<Vec<_>>();
-        assert_eq!(actual, body);
-        for chunk in chunks {
-            ensure_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
-                .expect("bounded body frame");
-        }
-        assert!(matches!(
-            frames.last(),
-            Some(WorkerResponseFrame::ResponseEnd { .. })
-        ));
-    }
-
-    #[test]
-    fn a_large_answer_leaves_in_small_frames() {
-        let writer = SharedWriter::default();
-        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
-        let mut sink = session.take_sink().expect("response sink");
-        let body = vec![b'x'; 1024 * 1024 + 1];
-
-        assert_eq!(sink.write(&body), SinkResult::Continue);
-        assert_eq!(sink.finish(), SinkResult::Continue);
-
-        let lengths = writer
-            .frames()
-            .iter()
-            .filter_map(|frame| match frame {
-                WorkerResponseFrame::Body { bytes, .. } => Some(bytes.len()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(lengths.iter().sum::<usize>(), body.len());
-        assert!(
-            lengths.iter().all(|length| *length <= 64 * 1024),
-            "{lengths:?}"
-        );
     }
 
     #[test]
@@ -1266,7 +1171,8 @@ mod tests {
     #[test]
     fn event_stream_is_not_capped_by_the_ordinary_buffer_limit() {
         let writer = SharedWriter::default();
-        let mut session = WorkerResponseSession::with_limits(writer.clone(), 7, identity(), 4, 160);
+        let mut session =
+            WorkerResponseSession::with_buffer_limit(writer.clone(), 7, identity(), 4);
         let mut sink = session.take_sink().expect("response sink");
         let headers = [ResponseHeader::new("content-type", "text/event-stream")];
 
@@ -1317,8 +1223,7 @@ mod tests {
         assert!(length < DEFAULT_FRAME_LIMIT);
     }
 
-    /// Records the size of every `write` call, so a test can tell one buffer
-    /// from a prefix followed by a body.
+    /// Records every `write` call, so a test can tell how a frame was written.
     #[derive(Clone, Default)]
     struct ChunkRecorder {
         chunks: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -1372,9 +1277,10 @@ mod tests {
         }
     }
 
-    /// The largest host call leaves in one write and arrives whole.
+    /// The largest host call fits its frame, and its payload is written from
+    /// where it is.
     #[test]
-    fn a_one_mebibyte_host_call_is_one_write_within_its_frame_limit() {
+    fn a_one_mebibyte_host_call_leaves_its_payload_in_one_write() {
         let recorder = ChunkRecorder::default();
         let session = WorkerResponseSession::new(recorder.clone(), 7, identity());
         let payload = vec![u8::MAX; HOST_CALL_PAYLOAD_LIMIT];
@@ -1393,7 +1299,7 @@ mod tests {
             .expect("write host call");
 
         assert!(matches!(written, HostFrameWrite::Written));
-        assert_eq!(recorder.chunks().len(), 1);
+        assert!(matches!(recorder.chunks().as_slice(), [_, bytes] if *bytes == payload));
         assert!(matches!(
             recorder.frames().as_slice(),
             [WorkerResponseFrame::HostCall { payload: decoded, .. }] if *decoded == payload
@@ -1418,7 +1324,7 @@ mod tests {
         assert_eq!(
             recorder.chunks().len(),
             1,
-            "the prefix and the body leave in one write"
+            "the lengths and the JSON leave in one write"
         );
         assert!(matches!(
             recorder.frames().as_slice(),
@@ -1547,10 +1453,114 @@ mod tests {
         }
     }
 
-    /// One thread writes response frames the way the sink does (three writes
-    /// under the writer lock) while another writes host requests. Every frame
-    /// must survive intact, each side in its own order, and every host request
-    /// must have left in a single write.
+    /// A writer that takes every frame but a body.
+    struct NoBodies;
+
+    impl Write for NoBodies {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let kind = br#""kind":"body""#;
+            if bytes.windows(kind.len()).any(|part| part == kind) {
+                return Err(io::Error::other("injected body failure"));
+            }
+
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_written_stops_the_response() {
+        for content_type in ["text/plain", "text/event-stream"] {
+            let mut session = WorkerResponseSession::new(NoBodies, 7, identity());
+            let mut sink = session.take_sink().expect("response sink");
+
+            assert_eq!(
+                sink.send_headers(200, &[ResponseHeader::new("content-type", content_type)]),
+                SinkResult::Continue
+            );
+            let mut result = sink.write(b"body");
+            if result == SinkResult::Continue {
+                result = sink.finish();
+            }
+
+            assert_eq!(result, SinkResult::Abort, "{content_type}");
+            assert!(
+                matches!(
+                    lock(&session.shared.state).expect("response state").failure,
+                    Some(WorkerResponseError::Protocol(ProtocolError::Io(_)))
+                ),
+                "{content_type}: the failure is recorded"
+            );
+        }
+    }
+
+    /// Counts the frames, each of which ends with a flush.
+    #[derive(Default)]
+    struct FrameWriter {
+        is_in_frame: bool,
+        frames: u32,
+    }
+
+    impl Write for FrameWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.is_in_frame = true;
+
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.is_in_frame = false;
+            self.frames += 1;
+
+            Ok(())
+        }
+    }
+
+    /// The watcher has had the writer after every pair of frames, so it is
+    /// there for the next one.
+    #[test]
+    fn the_writer_stays_locked_until_the_frame_is_whole() {
+        const PAIRS: u32 = 1_000;
+
+        let session = WorkerResponseSession::new(FrameWriter::default(), 7, identity());
+        let shared = &session.shared;
+        let seen_frames = AtomicU32::new(0);
+
+        let split_frames = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut split_frames = 0;
+                while seen_frames.load(Ordering::Relaxed) < 2 * PAIRS {
+                    if let Ok(writer) = shared.writer.try_lock() {
+                        split_frames += u32::from(writer.is_in_frame);
+                        seen_frames.store(writer.frames, Ordering::Relaxed);
+                    }
+                }
+
+                split_frames
+            });
+
+            for pair in 1..=PAIRS {
+                let request = host_request(7, identity(), pair.into(), HostRequestKind::Status);
+                emit_chunk(shared, b"payload").expect("response frame");
+                shared
+                    .write_host_frame(&request, HOST_REQUEST_FRAME_LIMIT, &active)
+                    .expect("host request");
+                while seen_frames.load(Ordering::Relaxed) < 2 * pair {
+                    std::thread::yield_now();
+                }
+            }
+
+            watcher.join().expect("watcher")
+        });
+
+        assert_eq!(split_frames, 0);
+    }
+
+    /// One thread writes response frames while another writes host requests.
+    /// Every frame arrives whole, each side in its own order.
     #[test]
     fn host_requests_and_response_frames_do_not_interleave_under_contention() {
         const FRAMES: usize = 400;
@@ -1566,15 +1576,7 @@ mod tests {
                 start.wait();
 
                 for index in 0..FRAMES {
-                    emit(
-                        &shared,
-                        &WorkerResponseFrame::Body {
-                            request_id: 7,
-                            identity: identity(),
-                            bytes: vec![b'x'; 300 + index % 50],
-                        },
-                    )
-                    .expect("response frame");
+                    emit_chunk(&shared, &vec![b'x'; 300 + index % 50]).expect("response frame");
                 }
             })
         };
@@ -1617,15 +1619,5 @@ mod tests {
 
         assert_eq!(bodies, FRAMES);
         assert_eq!(call_ids, (1..=FRAMES as u64).collect::<Vec<_>>());
-
-        let whole_frames = recorder
-            .chunks()
-            .iter()
-            .filter(|chunk| {
-                chunk.len() > 4 && chunk[..4] == ((chunk.len() - 4) as u32).to_be_bytes()
-            })
-            .count();
-
-        assert_eq!(whole_frames, 2 * FRAMES, "each frame is one write");
     }
 }

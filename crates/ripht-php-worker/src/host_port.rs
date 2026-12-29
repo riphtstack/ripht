@@ -94,7 +94,7 @@ pub(crate) enum HostFrameWrite {
 /// its writer. The trait exists so [`HostPort`] can hold that state without
 /// being generic itself: a native looks the port up by concrete type.
 pub(crate) trait HostFrameWriter: Send + Sync {
-    /// Encodes `frame` within `limit` and writes it as a single buffer under
+    /// Encodes `frame` within `limit` and writes all of it under one hold of
     /// the response writer's lock, unless `still_active` reports the request
     /// over.
     ///
@@ -165,9 +165,9 @@ struct PortInner {
 ///   control frame—no polling loop.
 /// - **One call at a time:** a second concurrent call on the same request is
 ///   rejected immediately with [`HostOutcome::Busy`].
-/// - **Atomic frame writes:** each frame is encoded into one buffer and written
-///   under the response session's lock, so it never splits a PHP response frame
-///   and never arrives after `RequestDone`.
+/// - **Atomic frame writes:** each frame is written whole under the response
+///   session's lock, so it never splits a PHP response frame and never arrives
+///   after `RequestDone`.
 /// - **Matched replies:** each call gets a monotonic id starting at `1`; late
 ///   replies for other call ids, requests, or worker generations are dropped.
 ///
@@ -383,10 +383,10 @@ mod tests {
     use std::thread::{self, JoinHandle};
 
     use ripht_php_protocol::{
-        HostRefusal, WorkerControlAction, WorkerExecutionReport, WorkerInputFrame,
+        FrameBytes, HostRefusal, WorkerControlAction, WorkerExecutionReport, WorkerInputFrame,
         WorkerResponseFrame, read_frame, write_frame,
     };
-    use serde::{Deserialize, Deserializer};
+    use serde::{Deserialize, Deserializer, Serialize};
 
     use super::*;
     use crate::{WorkerInput, WorkerInputError, WorkerResponseSession};
@@ -413,10 +413,33 @@ mod tests {
         }
     }
 
+    /// A request that is one word. Its decoder panics at `boom`, standing in for
+    /// any way the reader thread can die without reaching its own error path.
+    #[derive(Debug, PartialEq, Serialize)]
+    struct Word(String);
+
+    impl Word {
+        fn new(word: &str) -> Self {
+            Self(word.to_string())
+        }
+    }
+
+    impl FrameBytes for Word {}
+
+    impl<'de> Deserialize<'de> for Word {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let word = String::deserialize(deserializer)?;
+
+            assert_ne!(word, "boom", "this payload panics on purpose");
+
+            Ok(Self(word))
+        }
+    }
+
     /// The host side of one worker: what it writes to stdin and what it reads
     /// from the response transport.
     struct Wire {
-        input: WorkerInput<String>,
+        input: WorkerInput<Word>,
         to_worker: UnixStream,
         from_worker: UnixStream,
         response: UnixStream,
@@ -450,7 +473,7 @@ mod tests {
         fn start(&self, request_id: u64, deadline: Option<Duration>) -> Active {
             write_frame(
                 &mut &self.to_worker,
-                &WorkerInputFrame::request(request_id, worker(), deadline, "payload".to_string()),
+                &WorkerInputFrame::request(request_id, worker(), deadline, Word::new("payload")),
             )
             .expect("request frame");
 
@@ -524,7 +547,7 @@ mod tests {
         ) {
             write_frame(
                 &mut &self.to_worker,
-                &WorkerInputFrame::<String>::host_reply(request_id, addressed, call_id, decision),
+                &WorkerInputFrame::<()>::host_reply(request_id, addressed, call_id, decision),
             )
             .expect("reply frame");
         }
@@ -532,7 +555,7 @@ mod tests {
         fn control(&self, request_id: u64, action: WorkerControlAction) {
             write_frame(
                 &mut &self.to_worker,
-                &WorkerInputFrame::<String>::control(request_id, worker(), action),
+                &WorkerInputFrame::<()>::control(request_id, worker(), action),
             )
             .expect("control frame");
         }
@@ -565,7 +588,7 @@ mod tests {
 
         write_frame(
             &mut &wire.to_worker,
-            &WorkerInputFrame::request(11, worker(), None, "payload".to_string()),
+            &WorkerInputFrame::request(11, worker(), None, Word::new("payload")),
         )
         .expect("request frame");
 
@@ -582,7 +605,7 @@ mod tests {
             .with_host_writer(session.host_writer());
         let (payload, _options) = execution.into_payload_and_options();
 
-        assert_eq!(payload, "payload");
+        assert_eq!(payload, Word::new("payload"));
 
         wire.input.complete(11, worker()).expect("complete request");
     }
@@ -786,29 +809,15 @@ mod tests {
         ));
     }
 
-    /// A payload type whose decoder panics, standing in for any way the reader
-    /// thread can die without reaching its own error path.
-    struct Trigger;
-
-    impl<'de> Deserialize<'de> for Trigger {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            let text = String::deserialize(deserializer)?;
-
-            assert_ne!(text, "boom", "this payload panics on purpose");
-
-            Ok(Self)
-        }
-    }
-
     #[test]
     fn a_dead_reader_thread_ends_the_wait_with_shutdown() {
         let (stdin, mut to_worker) = UnixStream::pair().expect("stdin pair");
         let (response, _from_worker) = UnixStream::pair().expect("response pair");
-        let input = WorkerInput::<Trigger>::spawn(stdin, worker()).expect("input reader");
+        let input = WorkerInput::<Word>::spawn(stdin, worker()).expect("input reader");
 
         write_frame(
             &mut to_worker,
-            &WorkerInputFrame::request(11, worker(), None, "quiet".to_string()),
+            &WorkerInputFrame::request(11, worker(), None, Word::new("quiet")),
         )
         .expect("request frame");
 
@@ -823,7 +832,7 @@ mod tests {
 
         write_frame(
             &mut to_worker,
-            &WorkerInputFrame::request(12, worker(), None, "boom".to_string()),
+            &WorkerInputFrame::request(12, worker(), None, Word::new("boom")),
         )
         .expect("panicking frame");
 
@@ -1033,7 +1042,7 @@ mod tests {
     fn call_reply(wire: &Wire, request_id: u64, call_id: u64, result: HostCallResult) {
         write_frame(
             &mut &wire.to_worker,
-            &WorkerInputFrame::<String>::host_call_reply(request_id, worker(), call_id, result),
+            &WorkerInputFrame::<()>::host_call_reply(request_id, worker(), call_id, result),
         )
         .expect("call reply frame");
     }

@@ -9,12 +9,12 @@ use axum::body::Bytes;
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use ripht_host::{
-    DynamicRequest, HostCall, HostCalls, HostFact, HostRouterConfig, MountPrefix, PhpResponseEvent,
-    PoolConfig, ProcessModel, ResolverConfig, RouteMount, RouteMountError, RuntimeAdapter,
-    RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest,
-    TracePatterns, WorkerCommand, WorkerCount, WorkerState,
+    DynamicRequest, FrameBytes, HostCall, HostCalls, HostFact, HostRouterConfig, MountPrefix,
+    PhpResponseEvent, PoolConfig, ProcessModel, ResolverConfig, RouteMount, RouteMountError,
+    RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase,
+    ShutdownRequest, TracePatterns, WorkerCommand, WorkerCount, WorkerState,
 };
-use ripht_php_worker::{HostCallResult, HostDecision};
+use ripht_php_worker::HostDecision;
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
 use tempfile::TempDir;
@@ -30,6 +30,8 @@ struct TestInit {
 struct TestRequest {
     path: String,
 }
+
+impl FrameBytes for TestRequest {}
 
 struct TestAdapter;
 
@@ -609,10 +611,8 @@ async fn a_host_call_survives_a_split_read_and_a_client_close_on_one_worker() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        serde_json::from_str::<HostCallResult>(&body).expect("split result"),
-        HostCallResult::Ok {
-            payload: b"after split".to_vec()
-        }
+        serde_json::from_str::<Vec<u8>>(&body).expect("split result"),
+        b"after split"
     );
 
     let mut stream = tokio::net::TcpStream::connect(address)
@@ -652,10 +652,8 @@ async fn a_host_call_survives_a_split_read_and_a_client_close_on_one_worker() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        serde_json::from_str::<HostCallResult>(&body).expect("echo result"),
-        HostCallResult::Ok {
-            payload: (0..=u8::MAX).rev().collect()
-        }
+        serde_json::from_str::<Vec<u8>>(&body).expect("echo result"),
+        (0..=u8::MAX).rev().collect::<Vec<_>>()
     );
     assert_eq!(
         marker_pids(&marker).len(),

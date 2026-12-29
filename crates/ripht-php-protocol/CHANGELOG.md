@@ -24,13 +24,12 @@
   `PhpRequestFrame::validate` -> `ensure_valid`; `ConnectionMetadata::tls` ->
   `is_tls` (private field and wire JSON key stay `"tls"`).
 - Size-validation helpers renamed:
-  `validate_worker_body_frame_size_with_limit` ->
-  `ensure_worker_body_frame_size_with_limit`,
   `validate_worker_request_size_with_limit` ->
   `ensure_worker_request_size_with_limit`, `validate_host_call_payload` ->
   `ensure_host_call_payload`.
-- Added `decode_versioned_frame`, `read_versioned_frame_with_limit`, and
-  `read_versioned_frame` to check `protocol` before decoding handshake frames.
+- Added `decode_versioned_frame`, `read_versioned_frame` and
+  `write_versioned_frame` for handshake frames; reading checks `protocol`
+  before it decodes the rest.
 - **Breaking:** `WorkerResponseFrame::Head` carries response header values as
   raw bytes (`Vec<(String, Vec<u8>)>`).
 - **Breaking:** `PhpDevelopmentServer::links_leave_root`,
