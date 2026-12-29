@@ -72,7 +72,7 @@ fn reported_path(bytes: &[u8]) -> io::Result<PathBuf> {
 fn reported_path(bytes: &[u8]) -> io::Result<PathBuf> {
     String::from_utf8(bytes.to_vec())
         .map(PathBuf::from)
-        .map_err(|_| io::Error::other("Cargo reported a workspace path that isn't UTF-8"))
+        .map_err(|_| io::Error::other("Cargo reported a workspace path that is not UTF-8"))
 }
 
 /// Points the workspace's Cargo settings at `file`.

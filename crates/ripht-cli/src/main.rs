@@ -253,7 +253,7 @@ struct ServeArgs {
     /// Largest request body, at most 128M (default: 128M).
     #[arg(long, value_name = "SIZE", value_parser = body_size)]
     request_body_limit: Option<NonZeroUsize>,
-    /// Bytes all request bodies share while they arrive; below the limit, it counts as the limit (default: four times the limit).
+    /// Bytes all request bodies share while arriving; if below the limit, the limit is used (default: four times the limit).
     #[arg(long, value_name = "SIZE", value_parser = budget_size, hide_short_help = true)]
     request_body_budget: Option<NonZeroUsize>,
     /// Stop reading a request body that sends nothing for this duration (default: 60s).
@@ -262,7 +262,7 @@ struct ServeArgs {
     /// Largest buffered response, at most 128M (default: 128M).
     #[arg(long, value_name = "SIZE", value_parser = body_size, hide_short_help = true)]
     response_buffer_limit: Option<NonZeroUsize>,
-    /// Bytes all buffered responses share; below the limit, it counts as the limit (default: four times the limit).
+    /// Bytes all buffered responses share; if below the limit, the limit is used (default: four times the limit).
     #[arg(long, value_name = "SIZE", value_parser = budget_size, hide_short_help = true)]
     response_buffer_budget: Option<NonZeroUsize>,
     /// Address or network of a reverse proxy whose forwarded headers are trusted; repeat for more.

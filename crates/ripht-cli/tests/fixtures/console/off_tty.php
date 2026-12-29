@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 /**
  * Opens the console with the shared session config while stdin and stdout are not a terminal, and
- * prints what the handler answered as one JSON document.
+ * prints what the handler returned as one JSON document.
  */
 require __DIR__ . '/duplex.php';
 

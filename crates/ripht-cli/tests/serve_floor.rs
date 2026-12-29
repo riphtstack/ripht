@@ -5,7 +5,7 @@
 //! arguments, and a `ripht_process_run` inside a request re-executes it as a PHP
 //! child. The application is Composer-shaped without Composer: a `composer.json`,
 //! a `composer.lock`, a hand-written `vendor/autoload.php` whose fake
-//! `TestChild\Entry` answers one init frame, and an executable that
+//! `TestChild\Entry` responds to one init frame, and an executable that
 //! stands in for Composer's platform check. The bundle records the PHP release
 //! `ripht` links, except where a test records another to see it refused. The
 //! floor exists on Linux and macOS only.
@@ -64,7 +64,7 @@ const ROUND_TRIP: &str = include_str!("fixtures/children/round_trip.php");
 /// The front controller: `?case=round_trip` runs one child's round trip; `?case=child`
 /// runs [`CHILD_REPORT`]; otherwise it reports a floor handle of its own and,
 /// given `?handle=N`, what writing to a handle id an earlier request held
-/// answered.
+/// returned.
 ///
 /// The shell call stays in its own file: on-access malware scanners classify a
 /// script that gates `shell_exec` on `$_GET` as a web shell and refuse every
@@ -550,7 +550,7 @@ impl Server {
         let (status, body) = self.get(path);
         let text = String::from_utf8_lossy(&body);
 
-        assert_eq!(status, 200, "GET {path} answered {status}: {text}");
+        assert_eq!(status, 200, "GET {path} returned {status}: {text}");
 
         serde_json::from_slice(&body)
             .unwrap_or_else(|error| panic!("GET {path} is not JSON ({error}): {text}"))
@@ -1103,11 +1103,11 @@ fn serve_drains_on_when_its_terminal_closes_after_ctrl_c() {
 /// passes on what a child of its own writes once the test releases it.
 const PAGE_WITH_CHILD: &str = r#"<?php
 $run = ripht_process_run();
-$answer = '';
+$response = '';
 while (($read = ripht_fd_read($run['handle'], 1024))['ok'] && $read['data'] !== '') {
-    $answer .= $read['data'];
+    $response .= $read['data'];
 }
-echo $answer, '|', json_encode(ripht_process_reap($run['pid']));
+echo $response, '|', json_encode(ripht_process_reap($run['pid']));
 "#;
 
 const CHILD_WITH_CHILD: &str = r#"<?php
@@ -1143,7 +1143,7 @@ final class Entry
 "#;
 
 /// Ctrl-C on a terminal, or a SIGTERM to a whole service, reaches the PHP
-/// children of a request as well. The request still gets their whole answer.
+/// children of a request as well. The request still gets their whole response.
 #[test]
 fn serve_drains_a_request_that_waits_for_its_children() {
     let fixture = Fixture::new();
@@ -1183,11 +1183,11 @@ fn serve_drains_a_request_that_waits_for_its_children() {
 }
 
 /// The same signals reach a process that the page or its PHP child forked. While
-/// the one that forked it runs, the request gets its whole answer too.
+/// the one that forked it runs, the request gets its whole response too.
 #[test]
 fn serve_drains_a_request_that_waits_for_a_forked_process() {
-    const ANSWER_FROM_A_FORK: &str = r#"
-        function answer_from_a_fork(): string
+    const RESPONSE_FROM_A_FORK: &str = r#"
+        function response_from_a_fork(): string
         {
             $root = dirname(__DIR__);
             if (($pid = pcntl_fork()) === 0) {
@@ -1197,34 +1197,34 @@ fn serve_drains_a_request_that_waits_for_a_forked_process() {
                     usleep(10000);
                     clearstatcache();
                 }
-                file_put_contents($root . '/answer', 'forked');
+                file_put_contents($root . '/response', 'forked');
                 posix_kill(getmypid(), SIGKILL);
             }
             while (pcntl_waitpid($pid, $status) !== $pid);
 
-            return (string) @file_get_contents($root . '/answer');
+            return (string) @file_get_contents($root . '/response');
         }
         final class ForkingChild
         {
             public static function main(): int
             {
-                ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), answer_from_a_fork());
+                ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), response_from_a_fork());
 
                 return 0;
             }
         }"#;
 
     let fixture = Fixture::new();
-    let [started, release, answer] =
-        ["request-started", "release-request", "answer"].map(|name| fixture.app.join(name));
+    let [started, release, response_file] =
+        ["request-started", "release-request", "response"].map(|name| fixture.app.join(name));
     fs::write(
         fixture.app.join("vendor/autoload.php"),
-        format!("<?php {ANSWER_FROM_A_FORK}"),
+        format!("<?php {RESPONSE_FROM_A_FORK}"),
     )
     .expect("write the child");
 
     for (forker, page) in [
-        ("a page", "echo answer_from_a_fork();"),
+        ("a page", "echo response_from_a_fork();"),
         (
             "a PHP child",
             "$run = ripht_process_run(); ripht_process_reap($run['pid']);
@@ -1256,7 +1256,7 @@ fn serve_drains_a_request_that_waits_for_a_forked_process() {
             exit_within(&mut server.child, EXIT_BOUND).success(),
             "{forker}"
         );
-        for file in [&started, &release, &answer] {
+        for file in [&started, &release, &response_file] {
             fs::remove_file(file).expect("reset the request's files");
         }
     }
@@ -1429,7 +1429,7 @@ fn serve_worker_threads_leave_stop_signals_to_php() {
 
 /// A group SIGTERM reaches the worker as well as the host. While the request
 /// blocks SIGTERM, the signal waits for PHP's thread, so PHP's handler runs
-/// only once the request unblocks it, and the drain still answers the request.
+/// only once the request unblocks it, and the drain still responds to the request.
 #[test]
 fn serve_holds_a_sigterm_the_request_blocks_through_a_drain() {
     let fixture = Fixture::new();
@@ -1499,7 +1499,7 @@ fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
     let started = fixture.app.join("hold-started");
     let held = server.request("/?case=hold");
     wait_for_marker(&started);
-    // The held request keeps one worker busy, so the other one answers.
+    // The held request keeps one worker busy, so the other one responds.
     let idle = pid(&server);
     assert_eq!(server.signal(false, libc::SIGHUP), 0);
     let deadline = Instant::now() + READY_BOUND;
@@ -1536,10 +1536,11 @@ fn serve_moves_to_the_release_its_link_names_on_sighup() {
         )
         .expect("write index.php");
     }
-    let answer = |release: &Path| format!("{0}|{0}", release.join("public").display()).into_bytes();
+    let response =
+        |release: &Path| format!("{0}|{0}", release.join("public").display()).into_bytes();
     std::os::unix::fs::symlink(&releases[0], &fixture.app).expect("link");
     let server = Server::start(&fixture);
-    assert_eq!(server.get("/"), (200, answer(&releases[0])));
+    assert_eq!(server.get("/"), (200, response(&releases[0])));
 
     let next = temp.join("next");
     std::os::unix::fs::symlink(&releases[1], &next).expect("next link");
@@ -1547,7 +1548,7 @@ fn serve_moves_to_the_release_its_link_names_on_sighup() {
     assert_eq!(server.signal(false, libc::SIGHUP), 0);
 
     let deadline = Instant::now() + READY_BOUND;
-    while server.get("/") != (200, answer(&releases[1])) {
+    while server.get("/") != (200, response(&releases[1])) {
         assert!(Instant::now() < deadline, "SIGHUP kept the earlier release");
     }
     server.stop();
@@ -1885,7 +1886,7 @@ fn serve_logs_each_startup_step_in_order() {
     server.stop();
 }
 
-/// A request's floor native answers through a `ripht` worker, a repeated std
+/// A request's floor native responds through a `ripht` worker, a repeated std
 /// stream ask returns the request's one handle, the handle it opened is closed
 /// before the next request, which is handed a fresh one, and a request's
 /// `ripht_process_run` boots its child from the application's Composer autoload
@@ -2133,10 +2134,10 @@ error_log(str_repeat('é', 100_000)); echo 'done';",
     server.stop();
 }
 
-/// With a stderr nobody reads, every page answers and a crashed worker is
+/// With a stderr nobody reads, every page responds and a crashed worker is
 /// replaced. Once the log is read again it says how many lines are missing.
 #[test]
-fn serve_answers_while_nobody_reads_its_log() {
+fn serve_responds_while_nobody_reads_its_log() {
     let fixture = Fixture::new();
     fs::write(
         fixture.app.join("public/crash.php"),
@@ -2199,7 +2200,7 @@ fn serve_logs_again_once_its_log_has_a_reader() {
     for _ in 0..3 {
         assert_eq!(server.get("/unread?case=pid").0, 200);
     }
-    // An access line follows its answer.
+    // An access line follows its response.
     thread::sleep(Duration::from_millis(100));
     server.stderr = lines(File::open(&fifo).expect("a new reader"));
     assert_eq!(server.get("/read?case=pid").0, 200);
@@ -2253,7 +2254,7 @@ fn serve_starts_workers_with_php_ini_and_defines_win() {
     server.stop();
 }
 
-/// A worker that can't start with an INI entry ends `ripht serve`, which names
+/// A worker that cannot start with an INI entry ends `ripht serve`, which names
 /// the entry and where it was set.
 #[test]
 fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
@@ -2652,7 +2653,7 @@ fn serve_and_doctor_name_the_variables_ripht_does_not_read() {
 
 /// Without `--child-entry`, `ripht serve` ignores any `RIPHT_WORKER_CHILD_ENTRY`
 /// in the parent environment, never leaks it into PHP, and `ripht_process_run`
-/// answers `child_boot_unavailable`.
+/// returns `child_boot_unavailable`.
 #[test]
 fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
     let fixture = Fixture::new();

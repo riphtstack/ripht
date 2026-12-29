@@ -64,7 +64,10 @@ fn an_unreadable_application_names_the_os_error() {
     assert_eq!(report["error"]["code"], "application_unavailable");
     assert_eq!(report["error"]["source"], "os");
     assert!(report["error"]["detail"].is_string());
-    assert_eq!(report["error"]["message"], "Ripht couldn't open 'missing'.");
+    assert_eq!(
+        report["error"]["message"],
+        "Ripht could not open 'missing'."
+    );
 }
 
 #[test]
@@ -191,7 +194,7 @@ fn a_failed_start_is_reported_whatever_the_log_level() {
         assert_eq!(output.status.code(), Some(1), "{arguments:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            "error: Ripht couldn't open 'missing'.\n  [os] No such file or directory (os error 2)\n",
+            "error: Ripht could not open 'missing'.\n  [os] No such file or directory (os error 2)\n",
             "{arguments:?}"
         );
     }

@@ -159,13 +159,13 @@ impl DoctorBuilds {
 
     /// Why `ripht run`, `ripht serve` and Cargo do not use the same PHP, if they
     /// do not.
-    pub(super) fn disagreement(&self) -> Option<String> {
+    pub(super) fn mismatch(&self) -> Option<String> {
         match self.agreement {
             BuildAgreement::Match
             | BuildAgreement::VersionMatch
             | BuildAgreement::CargoNotConfigured => None,
             BuildAgreement::Different => Some(
-                "`ripht run`, `ripht serve` and Cargo do not use the same PHP build.".to_owned(),
+                "`ripht run`, `ripht serve`, and Cargo do not use the same PHP build.".to_owned(),
             ),
             BuildAgreement::Unavailable => {
                 let [run, cargo] = [("`ripht run`", &self.run), ("Cargo", &self.cargo)]
@@ -277,7 +277,7 @@ pub(super) fn cargo_doctor(
             Some(ProblemPhase::Cargo),
             Problem::io(
                 CliProblemCode::CargoCheckUnavailable,
-                "Ripht couldn't read the working directory.",
+                "Ripht could not read the working directory.",
                 &error,
             ),
         )

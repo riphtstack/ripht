@@ -135,7 +135,7 @@ impl Release {
         )
         .map_err(|error| {
             if error.to_string().contains("returned error: 404") {
-                invalid(format!("Ripht {RELEASE_TAG} isn't published yet."))
+                invalid(format!("Ripht {RELEASE_TAG} is not published yet."))
             } else {
                 error
             }
@@ -244,7 +244,7 @@ fn lock_directory(directory: &Path, announces: bool) -> io::Result<File> {
 }
 
 /// Holds `directory`'s exclusive lock while the returned file stays open. Windows
-/// can't lock a directory, so a lock file inside it stands in.
+/// cannot lock a directory, so a lock file inside it stands in.
 #[cfg(windows)]
 fn lock_directory(directory: &Path, announces: bool) -> io::Result<File> {
     let lock = File::options()

@@ -202,7 +202,7 @@ fn unpack(args: UnpackArgs) -> Result<(), Box<Problem>> {
 fn stdout_problem(error: &io::Error) -> Box<Problem> {
     Box::new(Problem::io(
         CliProblemCode::AppFailed,
-        "Ripht couldn't write the application report.",
+        "Ripht could not write the application report.",
         error,
     ))
 }
@@ -211,7 +211,7 @@ fn stdout_problem(error: &io::Error) -> Box<Problem> {
 fn open_problem(action: &str, path: &Path, error: &io::Error) -> Box<Problem> {
     Box::new(Problem::io(
         CliProblemCode::AppFailed,
-        format!("Ripht couldn't {action} '{}'.", path.display()),
+        format!("Ripht could not {action} '{}'.", path.display()),
         error,
     ))
 }
@@ -233,7 +233,7 @@ fn archive_problem(error: ApplicationBundleError) -> Box<Problem> {
         | ApplicationBundleError::NoUsableCacheRoot { .. } => {
             "Choose a private directory you can write to with --cache.".into()
         }
-        _ => "Ripht couldn't package or unpack those application files.".into(),
+        _ => "Ripht could not package or unpack those application files.".into(),
     };
     Box::new(Problem::reported(CliProblemCode::AppFailed, message).debug(error))
 }

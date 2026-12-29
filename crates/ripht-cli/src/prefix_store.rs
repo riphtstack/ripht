@@ -42,7 +42,7 @@ pub(crate) struct PrefixStore {
 impl PrefixStore {
     /// Opens the store at `root`, creating it. A store that holds builds made on
     /// macOS or Linux is refused: their generation ids are the digest of their
-    /// files, which a zip's digest isn't.
+    /// files, which a zip's digest is not.
     pub(crate) fn open(root: &Path, validate: Validator) -> io::Result<Self> {
         let generations = root.join(GENERATIONS);
         fs::create_dir_all(&generations)?;
@@ -90,7 +90,7 @@ impl PrefixStore {
 
     /// Unpacks the prefix zip `archive`, named `origin`, as the build `id`. A build
     /// already unpacked is kept when it still passes Cargo's checks and unpacked
-    /// again when it doesn't.
+    /// again when it does not.
     pub(crate) fn install(&self, archive: File, id: &BuildId, origin: &str) -> io::Result<()> {
         let _lock = self.lock()?;
         let generations = self.root.join(GENERATIONS);
@@ -123,7 +123,7 @@ impl PrefixStore {
             &self.prefix(id),
         )?;
         (self.validate)(&stage.path().join("prefix"))
-            .map_err(|reason| invalid(format!("the PHP build can't be linked: {reason}")))?;
+            .map_err(|reason| invalid(format!("the PHP build cannot be linked: {reason}")))?;
         fs::write(stage.path().join(ORIGIN), format!("{id}  {origin}\n"))?;
         let stage = stage.keep();
         rename(&stage, &generation)
@@ -244,7 +244,9 @@ fn unpack(archive: File, root: &str, destination: &Path, installed: &Path) -> io
         )?;
         let mut file = File::create_new(&output)?;
         if io::copy(&mut (&mut entry).take(size + 1), &mut file)? != size {
-            return Err(invalid("an archive file's size doesn't match its contents"));
+            return Err(invalid(
+                "an archive file's size does not match its contents",
+            ));
         }
     }
     Ok(())

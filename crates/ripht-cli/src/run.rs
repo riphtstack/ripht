@@ -370,7 +370,7 @@ pub(super) fn execute_arguments(
         }
     }
     if let Some(path) = &checked_script
-        && !opens(path)
+        && !can_open(path)
     {
         return Ok(could_not_open(path.as_encoded_bytes()));
     }
@@ -676,7 +676,7 @@ pub(super) fn split_config(arguments: &[OsString]) -> Option<(Option<&OsStr>, &[
 
 /// Whether PHP can open the script `path`. A pipe is not tried: its writer
 /// would lose its reader.
-fn opens(path: &OsStr) -> bool {
+fn can_open(path: &OsStr) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|file| !(file.is_file() || file.is_dir()) || std::fs::File::open(path).is_ok())
 }

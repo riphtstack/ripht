@@ -41,7 +41,7 @@ const LIBRARY_CODES: &[&[&str]] = &[
 fn catalog_message(code: &str) -> Option<&'static str> {
     Some(match code {
         "config_directory_unavailable" => "Ripht could not open the working directory.",
-        "config_file_unreadable" => "Ripht couldn't read the project settings.",
+        "config_file_unreadable" => "Ripht could not read the project settings.",
         "config_toml_invalid" => "The project settings contain invalid TOML.",
         "config_key_unknown" => "The project settings contain an unknown setting.",
         "config_section_invalid" => "A section of the project settings has the wrong format.",
@@ -67,13 +67,13 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         }
         "build_from_older_ripht" => "This PHP build was made by an older Ripht.",
         "build_from_newer_ripht" => "This PHP build was made by a newer Ripht.",
-        "build_artifact_invalid" => "The PHP build contains a file Ripht can't use.",
-        "build_lease_failed" => "Ripht couldn't keep the PHP build open.",
+        "build_artifact_invalid" => "The PHP build contains a file Ripht cannot use.",
+        "build_lease_failed" => "Ripht could not keep the PHP build open.",
         "build_changed" => "The PHP build changed while Ripht was opening it.",
         "build_target_mismatch" => {
             "This PHP build is for a different operating system or processor."
         }
-        "build_host_unsupported" | "store_unsupported" => "Ripht can't use this PHP build here.",
+        "build_host_unsupported" | "store_unsupported" => "Ripht cannot use this PHP build here.",
         "build_php_unsupported" => "This PHP build uses an unsupported PHP configuration.",
         "build_worker_failed" | "worker_invalid" => {
             "The executable for this PHP build could not start."
@@ -84,16 +84,16 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "build_name_version_mismatch" => "The build name and the PHP version must agree.",
         "build_not_found" => "The requested PHP build is missing.",
         "current_unusable" => "No PHP build is ready to use.",
-        "build_invalid" => "Ripht couldn't validate the PHP build.",
+        "build_invalid" => "Ripht could not validate the PHP build.",
         "build_not_ready" => "This PHP build is still being prepared or is incomplete.",
         "selector_ambiguous" => "More than one PHP build matches that value.",
         "selector_invalid" => "Enter a PHP version or a valid build name.",
         "store_busy" => {
             "Another Ripht command is changing your PHP builds. Try again when it finishes."
         }
-        "store_failed" => "Ripht couldn't read or save your PHP builds.",
+        "store_failed" => "Ripht could not read or save your PHP builds.",
         "recipe_invalid" => "The PHP build settings are invalid.",
-        "build_failed" => "Ripht couldn't finish building PHP.",
+        "build_failed" => "Ripht could not finish building PHP.",
         _ => return None,
     })
 }
@@ -601,7 +601,7 @@ impl Problem {
     pub(crate) fn startup(error: &(dyn Error + 'static)) -> Self {
         let mut problem = Self::reported(
             CliProblemCode::PhpStartupFailed,
-            "Ripht couldn't start PHP.",
+            "Ripht could not start PHP.",
         );
         if let Some(error) = error.downcast_ref::<io::Error>() {
             problem.source = Source::Os;
@@ -631,7 +631,7 @@ impl Problem {
                 PhpBuildError::Io { path, source } => {
                     problem = Self::io(
                         ProblemCode::Library(code),
-                        format!("Ripht couldn't read '{}'.", php_path(path).display()),
+                        format!("Ripht could not read '{}'.", php_path(path).display()),
                         source,
                     );
                 }
@@ -764,7 +764,7 @@ impl Problem {
                 reason,
             }) => Self::reported(
                 ProblemCode::Library(code),
-                "Ripht can't finish an interrupted change to your PHP builds.",
+                "Ripht cannot finish an interrupted change to your PHP builds.",
             )
             .external(Source::Ripht, reason)
             .next(["rm", "-r", &php_path(path).to_string_lossy()]),
@@ -799,7 +799,7 @@ impl Problem {
         assert!(!strict, "unreported CLI error: {error}");
         let mut problem = Self::reported(
             CliProblemCode::InternalUnexplained,
-            "Ripht couldn't finish the command.",
+            "Ripht could not finish the command.",
         );
         problem.debug_detail = Some(error.to_string());
         problem
@@ -949,7 +949,7 @@ fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
         return problem;
     }
     if let ConfigError::ReadFile { file, reason } = error {
-        problem.what = format!("Ripht couldn't read '{}'.", php_path(file).display()).into();
+        problem.what = format!("Ripht could not read '{}'.", php_path(file).display()).into();
         problem.source = Source::Os;
         problem.detail = Some(reason.to_string());
         return problem;
@@ -1126,7 +1126,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "error: Ripht can't finish an interrupted change to your PHP builds.\n  \
+            "error: Ripht cannot finish an interrupted change to your PHP builds.\n  \
              unsupported publication intent schema\n  \
              next: rm -r /store/transactions/.txn-1-1\n"
         );
@@ -1204,7 +1204,7 @@ mod tests {
         problem.write_to(&mut output, false).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&output),
-            format!("error: Ripht couldn't finish the command.\n  {SHOW_CAUSE}\n")
+            format!("error: Ripht could not finish the command.\n  {SHOW_CAUSE}\n")
         );
 
         output.clear();

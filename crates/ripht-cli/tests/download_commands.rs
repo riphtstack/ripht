@@ -155,7 +155,7 @@ fn an_unpublished_release_is_reported_without_a_retry() {
     assert_eq!(failed["error"]["code"], "php_download_failed");
     assert_eq!(
         failed["error"]["message"],
-        format!("Ripht couldn't download PHP {DOWNLOAD}. Ripht {TAG} isn't published yet.")
+        format!("Ripht could not download PHP {DOWNLOAD}. Ripht {TAG} is not published yet.")
     );
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
@@ -287,7 +287,7 @@ impl Server {
         Self::start(release_files(name, &checksum, archive), 0)
     }
 
-    /// Answers the first `busy` requests with a 503.
+    /// Responds to the first `busy` requests with a 503.
     fn start(files: BTreeMap<String, Vec<u8>>, busy: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -347,13 +347,13 @@ impl Server {
                 if !headers_complete {
                     continue;
                 }
-                let answered = {
+                let request_count = {
                     let mut sent = sent.lock().unwrap();
                     sent.push(path.to_owned());
                     sent.len()
                 };
                 let (status, body): (&str, &[u8]) = match files.get(path) {
-                    _ if answered <= busy => ("503 Service Unavailable", &[]),
+                    _ if request_count <= busy => ("503 Service Unavailable", &[]),
                     Some(body) => ("200 OK", body),
                     None => ("404 Not Found", &[]),
                 };

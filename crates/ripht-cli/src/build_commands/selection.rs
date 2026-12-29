@@ -47,7 +47,7 @@ impl Session {
                     Some(crate::problem::ProblemPhase::Config),
                     Problem::reported(
                         CliProblemCode::ConfigWriteFailed,
-                        format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
+                        format!("Ripht could not connect Cargo to '{}'.", file.display()),
                     )
                     .external(Source::Cargo, error),
                 )
@@ -135,7 +135,7 @@ impl Session {
                     Some(crate::problem::ProblemPhase::Config),
                     Problem::reported(
                         CliProblemCode::ConfigWriteFailed,
-                        format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
+                        format!("Ripht could not connect Cargo to '{}'.", file.display()),
                     )
                     .debug(error),
                 )
@@ -145,7 +145,7 @@ impl Session {
                     Some(crate::problem::ProblemPhase::Config),
                     Problem::io(
                         CliProblemCode::ConfigWriteFailed,
-                        format!("Ripht couldn't save '{}'.", file.display()),
+                        format!("Ripht could not save '{}'.", file.display()),
                         &error,
                     ),
                 )
@@ -291,7 +291,7 @@ impl Session {
                     None,
                     Problem::io(
                         CliProblemCode::BuildLoadFailed,
-                        "Ripht couldn't read the PHP build information.",
+                        "Ripht could not read the PHP build information.",
                         &error,
                     ),
                 )
@@ -386,7 +386,7 @@ fn probe_worker(lease: &BuildLease, version: &str) -> Result<(), Box<Problem>> {
         .timeout_grace(Duration::from_secs(1))
         .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
     let code = CliProblemCode::PhpProbeFailed;
-    let message = format!("Ripht couldn't start PHP {version}.");
+    let message = format!("Ripht could not start PHP {version}.");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

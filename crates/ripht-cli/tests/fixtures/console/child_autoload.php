@@ -7,7 +7,7 @@ namespace TestChild;
 /**
  * A stand-in for a library's child entry, installed as the test application's
  * `vendor/autoload.php`. The child reads the parent's init frame, opens the console the way any script
- * would, and replies with what the handler answered.
+ * would, and replies with what the handler returned.
  */
 final class Entry
 {

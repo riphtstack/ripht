@@ -136,9 +136,7 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 
 /// The error of a command that needs the home directory when there is none.
 pub(crate) fn missing_home() -> io::Error {
-    io::Error::other(
-        "Ripht cannot find your home directory. Set RIPHT_HOME to an absolute directory.",
-    )
+    io::Error::other("Ripht cannot find your home directory. Set RIPHT_HOME to an absolute path.")
 }
 
 /// Reports why the home directory or a store in it has no path.
@@ -159,7 +157,7 @@ pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
     }
     Problem::reported(
         CliProblemCode::ConfigInvalid,
-        "Ripht couldn't read the project settings.",
+        "Ripht could not read the project settings.",
     )
     .debug(error)
 }
@@ -175,7 +173,7 @@ mod tests {
         assert_eq!(problem.code(), "php_home_unavailable");
         assert_eq!(
             problem.log_message(),
-            "Ripht cannot find your home directory. Set RIPHT_HOME to an absolute directory."
+            "Ripht cannot find your home directory. Set RIPHT_HOME to an absolute path."
         );
     }
 }

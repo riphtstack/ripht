@@ -157,7 +157,7 @@ fn run_serve(
         .map_err(|error| {
             Box::new(Problem::io(
                 CliProblemCode::ServeStartFailed,
-                "Ripht couldn't start the web server.",
+                "Ripht could not start the web server.",
                 &error,
             ))
         })?;
@@ -167,7 +167,7 @@ fn run_serve(
         .map_err(|error| {
             Box::new(Problem::io(
                 CliProblemCode::ServeStartFailed,
-                "Ripht couldn't listen for shutdown signals.",
+                "Ripht could not listen for shutdown signals.",
                 &error,
             ))
         })?;
@@ -241,7 +241,7 @@ fn run_serve(
         host_pool_config(workers).map_err(|error| {
             Problem::with_debug(
                 CliProblemCode::ServeWorkersInvalid,
-                "Ripht couldn't configure the requested PHP workers.",
+                "Ripht could not configure the requested PHP workers.",
                 error.as_ref(),
             )
         })?,
@@ -334,7 +334,7 @@ fn run_serve(
             let stop_error = |error: ServeError| {
                 Problem::with_debug(
                     CliProblemCode::ServeStopFailed,
-                    "Ripht couldn't stop the web server.",
+                    "Ripht could not stop the web server.",
                     &error,
                 )
             };
@@ -426,7 +426,7 @@ fn roll_workers_in_background(control: &HostControl) {
                 target: "ripht::server",
                 event = "server.roll_failed",
                 error = %error,
-                "ripht couldn't replace its workers: {error}"
+                "ripht could not replace its workers: {error}"
             ),
         }
     });

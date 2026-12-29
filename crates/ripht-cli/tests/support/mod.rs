@@ -98,7 +98,7 @@ pub fn ripht_command(directory: &Path) -> Command {
 }
 
 /// [`ripht_command`] for a command that starts the CLI test worker
-/// [`write_bundle`] installs, which answers only an executed worker's
+/// [`write_bundle`] installs, which responds only to an executed worker's
 /// handshake.
 pub fn test_worker_command(directory: &Path) -> Command {
     let mut command = ripht_command(directory);
