@@ -94,7 +94,7 @@ pub(crate) enum HostFrameWrite {
 /// its writer. The trait exists so [`HostPort`] can hold that state without
 /// being generic itself: a native looks the port up by concrete type.
 pub(crate) trait HostFrameWriter: Send + Sync {
-    /// Encodes `frame` within `limit` and writes it as a single buffer under
+    /// Encodes `frame` within `limit` and writes all of it under one hold of
     /// the response writer's lock, unless `still_active` reports the request
     /// over.
     ///
@@ -165,9 +165,9 @@ struct PortInner {
 ///   control frame—no polling loop.
 /// - **One call at a time:** a second concurrent call on the same request is
 ///   rejected immediately with [`HostOutcome::Busy`].
-/// - **Atomic frame writes:** each frame is encoded into one buffer and written
-///   under the response session's lock, so it never splits a PHP response frame
-///   and never arrives after `RequestDone`.
+/// - **Atomic frame writes:** each frame is written whole under the response
+///   session's lock, so it never splits a PHP response frame and never arrives
+///   after `RequestDone`.
 /// - **Matched replies:** each call gets a monotonic id starting at `1`; late
 ///   replies for other call ids, requests, or worker generations are dropped.
 ///

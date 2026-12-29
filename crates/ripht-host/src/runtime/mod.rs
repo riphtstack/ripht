@@ -152,7 +152,7 @@ struct HostCallReplyTo {
 /// error instead of growing the queue. A report of prespawned children belongs
 /// to no request and goes to `children_ready`. When the handler answers first,
 /// the reply is written and the read already in flight is finished, never
-/// restarted: a read cut short after its length prefix would split a frame.
+/// restarted: a read cut short after its lengths would split a frame.
 async fn host_call_exchange<F: Future<Output = ()>>(
     call: impl Future<Output = HostCallResult>,
     stdout: &mut WorkerStdout,

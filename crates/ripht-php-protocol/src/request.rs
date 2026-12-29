@@ -291,6 +291,7 @@ impl PhpRequestFrame {
     pub fn take_body(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.body)
     }
+
     /// Returns the absolute PHP script path (`SCRIPT_FILENAME`).
     pub fn script_filename(&self) -> &str {
         &self.script_filename
