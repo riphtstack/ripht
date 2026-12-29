@@ -958,7 +958,7 @@ impl ServeResolver {
                 Ok(_) => continue,
                 Err(error) => {
                     if is_boundary_escape(&error) {
-                        return ServePlan::Forbidden("index path escapes public-root".to_string());
+                        return ServePlan::Forbidden("index path escapes public root".to_string());
                     }
 
                     continue;
@@ -1157,7 +1157,7 @@ impl ServeResolver {
         match strict_public_path(&self.public_root, relative) {
             Ok(path) => Ok(Some(path)),
             Err(error) if is_boundary_escape(&error) => Err(Box::new(ServePlan::Forbidden(
-                format!("path escapes public-root: {error}"),
+                format!("path escapes public root: {error}"),
             ))),
             Err(error) if is_permission_denied(&error) => Err(Box::new(ServePlan::Forbidden(
                 format!("path could not be read: {error}"),
@@ -2978,11 +2978,21 @@ mod tests {
             ..ResolverConfig::default()
         };
         let fixture = Fixture::with_config(config);
+        let docs = fixture.public().join("docs");
+        fs::remove_file(docs.join("index.html")).expect("remove the index");
+        link_file("../../outside-secret.txt", &docs.join("index.html"));
 
-        assert!(matches!(
-            fixture.resolver.resolve(&ServeRequest::get("/escape")),
-            ServePlan::Forbidden(_)
-        ));
+        for (uri, refusal) in [
+            ("/escape", "path escapes public root: "),
+            ("/docs/", "index path escapes public root"),
+        ] {
+            match fixture.get(uri) {
+                ServePlan::Forbidden(reason) => {
+                    assert!(reason.starts_with(refusal), "{uri}: {reason}");
+                }
+                plan => panic!("{uri}: {plan:?}"),
+            }
+        }
     }
 
     #[test]
