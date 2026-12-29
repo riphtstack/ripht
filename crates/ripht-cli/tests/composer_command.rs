@@ -296,6 +296,38 @@ fn a_directory_that_ripht_cannot_write_is_named() {
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
 }
 
+/// Ripht compares only the size of `php.exe`.
+#[cfg(windows)]
+#[test]
+fn a_php_that_windows_cannot_start_names_the_directory_to_delete() {
+    let project = Project::new();
+    let composer = project.home().join("ripht").join("composer");
+    assert!(project.composer(&["--version"]).status.success());
+    let directory = fs::read_dir(&composer)
+        .expect("Composer's directory")
+        .map(|entry| entry.expect("an entry").path())
+        .find(|entry| entry.join("php.exe").is_file())
+        .expect("a directory with php.exe");
+    let php = directory.join("php.exe");
+    let size = fs::metadata(&php).expect("php.exe").len();
+    fs::remove_file(&php).expect("php.exe can be deleted");
+    fs::File::create(&php)
+        .and_then(|php| php.set_len(size))
+        .expect("a damaged php.exe");
+
+    let output = project.composer(&["--version"]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = stderr(&output);
+    let advice = format!(
+        "Delete '{}' and run the command again.",
+        directory.display()
+    );
+    assert!(stderr.contains(&advice), "{stderr}");
+    fs::remove_dir_all(&directory).expect("the directory can be deleted");
+    assert!(project.composer(&["--version"]).status.success());
+}
+
 /// On Windows, PHP is part of `ripht.exe`.
 #[cfg(unix)]
 #[test]

@@ -64,6 +64,8 @@ pub(crate) fn execute(arguments: &[OsString]) -> Result<ExitCode, Box<Problem>> 
         Composer::in_dir(home.join(DIR)).map_err(|error| unavailable(format!("Ripht {error}")))?;
     let mut command = composer.command();
     command.args(arguments);
+    #[cfg(windows)]
+    let php = PathBuf::from(command.get_program());
 
     #[cfg(unix)]
     let error = command.exec();
@@ -73,11 +75,36 @@ pub(crate) fn execute(arguments: &[OsString]) -> Result<ExitCode, Box<Problem>> 
         Ok(code) => std::process::exit(code),
         Err(error) => error,
     };
-    Err(Box::new(Problem::io(
+    let problem = Problem::io(
         ProblemCode::Library(ComposerFailureCode::SpawnFailed.as_str()),
         "Ripht couldn't start Composer.",
         &error,
-    )))
+    );
+    #[cfg(windows)]
+    let problem = match php.parent() {
+        Some(directory) if is_damaged_program(&error) => problem.advice(format!(
+            "Delete '{}' and run the command again.",
+            directory.display()
+        )),
+        _ => problem,
+    };
+    Err(Box::new(problem))
+}
+
+/// Whether Windows gave `error` for the contents of a program.
+#[cfg(windows)]
+fn is_damaged_program(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH, ERROR_FILE_CORRUPT,
+    };
+
+    [
+        ERROR_BAD_EXE_FORMAT,
+        ERROR_EXE_MACHINE_TYPE_MISMATCH,
+        ERROR_FILE_CORRUPT,
+    ]
+    .into_iter()
+    .any(|code| error.raw_os_error() == Some(code.cast_signed()))
 }
 
 #[cfg(windows)]

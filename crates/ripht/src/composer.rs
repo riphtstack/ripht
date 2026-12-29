@@ -84,6 +84,7 @@ impl Composer {
     /// Files that are missing or changed are written, so a read-only `dir` works once it holds
     /// them. Several programs, processes and threads can share `dir`. It takes about 4 MB; on
     /// Windows, a `dir` on another drive than your program also holds a copy of your program.
+    /// Delete `dir` when Windows cannot start the `php.exe` there: only its size is checked.
     ///
     /// Name a directory that only its owner can write: anyone else who can write there can change
     /// what your program starts.

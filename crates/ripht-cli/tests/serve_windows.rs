@@ -544,14 +544,45 @@ fn the_requirements_check_runs_the_composer_it_is_given() {
     }
 }
 
+/// The installer creates `bin` before `ripht setup`, and links `ripht.exe` afterward.
+#[cfg(feature = "composer")]
+#[test]
+fn ripht_composer_writes_nothing_after_setup() {
+    let release = Release::new();
+    let bin = release.home().join("bin");
+    fs::create_dir(&bin).unwrap();
+    release.setup();
+    let ripht = bin.join("ripht.exe");
+    fs::hard_link(release.release().join("bin").join("ripht.exe"), &ripht).unwrap();
+    let written = || {
+        let directory = release.home().join("composer");
+        let mut files: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .flat_map(|entry| fs::read_dir(entry.unwrap().path()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        files
+    };
+    let after_setup = written();
+
+    let output = release
+        .command(&ripht)
+        .env("COMPOSER_HOME", release.root.path().join("composer-home"))
+        .args(["composer", "--version"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(written(), after_setup);
+}
+
 /// Composer refuses to start when neither `APPDATA` nor `COMPOSER_HOME` is set.
 #[cfg(feature = "composer")]
 #[test]
 fn the_requirements_check_brings_its_own_composer() {
     let release = Release::new();
     release.setup();
-    let phars = fs::read_dir(release.home().join("composer")).unwrap();
-    assert_eq!(phars.count(), 1, "`ripht setup` writes Composer");
     let app = release.app();
     fs::write(
         app.join("composer.json"),
