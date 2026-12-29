@@ -121,6 +121,49 @@ fn invalid_settings_are_named_with_their_file_and_line() {
 }
 
 #[test]
+fn a_damaged_build_record_is_named_with_the_way_out() {
+    let temp = tempdir().unwrap();
+    let builds = temp.path().canonicalize().unwrap().join("builds");
+    fs::create_dir(&builds).unwrap();
+    let refused = |arguments: &[&str]| {
+        let output = ripht_command(temp.path())
+            .env("RIPHT_HOME", temp.path())
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    for (record, reason) in [
+        (
+            "'8.5.14' =\n",
+            "TOML parse error at line 1, column 11: string values must be quoted, expected literal string",
+        ),
+        ("'8.5.14' = 3\n", "expected a build ID"),
+    ] {
+        fs::write(builds.join("names.toml"), record).unwrap();
+        assert_eq!(
+            refused(&["builds"]),
+            format!(
+                "error: The list of your PHP builds in '{}' is damaged: {reason}. Correct the file, or delete it and install your builds again with `ripht use` or `ripht add`.\n",
+                builds.join("names.toml").display()
+            )
+        );
+    }
+
+    fs::remove_file(builds.join("names.toml")).unwrap();
+    fs::write(builds.join("selection.toml"), "name = 3\n").unwrap();
+    assert_eq!(
+        refused(&["use"]),
+        format!(
+            "error: The record of your default PHP build in '{}' is damaged: expected a build name. Delete the file and choose your default again with `ripht use <version> --global`.\n",
+            builds.join("selection.toml").display()
+        )
+    );
+}
+
+#[test]
 fn a_store_that_cannot_be_read_is_named() {
     let temp = tempdir().unwrap();
     fs::write(temp.path().join("not-a-directory"), "").unwrap();

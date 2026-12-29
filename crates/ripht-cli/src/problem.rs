@@ -25,6 +25,7 @@ use ripht::advanced::build::{
 };
 use ripht::advanced::execution::php_path;
 use ripht::config::{ConfigError, ConfigKey, ConfigSource, ValueError};
+use ripht_runtime_manifest::{NAMES_FILE, SELECTION_FILE};
 
 use crate::Cli;
 
@@ -768,6 +769,12 @@ impl Problem {
             )
             .external(Source::Ripht, reason)
             .next(["rm", "-r", &php_path(path).to_string_lossy()]),
+            BuildStoreError::Storage(BuildPublicationStoreError::Io { path, source, .. })
+                if source.kind() == io::ErrorKind::InvalidData
+                    && (path.ends_with(NAMES_FILE) || path.ends_with(SELECTION_FILE)) =>
+            {
+                return Self::reported(ProblemCode::Library(code), damaged_record(path, source));
+            }
             BuildStoreError::Storage(BuildPublicationStoreError::Io { path, source, .. }) => {
                 Self::io(
                     ProblemCode::Library(code),
@@ -877,6 +884,32 @@ impl Problem {
         }
         Ok(())
     }
+}
+
+/// Says that the record of PHP builds at `path` is damaged, and how to go on.
+pub(crate) fn damaged_record(path: &Path, reason: &impl fmt::Display) -> String {
+    let (record, way_out) = if path.ends_with(SELECTION_FILE) {
+        (
+            "The record of your default PHP build",
+            "Delete the file and choose your default again with `ripht use <version> --global`.",
+        )
+    } else if cfg!(windows) {
+        (
+            "The list of your PHP builds",
+            "Correct the file, or delete it and install your builds again with `ripht use`.",
+        )
+    } else {
+        (
+            "The list of your PHP builds",
+            "Correct the file, or delete it and install your builds again with `ripht use` or `ripht add`.",
+        )
+    };
+
+    format!(
+        "{record} in '{}' is damaged: {}. {way_out}",
+        php_path(path).display(),
+        toml_reason(reason)
+    )
 }
 
 /// A TOML parser's error in one line, without the text it quotes from the file.

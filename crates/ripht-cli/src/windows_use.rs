@@ -448,14 +448,17 @@ impl UseCommand {
     }
 
     fn store_failed(&self, error: &io::Error) -> Box<dyn Error> {
-        self.problem(
-            None,
+        let code = CliProblemCode::BuildStoreUnavailable;
+        let problem = if error.kind() == io::ErrorKind::InvalidData {
+            Problem::reported(code, error.to_string())
+        } else {
             Problem::io(
-                CliProblemCode::BuildStoreUnavailable,
+                code,
                 "Ripht could not read or update its PHP builds.",
                 error,
-            ),
-        )
+            )
+        };
+        self.problem(None, problem)
     }
 
     fn problem(&self, phase: Option<ProblemPhase>, problem: Problem) -> Box<dyn Error> {
