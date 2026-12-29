@@ -66,6 +66,8 @@ struct AccessState {
     body_failed: AtomicBool,
     client_closed: AtomicBool,
     closed_by_server: ClosedByServer,
+    /// Whether the server ended the script, which PHP reports as a client that left.
+    script_ended: AtomicBool,
     php_terminal: AtomicBool,
     dispatch_terminal: AtomicBool,
     response_finalized: AtomicBool,
@@ -101,10 +103,6 @@ impl AccessState {
     }
 
     fn completion(&self) -> RequestCompletion {
-        let php = lock(&self.php).clone();
-        let client_closed = self.client_closed.load(Ordering::Acquire)
-            || !self.closed_by_server.is_set()
-                && php.as_ref().is_some_and(|report| report.client_closed);
         let unexplained = if self.body_failed.load(Ordering::Acquire) {
             RequestOutcome::WorkerError
         } else {
@@ -119,9 +117,9 @@ impl AccessState {
             status_code: self.status.load(Ordering::Acquire),
             duration_ns: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             response_bytes: self.response_bytes.load(Ordering::Relaxed),
-            client_closed,
+            client_closed: self.client_closed.load(Ordering::Acquire),
             outcome: (*lock(&self.failure)).unwrap_or(unexplained),
-            php,
+            php: lock(&self.php).clone(),
         }
     }
 
@@ -239,6 +237,7 @@ impl AccessObserver {
             body_failed: AtomicBool::new(false),
             client_closed: AtomicBool::new(false),
             closed_by_server: request.extensions.get().cloned().unwrap_or_default(),
+            script_ended: AtomicBool::new(false),
             php_terminal: AtomicBool::new(true),
             dispatch_terminal: AtomicBool::new(false),
             response_finalized: AtomicBool::new(false),
@@ -307,22 +306,21 @@ impl AccessObserver {
             PhpResponseEvent::Trace { trace } => {
                 *lock(&self.0.trace) = Some(trace.clone());
             }
-            PhpResponseEvent::ResponseAbort { reason } => {
-                self.record_failure(match reason {
-                    PhpAbortReason::ClientClosed => RequestOutcome::ClientClosed,
-                    PhpAbortReason::SinkFailure => RequestOutcome::SinkFailure,
-                    PhpAbortReason::DeadlineExceeded => RequestOutcome::Timeout,
-                    PhpAbortReason::HostAbort => RequestOutcome::Canceled,
-                });
-            }
+            PhpResponseEvent::ResponseAbort { reason } => match reason {
+                PhpAbortReason::ClientClosed => self.record_php_client_closed(),
+                PhpAbortReason::SinkFailure => self.record_failure(RequestOutcome::SinkFailure),
+                PhpAbortReason::DeadlineExceeded => self.record_failure(RequestOutcome::Timeout),
+                PhpAbortReason::HostAbort => self.record_failure(RequestOutcome::Canceled),
+            },
             PhpResponseEvent::RequestDone { report, .. } => {
+                if report.client_closed {
+                    self.record_php_client_closed();
+                }
                 if report.timed_out {
                     self.record_failure(RequestOutcome::Timeout);
                 } else if report.abort_reason == Some(PhpAbortReason::SinkFailure) {
                     self.record_failure(RequestOutcome::SinkFailure);
-                } else if report.client_closed {
-                    self.record_failure(RequestOutcome::ClientClosed);
-                } else if report.aborted {
+                } else if report.aborted && !report.client_closed {
                     self.record_failure(RequestOutcome::Canceled);
                 }
                 *lock(&self.0.php) = Some(report.clone());
@@ -332,6 +330,17 @@ impl AccessObserver {
             | PhpResponseEvent::ResponseEnd
             | PhpResponseEvent::RouterDeclined => {}
         }
+    }
+
+    fn record_php_client_closed(&self) {
+        if !self.0.script_ended.load(Ordering::Acquire) {
+            self.record_failure(RequestOutcome::ClientClosed);
+        }
+    }
+
+    /// The server ends the script itself, by telling PHP that the client left.
+    pub(crate) fn mark_script_ended(&self) {
+        self.0.script_ended.store(true, Ordering::Release);
     }
 
     pub(crate) fn mark_php_terminal(&self) {
@@ -753,6 +762,25 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn a_client_may_still_leave_once_the_server_ended_the_script() {
+        let (observer, _facts) = observer(request_id(20), "GET", "/stream");
+
+        observer.mark_rejected();
+        observer.mark_script_ended();
+        observer.observe_php_event(&PhpResponseEvent::ResponseAbort {
+            reason: PhpAbortReason::ClientClosed,
+        });
+        assert_eq!(observer.0.completion().outcome, RequestOutcome::Rejected);
+
+        observer.mark_body_dropped();
+        let completion = observer.0.completion();
+        assert_eq!(
+            (completion.outcome, completion.client_closed),
+            (RequestOutcome::ClientClosed, true)
+        );
     }
 
     #[test]

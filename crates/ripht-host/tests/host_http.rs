@@ -2086,6 +2086,13 @@ async fn a_head_request_returns_its_response_from_the_headers() {
     let stream = head("/sse-disconnect").await;
     assert!(stream.starts_with("HTTP/1.1 200"), "{stream}");
     wait_for_marker(&marker, "client_closed").await;
+    let completion =
+        wait_for_completion("/sse-disconnect", |completion| completion.method == "HEAD").await;
+    assert_eq!(
+        (completion.outcome, completion.client_closed),
+        (ripht_host::RequestOutcome::Completed, false),
+        "{completion:?}"
+    );
     wait_for_worker_idle(runtime.as_ref()).await;
 
     let ordinary = head("/ordinary-barrier").await;
@@ -3344,6 +3351,44 @@ async fn a_held_stream_frees_its_worker_and_carries_published_events() {
     runtime.streams().close("orders-7");
     read_until(&mut stream, b"0\r\n\r\n").await;
     wait_for_held(runtime.as_ref(), 0).await;
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// The client of a grant past `max_streams` gets `503`, and the script ends as
+/// if its client had left, because it may never end by itself.
+#[tokio::test]
+async fn a_refused_held_stream_ends_its_script() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = held_runtime(&marker, &temp).await;
+    let (address, shutdown, task) =
+        server_with_config(Arc::clone(&runtime), one_patient_stream()).await;
+    let mut held = open_held(address, "/held/first").await;
+
+    read_until(&mut held, b"retry: 3000\n\n").await;
+    wait_for_held(runtime.as_ref(), 1).await;
+
+    let refused = request(address, "/held-disconnect/second").await;
+
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    wait_for_marker(&marker, "client_closed").await;
+    let completion = wait_for_completion("/held-disconnect/second", |_| true).await;
+    assert_eq!(
+        (
+            completion.status_code,
+            completion.outcome,
+            completion.client_closed
+        ),
+        (503, ripht_host::RequestOutcome::Rejected, false),
+        "{completion:?}"
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task");

@@ -367,6 +367,7 @@ where
                 Ok(dispatch) => {
                     prepare_dynamic_response(
                         dispatch,
+                        &observer,
                         is_head,
                         state.response_buffer_limit.get(),
                         state.response_buffer_budget.clone(),
@@ -509,6 +510,7 @@ enum BufferedResponseError {
 
 async fn prepare_dynamic_response<A>(
     mut dispatch: OwnedDispatch<DynamicRequest, A>,
+    observer: &AccessObserver,
     is_head: bool,
     response_buffer_limit: usize,
     response_buffer_budget: Arc<ByteBudget>,
@@ -554,19 +556,19 @@ where
     };
 
     if is_head {
-        // A stream may never end by itself.
         if head.streaming {
-            send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+            end_script(dispatch, observer).await;
+        } else {
+            tokio::spawn(complete_background_dispatch(dispatch));
         }
-        tokio::spawn(complete_background_dispatch(dispatch));
         return response_from_head(head, Body::empty());
     }
     if head.streaming && sends_body(head.status) {
         let hold = match granted_channel(&head).and_then(|channel| streams.hold(&channel)) {
             Some(HoldAttempt::Held(hold, permit)) => Some((hold, permit)),
             Some(HoldAttempt::Refused) => {
-                send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
-                tokio::spawn(complete_background_dispatch(dispatch));
+                observer.mark_rejected();
+                end_script(dispatch, observer).await;
                 return held_stream_refused_response();
             }
             Some(HoldAttempt::Closed) | None => None,
@@ -580,6 +582,18 @@ where
         response_buffer_budget,
     )
     .await
+}
+
+/// Stops a script whose stream nobody receives, as if its client had left. It may
+/// never end by itself.
+async fn end_script<A>(dispatch: OwnedDispatch<DynamicRequest, A>, observer: &AccessObserver)
+where
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Response: Send + 'static,
+{
+    observer.mark_script_ended();
+    send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+    tokio::spawn(complete_background_dispatch(dispatch));
 }
 
 async fn prepare_buffered_response<A>(
