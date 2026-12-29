@@ -103,7 +103,7 @@ fn objects_keep_their_rust_value_until_php_frees_them() -> Result<(), Box<dyn st
         echo json_encode([
             'totals' => [$cedar->total(), $maple->total()],
             'counts' => [$cedar->count('sump-pro'), $cedar->count('gasket'), $cedar->count('gasket', 7)],
-            'static' => [Quote::currency(), Units::label(3)],
+            'static' => [Quote::currency(), Units::label(3), Units::list(), Units::class()],
             'drops' => array_map(fn($count) => $count - $drops[0], $drops),
             'failures' => [
                 $fail(fn() => new Quote('')),
@@ -125,7 +125,9 @@ fn objects_keep_their_rust_value_until_php_frees_them() -> Result<(), Box<dyn st
     let drops = Arc::new(AtomicUsize::new(0));
     let units = PhpNamespace::new("Pine\\Pumps\\Native")?
         .class::<()>("Units")?
-        .static_method("label", ["count"], |count: i64| format!("{count} units"))?;
+        .static_method("label", ["count"], |count: i64| format!("{count} units"))?
+        .static_method("list", [], || "listed")?
+        .static_method("class", [], || "classed")?;
     let app = App::discover(project.path())?
         .class(quote(&drops)?)?
         .class(units)?;
@@ -139,7 +141,7 @@ fn objects_keep_their_rust_value_until_php_frees_them() -> Result<(), Box<dyn st
         serde_json::json!({
             "totals": ["Cedar Cable: 3 parts", "Maple Metal: 5 parts"],
             "counts": [2, 0, 7],
-            "static": ["USD", "3 units"],
+            "static": ["USD", "3 units", "listed", "classed"],
             "drops": [0, 1, 2, 3],
             "failures": [
                 format!("ValueError: {quote}::__construct(): Argument #1 ($customer) must not be empty"),
@@ -196,7 +198,7 @@ fn classes_are_refused_when_built() -> Result<(), Box<dyn std::error::Error>> {
         php.class::<()>("Pumps\\Quote"),
         Err(PhpNativeError::InvalidClass(_))
     ));
-    for name in ["__get", "list", "Native\\total"] {
+    for name in ["__get", "9lives", "Native\\total"] {
         assert!(
             matches!(
                 php.class::<()>("Quote")?.static_method(name, [], || ()),
