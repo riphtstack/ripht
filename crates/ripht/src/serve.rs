@@ -1895,18 +1895,14 @@ fn ensure_runtime_identity_values(
     actual_fingerprint: &str,
 ) -> Result<(), ServeError> {
     if expected_version != actual_version {
-        return Err(ServeError::runtime_identity_mismatch(
-            "PHP version",
-            expected_version,
-            actual_version,
-        ));
+        return Err(ServeError::runtime_identity_mismatch(format!(
+            "application PHP version {expected_version} does not match PHP build version {actual_version}"
+        )));
     }
     if !expected_fingerprint.eq_ignore_ascii_case(actual_fingerprint) {
-        return Err(ServeError::runtime_identity_mismatch(
-            "runtime fingerprint",
-            expected_fingerprint,
-            actual_fingerprint,
-        ));
+        return Err(ServeError::runtime_identity_mismatch(format!(
+            "application runtime fingerprint {expected_fingerprint} does not match PHP build fingerprint {actual_fingerprint}"
+        )));
     }
 
     Ok(())
@@ -2047,22 +2043,7 @@ impl ServeError {
         )
     }
 
-    fn runtime_identity_mismatch(field: &'static str, expected: &str, actual: &str) -> Self {
-        let message = match field {
-            "PHP version" => {
-                format!(
-                    "application PHP version {expected} does not match PHP build version {actual}"
-                )
-            }
-            "runtime fingerprint" => {
-                format!(
-                    "application runtime fingerprint {expected} does not match PHP build fingerprint {actual}"
-                )
-            }
-            _ => {
-                format!("application {field} {expected} does not match PHP build {field} {actual}")
-            }
-        };
+    fn runtime_identity_mismatch(message: String) -> Self {
         Self::without_source(ServeErrorKind::RuntimeIdentityMismatch, message)
     }
 
