@@ -3173,7 +3173,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert!(head_draining.starts_with("HTTP/1.1 503"));
     assert!(head_draining.contains("content-length: 29"));
     assert!(head_draining.ends_with("\r\n\r\n"));
-    runtime.control().wait_stopped().await.expect("stopped");
+    runtime.control().wait().await.expect("stopped");
     let active_response = active.await.expect("active task");
     let queued_response = queued.await.expect("queued task");
     assert!(active_response.starts_with("HTTP/1.1 503"));
@@ -3615,7 +3615,7 @@ async fn a_head_after_shutdown_is_requested_holds_nothing() {
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task");
-    runtime.control().wait_stopped().await.expect("drained");
+    runtime.control().wait().await.expect("drained");
 }
 
 /// A server that closes a connection whose writes stall for `timeout`,

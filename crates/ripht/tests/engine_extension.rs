@@ -259,29 +259,43 @@ fn a_set_that_cannot_register_is_refused_before_any_extension_does() {
         table.push((
             declaring(Capability::Host),
             "extension_capability_not_compiled",
-            "extension alpha declares the host capability, which this build does not compile",
-        ));
-        table.push((
-            declaring(Capability::HostCall),
-            "extension_capability_not_compiled",
-            "extension alpha declares the host_call capability, which this build does not compile",
+            "extension alpha declares the host capability, which needs the Cargo feature serve of ripht",
         ));
     }
     if cfg!(not(feature = "native")) {
         table.push((
             declaring(Capability::PhpNative),
             "extension_capability_not_compiled",
-            "extension alpha declares the php_native capability, which this build does not compile",
+            "extension alpha declares the php_native capability, which needs the Cargo feature native of ripht",
         ));
         table.push((
             declaring(Capability::Duplex),
             "extension_capability_not_compiled",
-            "extension alpha declares the duplex capability, which this build does not compile",
+            "extension alpha declares the duplex capability, which needs the Cargo feature native of ripht",
         ));
         table.push((
             declaring(Capability::Offload),
             "extension_capability_not_compiled",
-            "extension alpha declares the offload capability, which this build does not compile",
+            "extension alpha declares the offload capability, which needs the Cargo feature native of ripht",
+        ));
+    }
+    let host_call = match (cfg!(feature = "serve"), cfg!(feature = "native")) {
+        (true, true) => None,
+        (true, false) => Some(
+            "extension alpha declares the host_call capability, which needs the Cargo feature native of ripht",
+        ),
+        (false, true) => Some(
+            "extension alpha declares the host_call capability, which needs the Cargo feature serve of ripht",
+        ),
+        (false, false) => Some(
+            "extension alpha declares the host_call capability, which needs the Cargo features serve and native of ripht",
+        ),
+    };
+    if let Some(text) = host_call {
+        table.push((
+            declaring(Capability::HostCall),
+            "extension_capability_not_compiled",
+            text,
         ));
     }
 

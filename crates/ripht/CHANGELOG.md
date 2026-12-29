@@ -12,7 +12,7 @@
     `ripht::advanced::process`, `ripht::advanced::watch`, `ripht::PhpBuild`,
     `ripht::RollOutcome`, `ripht::TracePatterns`:
     [`ripht-host`](../ripht-host/CHANGELOG.md)
-  - `ripht::advanced::serve::worker`:
+  - `ripht::advanced::serve::php_worker`:
     [`ripht-php-worker`](../ripht-php-worker/CHANGELOG.md)
   - `ripht::advanced::serve::WorkerProtocolError`, there `ProtocolError`:
     [`ripht-php-protocol`](../ripht-php-protocol/CHANGELOG.md)
@@ -109,6 +109,7 @@
 | `ConfiguredServeBuilder` | `ConfiguredPhpBuildServer` |
 | `ServerControl` | `HostControl` |
 | `ServerControl::set_trace_selection` | `HostControl::set_trace_patterns` |
+| `ServerControl::wait_stopped` | `HostControl::wait` |
 | `DevelopmentServer::router` | `DevelopmentServer::router_script` |
 | `ServeErrorKind::RuntimePathNotUtf8` | `ServeErrorKind::PhpBuildPathNotUtf8` |
 | `Command::parse_with_trace` | `Command::parse_ripht_run`, which also reads `--child-entry` |
@@ -119,7 +120,12 @@
 | `ForwardedHeader`, `ProxyNetwork`, `ProxyNetworkError` and `TrustedProxies` in `ripht::advanced::serve` | the same names in `ripht` |
 | `TraceError` and `TracePatterns` in `ripht::advanced::execution` | the same names in `ripht::execution` |
 | `MountPrefix`, `MountPrefixError` and `RouteMount` in `ripht::advanced::extension` | the same names in `ripht::advanced::serve` |
-| `ripht::advanced::serve::is_worker_process` | `ripht::advanced::serve::worker::is_worker_process` |
+| `ripht::host::ManagedServiceExit` | `ripht::advanced::serve::managed_service::Exit` |
+| `ripht::host::ManagedServiceOutcome` | `ripht::advanced::serve::managed_service::Outcome` |
+| `ripht::host::ManagedServiceReadiness` | `ripht::advanced::serve::managed_service::Readiness` |
+| `ripht::host::ManagedServiceRefusal` | `ripht::advanced::serve::managed_service::Refusal` |
+| `ripht::advanced::serve::worker` | `ripht::advanced::serve::php_worker` |
+| `ripht::advanced::serve::is_worker_process` | `ripht::advanced::serve::php_worker::is_worker_process` |
 
 What `ripht_process_run` returns and what a PHP child finds in its environment:
 
@@ -172,6 +178,8 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   of the HTTP server, match `ripht::advanced::serve::HostServeError`.
 - `ExtensionError::InvalidRegistration::key`, the refused name, which the text
   shows too. An invalid host call name is refused with it.
+- `ripht::worker::is_worker_or_child` tells a program that Ripht started it as a
+  PHP worker or a PHP child, before it reads its own arguments.
 - `PhpClass::new`, `PhpClass::namespace`, `PhpNamespace::name` and
   `ExtensionSet::new`.
 - New exports: `ripht::terminal::{TerminalInputWait, TerminalInputWaker}`,
@@ -210,6 +218,7 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
 - A write timeout of zero is `ServeErrorKind::Pool` instead of `Host`.
 - `ServeErrorKind::RuntimeIdentityMismatch` names both values, the
   application's and the PHP build's.
+- `ExtensionError::CapabilityNotCompiled` names the Cargo features to turn on.
 
 ### Fixed
 

@@ -26,8 +26,9 @@ const RECENT: Duration = Duration::from_millis(100);
 /// to make room.
 const FIRST_REQUEST: Duration = Duration::from_secs(1);
 
-/// How long a closing connection waits for the rest of a first request, and for
-/// an HTTP/2 client to confirm that it sends no more of them.
+/// How long a closing connection waits for the rest of a first request, for an
+/// event stream to end by itself, and for an HTTP/2 client to confirm that it
+/// sends no more requests.
 const GOODBYE: Duration = Duration::from_secs(1);
 
 /// How long the end of a response may take to reach an HTTP/2 client that opens
@@ -98,12 +99,9 @@ impl State {
         let goodbye = closing_at + GOODBYE;
 
         Some(match self.version {
-            None => goodbye,
-            Some(Version::HTTP_2) if endless => goodbye.max(self.active_at + GOODBYE),
+            Some(_) if endless => goodbye.max(self.active_at + GOODBYE),
             Some(Version::HTTP_2) => goodbye.max(self.active_at + LAST_BYTES),
-            // Nothing else can be open on it.
-            Some(_) if endless => closing_at,
-            Some(_) => goodbye,
+            _ => goodbye,
         })
     }
 }
@@ -160,9 +158,8 @@ impl Activity {
     /// 4. It is closing:
     ///    - A new connection waits [`RECENT`] for its first request to be read.
     ///    - Responses under way are finished, however long they take.
-    ///    - Event streams and tunnels, which may never end, are not waited for.
-    ///      HTTP/1.1 has nothing else open then and is dropped. HTTP/2 has
-    ///      [`GOODBYE`] for requests that were on their way.
+    ///    - Event streams and tunnels, which may never end, have [`GOODBYE`] to
+    ///      do so.
     ///    - With nothing open it ends by itself, or is dropped after [`GOODBYE`],
     ///      and over HTTP/2 no sooner than [`LAST_BYTES`] after its last response.
     ///
@@ -268,7 +265,11 @@ impl OpenRequest {
     }
 
     pub(super) fn becomes_event_stream(&mut self) {
-        self.activity.lock().event_streams += 1;
+        let mut state = self.activity.lock();
+
+        state.event_streams += 1;
+        state.active_at = Instant::now();
+        drop(state);
         self.event_stream = true;
     }
 
@@ -563,10 +564,15 @@ mod tests {
                 Finish(21.0),
             ),
             // Only what may never end is open.
-            (closed(10.0, connection(HTTP1, &[EventStream])), 10.0, End),
+            (
+                closed(10.0, connection(HTTP1, &[EventStream])),
+                10.0,
+                Finish(11.0),
+            ),
+            (closed(10.0, connection(HTTP1, &[EventStream])), 11.0, End),
             (
                 closed(10.0, writing(connection(HTTP1, &[EventStream]))),
-                10.0,
+                11.0,
                 End,
             ),
             (
@@ -675,6 +681,24 @@ mod tests {
         };
 
         assert_eq!(ends, 20.0 + 1.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_stream_that_begins_during_a_close_has_time_to_end() {
+        for version in [HTTP1, HTTP2] {
+            let limits = ConnectionLimits::default();
+            let activity = Arc::new(Activity::new());
+            let mut response = PendingResponse.begin(&activity, version).expect("open");
+
+            activity.close();
+            let (ends, _open) = tokio::join!(until_end(&activity, &limits), async {
+                tokio::time::sleep(seconds(20.5)).await;
+                response.becomes_event_stream();
+                response
+            });
+
+            assert_eq!(ends, 20.5 + 1.0, "{version:?}");
+        }
     }
 
     /// In one piece, its request would end before the client has taken any of it.

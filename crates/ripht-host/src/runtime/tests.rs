@@ -1,6 +1,10 @@
+use std::num::NonZeroUsize;
+
 use serde::Deserialize;
 
 use super::*;
+use crate::host::{Drain, MaintenanceWake};
+use crate::{HostFact, RequestId, RequestOutcome, fact_channel};
 
 /// Only a hang takes this long, and less than the `sleep 30` a test starts.
 const LIMIT: Duration = Duration::from_secs(20);
@@ -647,6 +651,7 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
                 control: None,
                 host_port: None,
                 children_ready: |_| std::future::ready(()),
+                observer: None,
             },
         )
         .await
@@ -877,6 +882,7 @@ async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
                     reported.lock().expect("reports").push(children);
                     std::future::ready(())
                 },
+                observer: None,
             },
         )
         .await
@@ -910,6 +916,7 @@ async fn a_request_whose_client_left_already_is_not_sent_to_the_worker() {
                 control: None,
                 host_port: None,
                 children_ready: |_| std::future::ready(()),
+                observer: None,
             },
         )
         .await
@@ -958,10 +965,80 @@ async fn a_worker_finishes_the_request_of_a_client_that_left_before_its_control(
                 control: Some(control),
                 host_port: None,
                 children_ready: |_| std::future::ready(()),
+                observer: None,
             },
         )
         .await
         .expect("the request completes");
+}
+
+/// The client leaves while the frames wait for it.
+#[tokio::test]
+async fn a_request_records_what_php_reported_to_a_client_that_left() {
+    let (mut worker, mut output) = scripted_worker();
+    let (request_id, identity) = (7, worker.identity());
+    for frame in [
+        WorkerResponseFrame::Head {
+            request_id,
+            identity,
+            status: 500,
+            headers: Vec::new(),
+        },
+        WorkerResponseFrame::ResponseEnd {
+            request_id,
+            identity,
+        },
+        WorkerResponseFrame::RequestDone {
+            request_id,
+            identity,
+            report: ripht_php_protocol::WorkerExecutionReport {
+                messages_left_out: 3,
+                ..ripht_php_protocol::WorkerExecutionReport::success(500)
+            },
+        },
+    ] {
+        output.write_all(&framed(&frame)).await.expect("frame");
+    }
+    let (request, ()) = axum::http::Request::new(()).into_parts();
+    let (facts, mut published) =
+        fact_channel(NonZeroUsize::new(8).expect("capacity")).expect("facts");
+    let drain = Drain::new(MaintenanceWake::channel().0);
+    let observer = AccessObserver::new(
+        RequestId::new(request_id).expect("request ID"),
+        &request,
+        facts,
+        drain.expect_record(),
+    );
+    let (frames, client) = mpsc::channel(8);
+    let (_cancel, canceled) = watch::channel(None);
+
+    worker
+        .execute(
+            request_id,
+            (),
+            true,
+            tokio::time::Instant::now() + LIMIT,
+            canceled,
+            RequestSinks {
+                frames,
+                control: None,
+                host_port: None,
+                children_ready: |_| std::future::ready(()),
+                observer: Some(&observer),
+            },
+        )
+        .await
+        .expect("the request completes");
+    assert_eq!(client.len(), 3, "the frames wait");
+    drop((client, observer));
+
+    let Ok(HostFact::RequestCompleted(completion)) = published.try_receive() else {
+        panic!("no completion");
+    };
+    assert_eq!(completion.status_code, 499);
+    assert_eq!(completion.outcome, RequestOutcome::ClientClosed);
+    let report = completion.php.expect("PHP's report");
+    assert_eq!(report.messages_left_out, 3);
 }
 
 /// The call ends only once the report was delivered.

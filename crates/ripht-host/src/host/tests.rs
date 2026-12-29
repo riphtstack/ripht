@@ -254,7 +254,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         state: WorkerState::Idle,
         request_count: 3,
         last_request_id: Some(11),
-        prespawned_children: 2,
+        children_ready_at_start: 2,
     };
     let initial_status = HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
         HostSnapshotOrigin::allocate().initial_cursor(),

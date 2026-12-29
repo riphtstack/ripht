@@ -176,7 +176,7 @@ pub(super) fn main() -> ExitCode {
         }
     };
 
-    if ripht::advanced::serve::worker::is_worker_process() {
+    if ripht::advanced::serve::php_worker::is_worker_process() {
         return match run_worker(&process) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

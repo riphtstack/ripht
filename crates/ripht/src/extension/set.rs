@@ -412,15 +412,7 @@ fn ensure_capability_available(
     extension: &ExtensionName,
     capability: Capability,
 ) -> Result<(), ExtensionError> {
-    let compiled = match capability {
-        Capability::Host => cfg!(feature = "serve"),
-        Capability::PhpNative => cfg!(feature = "native"),
-        Capability::Duplex => cfg!(feature = "native"),
-        Capability::Offload => cfg!(feature = "native"),
-        Capability::HostCall => cfg!(all(feature = "serve", feature = "native")),
-    };
-
-    if compiled {
+    if capability.missing_features().is_empty() {
         return Ok(());
     }
 

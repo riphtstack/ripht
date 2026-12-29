@@ -37,8 +37,6 @@ mod children;
 pub(crate) use children::CHILD_EMBEDDED_CACHE_ENV;
 #[cfg(feature = "serve")]
 pub(crate) use children::CHILD_ENV;
-#[cfg(feature = "serve")]
-pub(crate) use children::is_php_child;
 mod duplex;
 mod endpoint;
 mod mac;

@@ -385,7 +385,7 @@ impl PhpResponseEvent {
     ///
     /// [`ProtocolError::UnsupportedFrame`] for a frame the worker transport
     /// handles itself and never forwards.
-    fn from_frame(frame: &WorkerResponseFrame) -> Result<Self, ProtocolError> {
+    pub(crate) fn from_frame(frame: &WorkerResponseFrame) -> Result<Self, ProtocolError> {
         Ok(match frame {
             WorkerResponseFrame::TraceSelectionRefused { .. }
             | WorkerResponseFrame::HostRequest { .. }
@@ -630,7 +630,7 @@ pub struct HostRuntime<I, P> {
 /// - Subscribe to request completions, PHP traces, and worker events ([`Self::subscribe_facts`]).
 /// - Roll every worker to a fresh PHP generation with the listener open ([`Self::roll_workers`]).
 /// - Update PHP function trace patterns live without restarting ([`Self::set_trace_patterns`]).
-/// - Stop accepting traffic and drain or force-stop the pool ([`Self::request_shutdown`], [`Self::shutdown`], [`Self::wait_stopped`]).
+/// - Stop accepting traffic and drain or force-stop the pool ([`Self::request_shutdown`], [`Self::shutdown`], [`Self::wait`]).
 #[derive(Clone)]
 pub struct HostControl {
     control: mpsc::Sender<ControlCommand>,
@@ -1404,7 +1404,7 @@ impl HostControl {
     ///
     /// Returns a typed runtime error when shutdown cleanup fails or the
     /// supervisor is no longer available.
-    pub async fn wait_stopped(&self) -> Result<ShutdownOutcome, RuntimeError> {
+    pub async fn wait(&self) -> Result<ShutdownOutcome, RuntimeError> {
         let (result_tx, result_rx) = oneshot::channel();
 
         self.control
@@ -1428,7 +1428,7 @@ impl HostControl {
         request: ShutdownRequest,
     ) -> Result<ShutdownOutcome, RuntimeError> {
         self.request_shutdown(request).await?;
-        self.wait_stopped().await
+        self.wait().await
     }
 }
 
@@ -1586,9 +1586,6 @@ where
                 return Err(error);
             }
         };
-        if let Some(observer) = &self.observer {
-            observer.observe_php_event(&event);
-        }
         let result = self
             .adapter
             .as_mut()

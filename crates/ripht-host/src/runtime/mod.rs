@@ -39,6 +39,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::TimeoutPhase;
+use crate::access::AccessObserver;
 use crate::host::HostRequestPort;
 use crate::pool::WorkerStopReason;
 #[cfg(unix)]

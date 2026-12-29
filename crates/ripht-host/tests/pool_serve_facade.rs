@@ -797,7 +797,7 @@ fn dropping_server_outside_runtime_context_reaps_workers() {
         assert!(!accepts_connections(address).await);
         assert_eq!(
             retained_control
-                .wait_stopped()
+                .wait()
                 .await
                 .expect("retained control observes exact cleanup")
                 .snapshot

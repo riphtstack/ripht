@@ -408,6 +408,7 @@ where
                             .send(SlotEvent::ChildrenReady { identity, count })
                             .await;
                     },
+                    observer: observer.observer(),
                 },
             )
             .await;

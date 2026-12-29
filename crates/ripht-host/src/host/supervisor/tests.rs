@@ -1394,7 +1394,7 @@ async fn join_error_recovers_exact_owner_before_terminal_completion() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn wait_stopped_remains_pending_until_failed_reap_is_retried() {
+async fn wait_remains_pending_until_failed_reap_is_retried() {
     let faults = crate::runtime::ProcessFaultControl::default();
     faults.fail_persistently(false, true, true);
     let fixture = runtime_with_real_children(1, &faults);

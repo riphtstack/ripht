@@ -121,7 +121,7 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
         .oneshot(Request::get("/").body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    control.wait_stopped().await?;
+    control.wait().await?;
 
     let server = App::discover(root)?
         .serve("127.0.0.1:0")
