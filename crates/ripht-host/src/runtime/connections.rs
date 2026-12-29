@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ConnectInfo;
-use axum::http::{Method, Request, Version};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, Method, Request, Version};
 use axum::response::Response;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -107,7 +108,6 @@ pub(crate) async fn serve_connections(
             acceptor,
             limits,
         }),
-        limit: limits.max_connections,
         places: Arc::new(Semaphore::new(limits.max_connections)),
         tasks: JoinSet::new(),
         open: HashMap::new(),
@@ -144,7 +144,6 @@ impl Episode {
 
 struct Connections {
     service: Arc<ConnectionService>,
-    limit: usize,
     /// Each open socket holds one, also after an upgrade.
     places: Arc<Semaphore>,
     tasks: JoinSet<()>,
@@ -180,16 +179,17 @@ impl Connections {
         if let Ok(place) = Arc::clone(&self.places).try_acquire_owned() {
             return place;
         }
-        if self.full.begins() {
-            tracing::warn!(
-                target: "ripht::server",
-                event = "connection.limit_reached",
-                limit = self.limit,
-                "connection limit reached; closing idle connections to make room"
-            );
-        }
 
         loop {
+            if self.full.begins() {
+                tracing::warn!(
+                    target: "ripht::server",
+                    event = "connection.limit_reached",
+                    limit = self.service.limits.max_connections,
+                    "connection limit reached; closing idle connections to make room"
+                );
+            }
+
             self.close_longest_idle();
 
             let place = Arc::clone(&self.places).acquire_owned();
@@ -219,8 +219,9 @@ impl Connections {
             );
         }
 
-        // Most often the process has no file left for it.
-        self.close_longest_idle();
+        if is_out_of_files(&error) {
+            self.close_longest_idle();
+        }
 
         tokio::select! {
             Some(ended) = self.tasks.join_next_with_id() => self.forget(ended),
@@ -331,7 +332,9 @@ impl ConnectionService {
             Arc::clone(&activity),
         );
         let service = service_fn(|request: Request<Incoming>| {
-            self.answer(request, connection, OpenRequest::begin(&activity))
+            let open = OpenRequest::begin(&activity, request.version());
+
+            self.answer(request, connection, open)
         });
         let mut builder = Builder::new(TokioExecutor::new());
 
@@ -368,12 +371,11 @@ impl ConnectionService {
 
     fn answer(
         &self,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         connection: Connection,
         mut open: OpenRequest,
     ) -> impl Future<Output = Result<Response<AnswerBody>, Infallible>> + Send + 'static {
         let tunnels = request.method() == Method::CONNECT && request.version() == Version::HTTP_2;
-        let mut request = request;
 
         request.extensions_mut().insert(ConnectInfo(connection));
         request.extensions_mut().insert(open.closed_by_server());
@@ -385,9 +387,30 @@ impl ConnectionService {
 
             if tunnels && response.status().is_success() {
                 open.becomes_tunnel();
+            } else if is_event_stream(response.headers()) {
+                open.becomes_event_stream();
             }
 
             Ok(response.map(|body| AnswerBody::new(body, open)))
         }
     }
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.as_bytes().split(|byte| *byte == b';').next())
+        .is_some_and(|mime| mime.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
+}
+
+/// Whether this process or the system has no file left for a connection.
+fn is_out_of_files(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EMFILE, libc::ENFILE];
+    #[cfg(windows)]
+    let codes = [windows_sys::Win32::Networking::WinSock::WSAEMFILE];
+
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
 }

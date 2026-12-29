@@ -381,6 +381,130 @@ async fn an_idle_http2_connection_is_closed() {
     stop(server).await;
 }
 
+/// The start of an HTTP/2 connection whose client gives its answers no room.
+fn http2_start() -> Vec<u8> {
+    const INITIAL_WINDOW_OF_ZERO: [u8; 6] = [0, 4, 0, 0, 0, 0];
+
+    [
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        frame(0x4, 0, 0, &INITIAL_WINDOW_OF_ZERO).as_slice(),
+    ]
+    .concat()
+}
+
+/// A request for `path` on the first stream of an HTTP/2 connection.
+fn http2_get(path: &str) -> Vec<u8> {
+    const END_OF_REQUEST: u8 = 0x1 | 0x4;
+    const HOST: &[u8] = b"localhost";
+    let text = |name: u8, value: &[u8]| [&[name, value.len() as u8], value].concat();
+    let (method_get, scheme_http) = (0x82, 0x86);
+    let fields = [
+        vec![method_get, scheme_http],
+        text(0x4, path.as_bytes()),
+        text(0x1, HOST),
+    ];
+
+    frame(0x1, END_OF_REQUEST, 1, &fields.concat())
+}
+
+fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+    let head = [0, 0, payload.len() as u8, kind, flags, 0, 0, 0, stream];
+
+    [&head, payload].concat()
+}
+
+/// The server answers them, whether or not its client takes anything else.
+#[tokio::test]
+async fn pings_keep_no_http2_connection_open() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .connection_idle_timeout(IDLE)
+        .write_timeout(WRITE_TIMEOUT)
+        .start()
+        .await
+        .expect("server");
+    let pings = frame(0x6, 0, 0, b"any data").repeat(4);
+
+    for (phase, request) in [
+        ("without a request", Vec::new()),
+        (
+            "with an answer it takes nothing of",
+            http2_get("/large.bin"),
+        ),
+    ] {
+        let mut client = connect(&server).await;
+
+        client.write_all(&http2_start()).await.expect("send");
+        client.write_all(&request).await.expect("send");
+        tokio::time::timeout(IDLE + LATE, async {
+            while client.write_all(&pings).await.is_ok() {
+                tokio::time::sleep(IDLE / 8).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("a connection {phase} stayed open"));
+    }
+
+    stop(server).await;
+}
+
+/// Opens a WebSocket on an HTTP/2 connection, as its client sees it.
+async fn http2_websocket(
+    client: &mut h2::client::SendRequest<Bytes>,
+) -> (h2::SendStream<Bytes>, h2::RecvStream) {
+    let mut request = Request::connect("http://localhost/upgrade")
+        .body(())
+        .expect("request");
+
+    request
+        .extensions_mut()
+        .insert(h2::ext::Protocol::from_static("websocket"));
+
+    let (response, sending) = client.send_request(request, false).expect("send request");
+    let response = response.await.expect("response");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    (sending, response.into_body())
+}
+
+#[tokio::test]
+async fn an_http2_connection_ends_with_its_last_websocket() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .connection_idle_timeout(IDLE)
+        .write_timeout(WRITE_TIMEOUT)
+        .start()
+        .await
+        .expect("server");
+    let (mut client, body, mut connection) = http2_body(&server, "/asset.txt").await;
+
+    drop(body);
+
+    let (mut sending, mut receiving) = http2_websocket(&mut client).await;
+
+    assert!(
+        tokio::time::timeout(IDLE * 3, &mut connection)
+            .await
+            .is_err(),
+        "the connection ended with its WebSocket open"
+    );
+    sending
+        .send_data(Bytes::from_static(b"x"), false)
+        .expect("a byte to echo");
+    assert_eq!(
+        receiving.data().await.expect("an echo").expect("data"),
+        Bytes::from_static(b"x")
+    );
+    drop((sending, receiving));
+    tokio::time::timeout(LATE, connection)
+        .await
+        .expect("the connection outlived its WebSocket")
+        .expect("connection task")
+        .expect("a clean end");
+
+    stop(server).await;
+}
+
 #[tokio::test]
 async fn php_and_files_refuse_connect() {
     let temp = TempDir::new().expect("tempdir");
@@ -509,6 +633,28 @@ async fn an_http2_client_that_takes_no_bytes_is_closed() {
     stop(server).await;
 }
 
+/// The idle limit, which the server waits for until the request, is far longer.
+#[tokio::test]
+async fn an_http2_client_that_takes_no_bytes_of_a_later_request_is_closed() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .write_timeout(WRITE_TIMEOUT)
+        .start()
+        .await
+        .expect("server");
+    let mut client = connect(&server).await;
+
+    client.write_all(&http2_start()).await.expect("send");
+    tokio::time::sleep(WRITE_TIMEOUT / 2).await;
+    client
+        .write_all(&http2_get("/large.bin"))
+        .await
+        .expect("request");
+    until_closed(&mut client).await;
+
+    stop(server).await;
+}
+
 #[tokio::test]
 async fn an_http2_client_that_reads_slowly_gets_everything() {
     let temp = TempDir::new().expect("tempdir");
@@ -517,8 +663,20 @@ async fn an_http2_client_that_reads_slowly_gets_everything() {
         .start()
         .await
         .expect("server");
-    let started = Instant::now();
-    let (_client, mut body, _connection) = http2_body(&server, "/large.bin").await;
+
+    for path in ["/large.bin", "/whole"] {
+        let started = Instant::now();
+        let (_client, body, _connection) = http2_body(&server, path).await;
+
+        assert_eq!(read_slowly(body).await, LARGE, "{path}");
+        assert!(started.elapsed() > WRITE_TIMEOUT * 3);
+    }
+
+    stop(server).await;
+}
+
+/// Reads a body with a pause for every initial window, and returns its length.
+async fn read_slowly(mut body: h2::RecvStream) -> u64 {
     let mut received = 0;
     let mut unreleased = 0;
 
@@ -528,7 +686,6 @@ async fn an_http2_client_that_reads_slowly_gets_everything() {
         received += length as u64;
         unreleased += length;
 
-        // One pause for every initial window.
         if unreleased >= 60_000 {
             tokio::time::sleep(WRITE_TIMEOUT / 20).await;
             body.flow_control()
@@ -537,10 +694,7 @@ async fn an_http2_client_that_reads_slowly_gets_everything() {
         }
     }
 
-    assert_eq!(received, LARGE);
-    assert!(started.elapsed() > WRITE_TIMEOUT * 3);
-
-    stop(server).await;
+    received
 }
 
 /// Whether the server has closed the connection, which sent nothing more.
@@ -652,6 +806,41 @@ async fn a_new_connection_is_not_closed_before_its_request_is_read() {
         assert!(first.ends_with("static"), "{first}");
         assert!(second.ends_with("static"), "{second}");
     }
+
+    stop(server).await;
+}
+
+/// It counts as idle, but its first request may be on its way.
+#[tokio::test]
+async fn a_client_that_is_sending_its_first_request_is_not_closed_to_make_room() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .max_connections(places(1))
+        .start()
+        .await
+        .expect("server");
+    let mut first = connect(&server).await;
+
+    first
+        .write_all(b"GET /asset.txt HTTP/1.1\r\n")
+        .await
+        .expect("half a request");
+
+    let mut second = connect(&server).await;
+    let (first, second) = tokio::join!(
+        async {
+            tokio::time::sleep(IDLE).await;
+            first
+                .write_all(b"Host: localhost\r\n\r\n")
+                .await
+                .expect("the other half");
+            answer(&mut first).await
+        },
+        exchange(&mut second, "/asset.txt")
+    );
+
+    assert!(first.ends_with("static"), "{first}");
+    assert!(second.ends_with("static"), "{second}");
 
     stop(server).await;
 }
@@ -1025,6 +1214,163 @@ async fn a_graceful_stop_reads_the_request_of_a_new_connection() {
         stopped.expect("shutdown");
         assert!(answered.ends_with("static"), "{answered}");
     }
+}
+
+#[tokio::test]
+async fn a_graceful_stop_answers_a_first_request_that_is_half_sent() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let mut client = connect(&server).await;
+
+    client
+        .write_all(b"GET /asset.txt HTTP/1.1\r\n")
+        .await
+        .expect("half a request");
+    tokio::time::sleep(IDLE / 2).await;
+
+    let (stopped, answered) = tokio::join!(server.shutdown(drain()), async {
+        tokio::time::sleep(IDLE / 2).await;
+        client
+            .write_all(b"Host: localhost\r\n\r\n")
+            .await
+            .expect("the other half");
+        answer(&mut client).await
+    });
+
+    stopped.expect("shutdown");
+    assert!(answered.ends_with("static"), "{answered}");
+}
+
+#[tokio::test]
+async fn an_http2_client_without_a_request_is_told_to_send_none() {
+    const GOAWAY: u8 = 0x7;
+
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let mut client = connect(&server).await;
+
+    client.write_all(&http2_start()).await.expect("send");
+    // The server's settings.
+    client.peek(&mut [0; 1]).await.expect("an answer");
+
+    let (stopped, received) = tokio::join!(server.shutdown(drain()), until_closed(&mut client));
+
+    stopped.expect("shutdown");
+
+    let mut frames = received.as_slice();
+    let mut kinds = Vec::new();
+
+    while let [_, high, low, kind, ..] = *frames {
+        kinds.push(kind);
+        frames = &frames[9 + usize::from(u16::from_be_bytes([high, low]))..];
+    }
+
+    assert!(kinds.contains(&GOAWAY), "{kinds:?}");
+}
+
+/// Their clients connect again by themselves.
+#[tokio::test]
+async fn a_graceful_stop_waits_for_no_event_stream() {
+    let temp = TempDir::new().expect("tempdir");
+
+    for http2 in [false, true] {
+        let server = server(&temp).start().await.expect("server");
+        let facts = server.control().subscribe_facts();
+        let mut http1_streams = Vec::new();
+        let mut http2_streams = Vec::new();
+
+        // This script ends once it learns that its client left.
+        for path in ["/sse-disconnect", "/events"] {
+            if http2 {
+                let mut stream = http2_body(&server, path).await;
+
+                stream.1.data().await.expect("an event").expect("data");
+                http2_streams.push(stream);
+            } else {
+                let mut client = connect(&server).await;
+
+                client
+                    .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                    .await
+                    .expect("request");
+                read_until(&mut client, "data: first").await;
+                http1_streams.push(client);
+            }
+        }
+
+        tokio::time::timeout(LATE, server.shutdown(drain()))
+            .await
+            .unwrap_or_else(|_| panic!("the stop waited, HTTP/2: {http2}"))
+            .expect("shutdown");
+        assert_eq!(records(facts), ["/sse-disconnect 200 canceled"]);
+    }
+}
+
+#[tokio::test]
+async fn a_graceful_stop_waits_for_no_websocket() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let mut http1 = connect(&server).await;
+    let (mut http2, _body, _connection) = http2_body(&server, "/asset.txt").await;
+
+    http1
+        .write_all(b"GET /upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n")
+        .await
+        .expect("request");
+    read_until(&mut http1, "\r\n\r\n").await;
+
+    let _websocket = http2_websocket(&mut http2).await;
+
+    tokio::time::timeout(LATE, server.shutdown(drain()))
+        .await
+        .expect("the stop waited for a WebSocket")
+        .expect("shutdown");
+}
+
+/// All three share one HTTP/2 connection.
+#[tokio::test]
+async fn a_download_beside_an_event_stream_and_a_websocket_is_finished() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let (mut client, mut events, _connection) = http2_body(&server, "/events").await;
+
+    events.data().await.expect("an event").expect("data");
+
+    let _websocket = http2_websocket(&mut client).await;
+    let request = Request::get("http://localhost/large.bin")
+        .body(())
+        .expect("request");
+    let (download, _) = client.send_request(request, true).expect("send request");
+    let download = download.await.expect("response").into_body();
+    let started = Instant::now();
+    let (stopped, received) = tokio::join!(server.shutdown(drain()), read_slowly(download));
+
+    stopped.expect("shutdown");
+    assert_eq!(received, LARGE);
+    // Longer than an event stream alone would last.
+    assert!(started.elapsed() > Duration::from_secs(2));
+}
+
+/// The upload no longer needs a worker, so nothing is left to wait for.
+#[tokio::test]
+async fn a_graceful_stop_ends_when_the_last_upload_is_given_up() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let mut upload = connect(&server).await;
+
+    begin_upload(&mut upload).await;
+    tokio::time::sleep(IDLE / 4).await;
+
+    let stopping = tokio::spawn(server.shutdown(drain()));
+
+    tokio::time::sleep(IDLE / 4).await;
+    assert!(!stopping.is_finished());
+    drop(upload);
+    tokio::time::timeout(LATE, stopping)
+        .await
+        .expect("the stop waited for a client that left")
+        .expect("task")
+        .expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread")]

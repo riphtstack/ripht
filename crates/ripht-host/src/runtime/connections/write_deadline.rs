@@ -87,25 +87,10 @@ impl<S: Unpin> WriteDeadline<S> {
         }
     }
 
-    fn guard_write(
-        &mut self,
-        cx: &mut Context<'_>,
-        write: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<usize>>,
-    ) -> Poll<io::Result<usize>> {
-        let written = ready!(self.guard(cx, write))?;
-
-        self.activity.wrote(written);
-
-        Poll::Ready(Ok(written))
-    }
-
     fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
         if let Deadline::Clear = self.deadline {
-            let Some(at) = Instant::now().checked_add(self.timeout) else {
-                return Poll::Ready(io::Error::other(
-                    "timeout exceeds the monotonic clock range",
-                ));
-            };
+            let at = Instant::now() + self.timeout;
+
             match &mut self.sleep {
                 Some(sleep) => sleep.as_mut().reset(at),
                 None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
@@ -139,7 +124,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.get_mut()
-            .guard_write(cx, |inner, cx| inner.poll_write(cx, buf))
+            .guard(cx, |inner, cx| inner.poll_write(cx, buf))
     }
 
     fn poll_write_vectored(
@@ -148,7 +133,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         self.get_mut()
-            .guard_write(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
+            .guard(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
