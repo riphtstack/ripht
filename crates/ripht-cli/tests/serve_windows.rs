@@ -275,6 +275,33 @@ fn ripht_use_opens_its_store_after_setup() {
 }
 
 #[test]
+fn doctor_checks_the_php_that_cargo_links() {
+    let release = Release::new();
+    let app = release.app();
+    let target = format!("{}-pc-windows-msvc", std::env::consts::ARCH);
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"cedar-web\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::create_dir(app.join(".cargo")).unwrap();
+
+    for settings in [String::new(), format!("[build]\ntarget = \"{target}\"\n")] {
+        fs::write(app.join(".cargo").join("config.toml"), &settings).unwrap();
+        let output = release
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .env("RIPHT_PHP_SAPI_PREFIX", support::build_prefix())
+            .args(["doctor", "--cargo", "--json"])
+            .output()
+            .unwrap();
+
+        let report = json_report(&output, "doctor", true);
+        assert_eq!(report["data"]["target"], target);
+        assert_eq!(report["data"]["cargo"]["php_version"], PHP_VERSION);
+    }
+}
+
+#[test]
 fn doctor_runs_the_build_ripht_php_build_names() {
     let release = Release::new();
     release.setup();
@@ -674,9 +701,8 @@ impl Server {
         assert_ne!(sent, 0, "Ctrl-Break: {}", std::io::Error::last_os_error());
     }
 
-    /// Runs [`close_console_helper`] against this server.
     /// Sends `event` to the server's console; `false` when the console has no
-    /// window to close.
+    /// window to close. [`close_console_helper`] does it from its own process.
     fn send(&self, event: &str) -> bool {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "close_console_helper", "--nocapture"])

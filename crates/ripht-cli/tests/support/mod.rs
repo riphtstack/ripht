@@ -243,14 +243,13 @@ pub fn stock_php() -> PathBuf {
 }
 
 /// The PHP prefix this build links, selected as the build selects it.
-#[cfg(unix)]
 pub fn build_prefix() -> PathBuf {
-    let home = std::env::var("HOME").ok();
+    let home = std::env::home_dir();
     let version = std::env::var_os(ripht_runtime_manifest::PHP_VERSION_ENV)
         .map(|value| value.to_string_lossy().into_owned());
     let explicit = std::env::var_os(ripht_runtime_manifest::PHP_PREFIX_ENV).map(PathBuf::from);
     let candidates = ripht_runtime_manifest::prefix_candidates(
-        home.as_deref(),
+        home.as_deref().and_then(Path::to_str),
         version.as_deref(),
         explicit.as_deref(),
     )
@@ -522,6 +521,8 @@ pub fn target_env() -> &'static str {
         "musl"
     } else if cfg!(target_env = "gnu") {
         "gnu"
+    } else if cfg!(target_env = "msvc") {
+        "msvc"
     } else {
         ""
     }

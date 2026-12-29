@@ -17,7 +17,7 @@
 
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::fmt::{self, Display};
+use std::fmt::Display;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -603,8 +603,8 @@ fn server_port(port: &str) -> Option<u16> {
 pub(super) struct SignalExit(pub(super) SignalStop);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-impl fmt::Display for SignalExit {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for SignalExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "ended by {:?}", self.0.signal)
     }
 }

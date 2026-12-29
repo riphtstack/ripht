@@ -121,11 +121,14 @@ pub(crate) enum Source {
     Ripht,
     Os,
     #[cfg_attr(
-        windows,
+        all(windows, not(test)),
         expect(dead_code, reason = "Windows runs no php of a stored build")
     )]
     Php,
-    #[cfg_attr(windows, expect(dead_code, reason = "Windows runs no static-php-cli"))]
+    #[cfg_attr(
+        all(windows, not(test)),
+        expect(dead_code, reason = "Windows runs no static-php-cli")
+    )]
     Spc,
     Composer,
     Cargo,

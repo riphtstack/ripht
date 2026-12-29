@@ -352,17 +352,25 @@ fn inconclusive(error: &io::Error) -> BuildChoice {
     choice
 }
 
+/// The last part of the target `ripht` was built for, empty on macOS.
+const TARGET_ENV: &str = if cfg!(target_env = "gnu") {
+    "gnu"
+} else if cfg!(target_env = "musl") {
+    "musl"
+} else if cfg!(target_env = "msvc") {
+    "msvc"
+} else {
+    ""
+};
+
 fn host_target() -> String {
     let arch = std::env::consts::ARCH;
     if cfg!(target_os = "macos") {
         format!("{arch}-apple-darwin")
+    } else if cfg!(windows) {
+        format!("{arch}-pc-windows-{TARGET_ENV}")
     } else {
-        let environment = if cfg!(target_env = "musl") {
-            "musl"
-        } else {
-            "gnu"
-        };
-        format!("{arch}-unknown-linux-{environment}")
+        format!("{arch}-unknown-linux-{TARGET_ENV}")
     }
 }
 
@@ -384,7 +392,7 @@ fn configured_cargo_choice(
         ),
         _ => format!("from {key}"),
     };
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::home_dir();
     let explicit = env(PHP_PREFIX_ENV).map(PathBuf::from);
     let mut generation = None;
     let (selected, origin, prefix_origin) = if explicit.is_some() {
@@ -444,17 +452,10 @@ fn configured_cargo_choice(
         version.as_deref(),
         selected.as_deref(),
     )?;
-    let environment = if cfg!(target_env = "gnu") {
-        "gnu"
-    } else if cfg!(target_env = "musl") {
-        "musl"
-    } else {
-        ""
-    };
     let prefix = select_php_prefix(
         std::env::consts::OS,
         std::env::consts::ARCH,
-        environment,
+        TARGET_ENV,
         &candidates,
         query_libs,
     )
