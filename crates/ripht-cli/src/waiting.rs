@@ -27,8 +27,9 @@ pub(crate) fn lock(file: &File, announces: bool) -> io::Result<()> {
     file.lock()
 }
 
-/// Once in this process, however often it waits.
 fn announce() {
+    /// Whether the line is written: once, however often this command waits.
+    /// It mirrors the process's one stderr.
     static ANNOUNCED: Once = Once::new();
 
     ANNOUNCED.call_once(|| {

@@ -4,11 +4,10 @@
 //! The runtime floor does so for `SIGINT` and `SIGTERM`. A program that catches a
 //! signal itself (`pcntl_signal`) keeps its own handler.
 
-use std::io::{self, PipeReader, Read};
+use std::io::{self, PipeReader, PipeWriter, Read};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -16,20 +15,28 @@ use std::time::Duration;
 use libc::c_int;
 use nix::errno::Errno;
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, sigaction, signal};
-use nix::unistd::{getpid, write};
+use nix::unistd::{Pid, getpid, write};
 use ripht_console::session;
 
 /// How long an open console may take to give the terminal back.
 const CLOSE_LIMIT: Duration = Duration::from_millis(600);
 
-/// The sockets of the open consoles.
+/// The sockets of the open consoles, which the watcher closes.
+/// It mirrors the process's one signal disposition.
 static CONSOLES: Mutex<Vec<UnixStream>> = Mutex::new(Vec::new());
+/// Wakes the watcher after a console closed.
+/// It mirrors the process's one signal disposition.
 static CONSOLE_CLOSED: Condvar = Condvar::new();
 
-/// The process whose watcher reads the signals. A `pcntl_fork` child has none.
-static WATCHING_PROCESS: AtomicI32 = AtomicI32::new(0);
-/// The descriptor the handler writes a signal to, open until the process ends.
-static WATCHER: AtomicI32 = AtomicI32::new(-1);
+/// Who the handler gives a signal to, `None` when no thread could start.
+/// It mirrors the process's one signal disposition, which the handler reads.
+static WATCHER: OnceLock<Option<Watcher>> = OnceLock::new();
+
+struct Watcher {
+    /// The process with the watching thread. A `pcntl_fork` child has none.
+    process: Pid,
+    signals: PipeWriter,
+}
 
 /// Serves one console over `socket`.
 pub(crate) fn serve_console(socket: UnixStream) {
@@ -51,8 +58,7 @@ fn consoles() -> MutexGuard<'static, Vec<UnixStream>> {
 /// Handles each signal that has its default action. Without a watcher the
 /// signals keep it.
 fn watch_signals() {
-    static HAS_WATCHER: OnceLock<bool> = OnceLock::new();
-    if !HAS_WATCHER.get_or_init(|| start_watcher().is_ok()) {
+    if WATCHER.get_or_init(|| start_watcher().ok()).is_none() {
         return;
     }
 
@@ -80,22 +86,23 @@ fn has_default_action(signal: Signal) -> bool {
 }
 
 /// The console's thread blocks every signal, and a thread it starts does too.
-fn start_watcher() -> io::Result<()> {
-    let (signals, writer) = io::pipe()?;
+fn start_watcher() -> io::Result<Watcher> {
+    let (received, signals) = io::pipe()?;
     thread::Builder::new()
         .name("ripht-console-signals".to_owned())
-        .spawn(move || end_after_consoles(signals))?;
-    WATCHING_PROCESS.store(getpid().as_raw(), Ordering::Relaxed);
-    WATCHER.store(writer.into_raw_fd(), Ordering::Release);
-    Ok(())
+        .spawn(move || end_after_consoles(received))?;
+
+    Ok(Watcher {
+        process: getpid(),
+        signals,
+    })
 }
 
 extern "C" fn on_signal(number: c_int) {
     let errno = Errno::last_raw();
-    if getpid().as_raw() == WATCHING_PROCESS.load(Ordering::Relaxed) {
-        // SAFETY: the descriptor stays open until the process ends.
-        let watcher = unsafe { BorrowedFd::borrow_raw(WATCHER.load(Ordering::Acquire)) };
-        let _ = write(watcher, &[number as u8]);
+    let watcher = WATCHER.get().and_then(Option::as_ref);
+    if let Some(watcher) = watcher.filter(|watcher| watcher.process == getpid()) {
+        let _ = write(&watcher.signals, &[number as u8]);
     } else if let Ok(number) = Signal::try_from(number) {
         end_by(number);
     }
@@ -103,9 +110,9 @@ extern "C" fn on_signal(number: c_int) {
 }
 
 /// Waits for a signal, closes the consoles and lets the signal end the process.
-fn end_after_consoles(mut signals: PipeReader) {
+fn end_after_consoles(mut received: PipeReader) {
     let mut number = [0];
-    if signals.read_exact(&mut number).is_err() {
+    if received.read_exact(&mut number).is_err() {
         return;
     }
     let open = consoles();
