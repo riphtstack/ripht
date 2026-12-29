@@ -1203,6 +1203,9 @@ fn is_linked_worker() -> bool {
 /// requests (so `main` should return immediately), and `Ok(false)` in the
 /// parent server process.
 ///
+/// Files and sockets opened before this call stay open in the worker. Forked
+/// workers share them with each other.
+///
 /// If your app registers `App::function`, `App::class`, `App::transform`,
 /// [`App::extensions`], or `App::children`, use [`dispatch_with`] instead so
 /// workers register the exact same set as the server.
@@ -1226,7 +1229,12 @@ pub fn dispatch() -> Result<bool> {
 ///
 /// Because workers re-execute `main`, anything before this call runs in workers
 /// too: keep it cheap and write logs to stderr (stdout carries worker protocol
-/// frames).
+/// frames). Files and sockets opened before this call stay open in the worker,
+/// and forked workers share them with each other.
+///
+/// Launch programs that must run before this call from the main thread: on Linux,
+/// one launched from another thread keeps a thread running until it exits, and
+/// the worker then refuses to start.
 ///
 /// # Errors
 ///
