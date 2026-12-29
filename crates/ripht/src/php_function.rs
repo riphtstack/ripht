@@ -514,7 +514,13 @@ pub enum PhpNativeError {
     LinkedWorkerRequired,
     /// The embedded PHP engine rejected the native registration.
     #[error("PHP could not register the application functions: {0}")]
-    Engine(#[from] SapiError),
+    Engine(SapiError),
+}
+
+impl From<SapiError> for PhpNativeError {
+    fn from(error: SapiError) -> Self {
+        Self::Engine(error)
+    }
 }
 
 enum Registration {

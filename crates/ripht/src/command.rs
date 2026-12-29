@@ -725,9 +725,9 @@ impl fmt::Display for CommandExecutionError {
 impl Error for CommandExecutionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Request(error) => Some(error),
-            Self::Execution(error) => Some(error),
-            Self::Output(error) | Self::Delivery { error, .. } => Some(error),
+            Self::Request(error) => error.source(),
+            Self::Execution(error) => error.source(),
+            Self::Output(error) | Self::Delivery { error, .. } => error.source(),
             Self::InvalidOperand | Self::UnsupportedAction => None,
         }
     }

@@ -311,15 +311,21 @@ pub enum EmbedError {
     },
     /// The application can't be packed.
     #[error("{0}{hint}", hint = exclusion_hint(.0))]
-    Bundle(#[from] ApplicationBundleError),
+    Bundle(ApplicationBundleError),
     /// Reading the application or writing the packed files failed.
-    #[error("{path}: {source}")]
+    #[error("{path}: {error}")]
     Io {
         /// The path of the failed operation.
         path: PathBuf,
         /// The underlying error.
-        source: io::Error,
+        error: io::Error,
     },
+}
+
+impl From<ApplicationBundleError> for EmbedError {
+    fn from(error: ApplicationBundleError) -> Self {
+        Self::Bundle(error)
+    }
 }
 
 impl fmt::Debug for EmbedError {
@@ -335,10 +341,10 @@ fn exclusion_hint(error: &ApplicationBundleError) -> &'static str {
     }
 }
 
-fn io_error(path: &Path, source: io::Error) -> EmbedError {
+fn io_error(path: &Path, error: io::Error) -> EmbedError {
     EmbedError::Io {
         path: path.to_owned(),
-        source,
+        error,
     }
 }
 

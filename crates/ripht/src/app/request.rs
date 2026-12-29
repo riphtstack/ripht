@@ -46,7 +46,9 @@ impl EngineSetup {
         if !self.transforms.is_empty() && already_configured(&error) {
             return crate::TransformError::PhpAlreadyStarted.into();
         }
-        php_ini::unreadable(&self.ini, &error).map_or(error, Into::into)
+        engine_error(&error)
+            .and_then(|engine| php_ini::unreadable(&self.ini, engine))
+            .map_or(error, Into::into)
     }
 
     fn ensure_same(&self, engine: &Self) -> crate::Result<()> {
@@ -68,16 +70,20 @@ impl EngineSetup {
     }
 }
 
-fn already_configured(error: &crate::Error) -> bool {
-    let error = match error {
-        crate::Error::Initialization(error) => error,
+/// The reason PHP gave when it could not be configured or started.
+fn engine_error(error: &crate::Error) -> Option<&SapiError> {
+    match error {
+        crate::Error::Initialization(error) => Some(error),
         #[cfg(feature = "native")]
-        crate::Error::Native(crate::PhpNativeError::Engine(error)) => error,
-        _ => return false,
-    };
+        crate::Error::Native(crate::PhpNativeError::Engine(error)) => Some(error),
+        _ => None,
+    }
+}
+
+fn already_configured(error: &crate::Error) -> bool {
     matches!(
-        error,
-        SapiError::AlreadyConfigured | SapiError::AlreadyInitialized
+        engine_error(error),
+        Some(SapiError::AlreadyConfigured | SapiError::AlreadyInitialized)
     )
 }
 
@@ -695,9 +701,9 @@ impl fmt::Display for RequestError {
 impl Error for RequestError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Entrypoint { source, .. } => Some(source),
-            Self::Web(error) => Some(error),
-            Self::Cli(error) => Some(error),
+            Self::Entrypoint { source, .. } => source.source(),
+            Self::Web(error) => error.source(),
+            Self::Cli(error) => error.source(),
             Self::MissingConsole(_)
             | Self::EnvVarKey(_)
             | Self::EnvVarValue(_)

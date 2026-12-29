@@ -2164,7 +2164,9 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             }
             Self::PhpVersion(error) => error.fmt(formatter),
             Self::Io(error) => error.fmt(formatter),
-            Self::WorkerEnvironment(_) => formatter.write_str("setting the PHP worker environment"),
+            Self::WorkerEnvironment(error) => {
+                write!(formatter, "setting the PHP worker environment: {error}")
+            }
             Self::RuntimeIdentity(error) => {
                 write!(formatter, "validating runtime identity: {error}")
             }
@@ -2192,18 +2194,18 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
 impl Error for ApplicationWorkerBootstrapError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::PhpBuild(error) => Some(error),
-            Self::PhpVersion(error) => Some(error),
-            Self::Io(error) => Some(error),
-            Self::WorkerEnvironment(error) => Some(error),
-            Self::RuntimeIdentity(error) => Some(error),
-            Self::Configure(error) => Some(error),
-            Self::App(error) => Some(error),
-            Self::EngineStartup(error) => Some(error),
-            Self::EngineConfig(error) => Some(error),
-            Self::PhpIni(error) => Some(error),
+            Self::PhpBuild(error) => error.source(),
+            Self::PhpVersion(error) => error.source(),
+            Self::Io(error) => error.source(),
+            Self::WorkerEnvironment(error) => error.source(),
+            Self::RuntimeIdentity(error) => error.source(),
+            Self::Configure(error) => error.source(),
+            Self::App(error) => error.source(),
+            Self::EngineStartup(error) => error.source(),
+            Self::EngineConfig(error) => error.source(),
+            Self::PhpIni(error) => error.source(),
             #[cfg(feature = "native")]
-            Self::EngineProcess(error) => Some(error),
+            Self::EngineProcess(error) => error.source(),
             #[cfg(feature = "native")]
             Self::HeldStreamsAfterRequest => None,
             Self::ExecutableMismatch { .. } => None,
@@ -2309,7 +2311,6 @@ mod tests {
                 crate::command::CommandConfigError::EmptyIniKey
             )
         );
-        assert!(Error::source(&error).is_some());
     }
 
     #[test]

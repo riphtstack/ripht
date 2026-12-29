@@ -9,59 +9,62 @@ use crate::command::CommandExecutionError;
 /// Wraps failures from Composer discovery, `ripht.toml` configuration,
 /// environment-variable loading, in-process PHP execution, native function/class
 /// registration, source indexing, and HTTP serving. Call [`Error::code`] for a
-/// stable dotted identifier suitable for logs or structured error payloads.
+/// stable identifier suitable for logs or structured error payloads.
+///
+/// The text holds the whole reason in one line. [`source`](std::error::Error::source)
+/// is the source of the wrapped error, which each variant gives directly.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// Composer project discovery failed (missing or unreadable `composer.json`).
     #[cfg(feature = "app")]
-    #[error("{0}")]
+    #[error(transparent)]
     Discovery(#[from] ripht_app::DiscoveryError),
     /// Loading `ripht.toml` or `RIPHT_*` configuration overrides failed.
     #[cfg(feature = "app")]
-    #[error("{0}")]
+    #[error(transparent)]
     Config(#[from] ripht_app::ConfigError),
     /// Building an `ApplicationPlan` failed (for example, `App::php_ini` used
     /// without `App::load_config`).
     #[cfg(feature = "app")]
-    #[error("{0}")]
+    #[error(transparent)]
     Plan(#[from] ripht_app::PlanError),
     /// Preparing an in-process `App` web request or console command failed.
     #[cfg(all(feature = "app", feature = "run"))]
-    #[error("{0}")]
+    #[error(transparent)]
     Request(#[from] crate::app::RequestError),
     /// The application inside this executable could not be unpacked, or its
     /// unpacked files are damaged.
     #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
-    #[error("{0}")]
+    #[error(transparent)]
     Embedded(#[from] crate::app::EmbeddedAppError),
     /// A linked PHP worker process could not start or complete its worker loop.
     #[cfg(feature = "serve")]
-    #[error("{0}")]
+    #[error(transparent)]
     Worker(#[from] crate::ApplicationWorkerError),
     /// Starting, running, or shutting down an HTTP server failed.
     #[cfg(feature = "serve")]
-    #[error("{0}")]
+    #[error(transparent)]
     Serve(#[from] crate::ServeError),
     /// Building an `EnvVars` bundle (or reading a `.env` file) failed.
     #[cfg(feature = "env")]
-    #[error("{0}")]
+    #[error(transparent)]
     EnvVars(#[from] ripht_app::EnvVarsBuildError),
     /// An environment variable value could not be decoded as UTF-8.
     #[cfg(feature = "env")]
-    #[error("{0}")]
+    #[error(transparent)]
     EnvVarValue(#[from] ripht_app::VarError),
     /// Building or registering a `PhpFunction`, `PhpClass`, or `PhpNamespace` failed.
     #[cfg(all(feature = "app", feature = "native"))]
-    #[error("{0}")]
+    #[error(transparent)]
     Native(#[from] crate::PhpNativeError),
     /// The application's transforms cannot apply to PHP in this process.
     #[cfg(feature = "transform")]
-    #[error("{0}")]
+    #[error(transparent)]
     Transform(#[from] crate::TransformError),
     /// Parsing or indexing PHP source files failed.
     #[cfg(feature = "ast")]
-    #[error("{0}")]
+    #[error(transparent)]
     Source(#[from] ripht_php_ast::SourceError),
     /// Another thread is already executing PHP in this process.
     ///
@@ -83,21 +86,21 @@ pub enum Error {
     Reentrant,
     /// Running PHP failed before a normal HTTP status or CLI exit code was produced.
     #[cfg(feature = "run")]
-    #[error("{0}")]
-    Execution(#[source] SapiExecutionError),
+    #[error(transparent)]
+    Execution(SapiExecutionError),
     /// Configuring or starting the embedded PHP SAPI engine failed.
     #[cfg(feature = "run")]
-    #[error("{0}")]
-    Initialization(#[source] SapiError),
+    #[error(transparent)]
+    Initialization(SapiError),
     /// Preparing, running, or writing output for a parsed `Command` failed.
     #[cfg(feature = "run")]
-    #[error("{0}")]
-    Command(#[source] CommandExecutionError),
+    #[error(transparent)]
+    Command(CommandExecutionError),
     /// A function-trace pattern was invalid, or PHP was already started without
     /// tracing enabled.
     #[cfg(feature = "run")]
-    #[error("{0}")]
-    Trace(#[source] TraceError),
+    #[error(transparent)]
+    Trace(TraceError),
 }
 
 impl Error {
@@ -272,5 +275,38 @@ mod tests {
         }
         let startup = CommandExecutionError::Execution(SapiExecutionError::StartupFailed);
         assert_eq!(Error::from(startup).code(), "execution_command_failed");
+    }
+
+    #[test]
+    fn a_cause_in_the_text_is_not_a_source() {
+        let full = || std::io::Error::other("the disk is full");
+        let mut errors = vec![
+            Error::from(SapiError::NotInitialized),
+            Error::from(SapiExecutionError::StartupFailed),
+            Error::from(TraceError::InvalidPattern("A".to_owned())),
+            Error::from(CommandExecutionError::Output(full())),
+            Error::from(CommandExecutionError::Execution(
+                SapiExecutionError::StartupFailed,
+            )),
+        ];
+        #[cfg(feature = "app")]
+        errors.push(Error::from(crate::app::RequestError::Entrypoint {
+            path: "public/index.php".into(),
+            source: full(),
+        }));
+        #[cfg(all(feature = "app", feature = "native"))]
+        errors.push(Error::from(crate::PhpNativeError::from(
+            SapiError::NotInitialized,
+        )));
+        #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
+        errors.push(Error::from(crate::app::EmbeddedAppError::Damaged {
+            path: "ripht/apps".into(),
+            reason: "composer.json is missing".into(),
+        }));
+
+        for error in errors {
+            let source = std::error::Error::source(&error);
+            assert!(source.is_none(), "{error} | {}", source.unwrap());
+        }
     }
 }
