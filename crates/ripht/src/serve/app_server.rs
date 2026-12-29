@@ -532,6 +532,10 @@ impl AppServer {
     /// worker serving until a replacement is ready. With one worker, requests
     /// wait while it restarts. Roll errors are logged via `tracing` and
     /// watching continues until shutdown.
+    ///
+    /// Watch source directories only. A file PHP writes there each time it
+    /// starts, such as a cache, causes one more reload, and then a warning that
+    /// names it instead of another reload.
     #[cfg(feature = "watch")]
     pub fn reload_on_change<P: Into<PathBuf>>(
         mut self,
@@ -1537,6 +1541,7 @@ mod start_error_tests {
 /// Rolling workers when watched files change.
 #[cfg(feature = "watch")]
 mod reload {
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc as std_mpsc;
     use std::time::{Duration, Instant};
@@ -1560,6 +1565,8 @@ mod reload {
     }
 
     struct Running {
+        /// What the watcher watches.
+        paths: Vec<PathBuf>,
         events: mpsc::UnboundedReceiver<Event>,
         /// Dropping it ends the thread that owns the watcher.
         watcher: std_mpsc::Sender<()>,
@@ -1577,13 +1584,14 @@ mod reload {
             if paths.is_empty() {
                 return Ok(Self { running: None });
             }
-            let paths = paths.into_iter().map(|path| root.join(path)).collect();
+            let paths: Vec<PathBuf> = paths.into_iter().map(|path| root.join(path)).collect();
+            let watched = paths.clone();
             let (events_tx, events) = mpsc::unbounded_channel();
             let (watcher, stop) = std_mpsc::channel();
             let (registered_tx, registered) = std_mpsc::channel();
             std::thread::Builder::new()
                 .name("ripht-reload-watch".to_owned())
-                .spawn(move || own_watcher(paths, events_tx, &registered_tx, &stop))
+                .spawn(move || own_watcher(watched, events_tx, &registered_tx, &stop))
                 .map_err(ServeError::io)?;
             registered
                 .recv()
@@ -1596,6 +1604,7 @@ mod reload {
 
             Ok(Self {
                 running: Some(Running {
+                    paths,
                     events,
                     watcher,
                     request,
@@ -1614,16 +1623,17 @@ mod reload {
 
     impl Running {
         async fn roll_on_change(mut self, control: HostControl) {
-            let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+            let mut changes = Changes::new();
+            let mut starts = Starts::ended_now();
             let stopped = control.wait_stopped();
             tokio::pin!(stopped);
 
             loop {
-                let due = batcher.next_deadline();
+                let due = changes.batcher.next_deadline();
                 tokio::select! {
                     _ = &mut stopped => break,
                     event = self.events.recv() => match event {
-                        Some(Ok(event)) => record(&mut batcher, event),
+                        Some(Ok(event)) => changes.record(event, &self.paths),
                         Some(Err(error)) => tracing::warn!(
                             target: "ripht::server",
                             event = "server.reload_watch_failed",
@@ -1633,7 +1643,9 @@ mod reload {
                         None => break,
                     },
                     () = sleep_until(due), if due.is_some() => {
-                        batcher.finish();
+                        if !starts.need_reload(changes.began, changes.finish()) {
+                            continue;
+                        }
                         if let Err(error) = control.roll_workers(self.request).await {
                             tracing::warn!(
                                 target: "ripht::server",
@@ -1642,6 +1654,7 @@ mod reload {
                                 "PHP workers were not replaced: {error}"
                             );
                         }
+                        starts.end();
                     }
                 }
             }
@@ -1649,18 +1662,112 @@ mod reload {
         }
     }
 
-    fn record(batcher: &mut Batcher, event: FilesystemEvent) {
-        let now = Instant::now();
-        if event.needs_rescan {
-            batcher.request_rescan(now);
+    /// One batch of changed files.
+    struct Changes {
+        batcher: Batcher,
+        began: Instant,
+        created: BTreeSet<PathBuf>,
+    }
+
+    impl Changes {
+        fn new() -> Self {
+            Self {
+                batcher: Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH),
+                began: Instant::now(),
+                created: BTreeSet::new(),
+            }
         }
-        // Linux reports every open, including a request reading a watched file.
-        if event.kind == FilesystemEventKind::Accessed {
-            return;
+
+        fn record(&mut self, event: FilesystemEvent, watched: &[PathBuf]) {
+            // Linux reports every open, including a request reading a watched file.
+            if event.kind == FilesystemEventKind::Accessed && !event.needs_rescan {
+                return;
+            }
+            let now = Instant::now();
+            if self.batcher.is_empty() {
+                self.began = now;
+            }
+            // A watcher that lost events can no longer name the file.
+            let paths = match event.needs_rescan && event.paths.is_empty() {
+                true => watched.to_vec(),
+                false => event.paths,
+            };
+            if event.kind == FilesystemEventKind::Created {
+                self.created.extend(paths.iter().cloned());
+            }
+            for path in paths {
+                self.batcher.record(path, ChangeKind::Changed, now);
+            }
         }
-        for path in event.paths {
-            batcher.record(path, ChangeKind::Changed, now);
+
+        /// The changed files, without the temporary ones that came and went.
+        fn finish(&mut self) -> BTreeSet<PathBuf> {
+            let created = std::mem::take(&mut self.created);
+            let changes = self.batcher.finish().changes.into_iter();
+            changes
+                .map(|change| change.path)
+                .filter(|path| path.exists() || !created.contains(path))
+                .collect()
         }
+    }
+
+    /// The files that changed while the workers started, the last time and the
+    /// time before. Reloading for what every start writes would never end.
+    struct Starts {
+        ended: Instant,
+        changed: BTreeSet<PathBuf>,
+        changed_before: BTreeSet<PathBuf>,
+    }
+
+    impl Starts {
+        fn ended_now() -> Self {
+            Self {
+                ended: Instant::now(),
+                changed: BTreeSet::new(),
+                changed_before: BTreeSet::new(),
+            }
+        }
+
+        fn end(&mut self) {
+            self.ended = Instant::now();
+            self.changed_before = std::mem::take(&mut self.changed);
+        }
+
+        /// Whether the workers need another start for `files`, whose first
+        /// change was seen at `began`.
+        fn need_reload(&mut self, began: Instant, files: BTreeSet<PathBuf>) -> bool {
+            // The watcher reports a change a moment after it happened.
+            if began > self.ended + QUIET_WINDOW {
+                return true;
+            }
+            let repeated = files.is_subset(&self.changed_before);
+            if repeated && !files.is_empty() {
+                let files = named(&files);
+                tracing::warn!(
+                    target: "ripht::server",
+                    event = "reload.file_ignored",
+                    files,
+                    "{files} changed again during reload; skipping further reloads for these paths. Watch source directories only."
+                );
+            }
+            self.changed.extend(files);
+            !repeated
+        }
+    }
+
+    /// The first of `files`, and how many more there are.
+    fn named(files: &BTreeSet<PathBuf>) -> String {
+        const NAMED: usize = 5;
+
+        let mut names: Vec<_> = files
+            .iter()
+            .take(NAMED)
+            .map(|file| file.display().to_string())
+            .collect();
+        if files.len() > NAMED {
+            names.push(format!("{} more", files.len() - NAMED));
+        }
+        names.join(", ")
     }
 
     async fn sleep_until(deadline: Option<Instant>) {
@@ -1705,27 +1812,64 @@ mod reload {
     mod tests {
         use super::*;
 
+        fn files(names: &[&str]) -> BTreeSet<PathBuf> {
+            names.iter().map(PathBuf::from).collect()
+        }
+
+        fn changed(kind: FilesystemEventKind, path: impl Into<PathBuf>) -> FilesystemEvent {
+            FilesystemEvent::new(kind, vec![path.into()])
+        }
+
         #[test]
         fn a_read_is_not_a_change_and_a_write_is() {
-            let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+            let mut changes = Changes::new();
 
-            record(
-                &mut batcher,
-                FilesystemEvent::new(
-                    FilesystemEventKind::Accessed,
-                    vec![PathBuf::from("routes/web.php")],
-                ),
-            );
-            assert!(batcher.is_empty());
+            changes.record(changed(FilesystemEventKind::Accessed, "web.php"), &[]);
+            assert!(changes.batcher.is_empty());
 
-            record(
-                &mut batcher,
-                FilesystemEvent::new(
-                    FilesystemEventKind::WriteClosed,
-                    vec![PathBuf::from("routes/web.php")],
-                ),
-            );
-            assert!(!batcher.is_empty());
+            changes.record(changed(FilesystemEventKind::WriteClosed, "web.php"), &[]);
+            assert_eq!(changes.finish(), files(&["web.php"]));
+        }
+
+        #[test]
+        fn a_file_that_came_and_went_is_not_a_change_and_a_deleted_one_is() {
+            let mut changes = Changes::new();
+
+            changes.record(changed(FilesystemEventKind::Created, "cache.tmp"), &[]);
+            changes.record(changed(FilesystemEventKind::Renamed, "cache.tmp"), &[]);
+            changes.record(changed(FilesystemEventKind::Deleted, "web.php"), &[]);
+
+            assert_eq!(changes.finish(), files(&["web.php"]));
+        }
+
+        #[test]
+        fn lost_events_change_every_watched_directory() {
+            let mut changes = Changes::new();
+            let mut lost = FilesystemEvent::new(FilesystemEventKind::Other, Vec::new());
+            lost.needs_rescan = true;
+
+            changes.record(lost, &[PathBuf::from("routes"), PathBuf::from("config")]);
+
+            assert_eq!(changes.finish(), files(&["config", "routes"]));
+        }
+
+        #[test]
+        fn only_files_that_two_starts_in_a_row_changed_need_no_reload() {
+            let mut starts = Starts::ended_now();
+            let during = starts.ended;
+
+            assert!(starts.need_reload(during, files(&["cache.php"])));
+            starts.end();
+            assert!(!starts.need_reload(during, files(&["cache.php"])));
+            assert!(starts.need_reload(during, files(&["cache.php", "web.php"])));
+            starts.end();
+            assert!(!starts.need_reload(during, files(&["cache.php"])));
+
+            let later = starts.ended + QUIET_WINDOW * 2;
+            assert!(starts.need_reload(later, files(&["cache.php"])));
+            starts.end();
+            starts.end();
+            assert!(starts.need_reload(during, files(&["cache.php"])));
         }
     }
 }
