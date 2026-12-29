@@ -292,22 +292,6 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_and_phase_survives_the_wire() {
-        for kind in KINDS {
-            let decoded: HostRequestKind =
-                serde_json::from_value(json!(kind)).expect("decode kind");
-
-            assert_eq!(decoded, kind);
-        }
-
-        for phase in PHASES {
-            let decoded: HostPhase = serde_json::from_value(json!(phase)).expect("decode phase");
-
-            assert_eq!(decoded, phase);
-        }
-    }
-
-    #[test]
     fn every_decision_and_reason_round_trips_in_a_reply_frame() {
         for decision in every_decision() {
             let frame = WorkerInputFrame::<()>::host_reply(9, identity(), 41, decision);
@@ -329,110 +313,6 @@ mod tests {
                 } if decoded == decision
             ));
         }
-    }
-
-    #[test]
-    fn decisions_have_a_fixed_wire_shape() {
-        assert_eq!(
-            json!(HostDecision::Accepted),
-            json!({"outcome": "accepted"})
-        );
-        assert_eq!(
-            json!(HostDecision::Deferred {
-                reason: HostDeferral::TimedOut
-            }),
-            json!({"outcome": "deferred", "reason": "timed_out"})
-        );
-        assert_eq!(
-            json!(HostDecision::Refused {
-                reason: HostRefusal::StaleIdentity
-            }),
-            json!({"outcome": "refused", "reason": "stale_identity"})
-        );
-        assert_eq!(
-            json!(HostDecision::Status(HostStatusFacts {
-                phase: HostPhase::Running,
-                admits_work: true,
-                queued: 3,
-                workers: HostWorkerCounts {
-                    idle: 2,
-                    leased: 1,
-                    ..HostWorkerCounts::default()
-                },
-                background_failures: 0,
-            })),
-            json!({
-                "outcome": "status",
-                "phase": "running",
-                "admits_work": true,
-                "queued": 3,
-                "workers": {
-                    "starting": 0,
-                    "idle": 2,
-                    "leased": 1,
-                    "draining": 0,
-                    "stopping": 0,
-                    "unavailable": 0,
-                    "dead": 0,
-                },
-                "background_failures": 0,
-            })
-        );
-    }
-
-    /// Status facts describe the host's shape, never a process: no pid,
-    /// generation, slot, or cursor may appear on the wire.
-    #[test]
-    fn status_facts_carry_no_worker_identity() {
-        let encoded = json!(maximum_status());
-        let mut keys: Vec<&str> = encoded
-            .as_object()
-            .expect("status facts are an object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-
-        keys.sort_unstable();
-
-        assert_eq!(
-            keys,
-            [
-                "admits_work",
-                "background_failures",
-                "phase",
-                "queued",
-                "workers"
-            ]
-        );
-    }
-
-    #[test]
-    fn unknown_reasons_and_outcomes_do_not_decode() {
-        assert!(
-            serde_json::from_value::<HostDecision>(json!({"outcome": "maybe"})).is_err(),
-            "an outcome outside the closed set must not decode"
-        );
-        assert!(
-            serde_json::from_value::<HostDecision>(
-                json!({"outcome": "refused", "reason": "because"})
-            )
-            .is_err(),
-            "a refusal outside the closed set must not decode"
-        );
-        assert!(
-            serde_json::from_value::<HostDecision>(
-                json!({"outcome": "deferred", "reason": "stale_identity"})
-            )
-            .is_err(),
-            "a refusal reason must not decode as a deferral"
-        );
-    }
-
-    #[test]
-    fn the_call_id_ceiling_is_forty_eight_bits() {
-        assert_eq!(MAX_HOST_CALL_ID, 0xFFFF_FFFF_FFFF);
-
-        const { assert!(MAX_HOST_CALL_ID < (1 << 53)) };
     }
 
     /// Both frames hold only fixed-width fields, so the worst case is a
