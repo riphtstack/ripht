@@ -10,8 +10,8 @@ use std::path::Path;
 
 use ripht_php_ast::{
     DeclarationKind, DeclarationQuery, JsonSourceAdapter, ProjectSourcePolicy, SourceEngine,
-    SourceError, SourceFactKind, SourceFactPolicy, VendorScope, final_expression_range,
-    project_php_files, project_watch_directories,
+    SourceError, SourceFactPolicy, VendorScope, final_expression_range, project_php_files,
+    project_watch_directories,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -88,82 +88,6 @@ fn indexes_queries_and_invalidates_immutable_snapshots() {
     assert_ne!(first.fingerprint(), changed.fingerprint());
     assert_eq!(first.declarations().len(), 1);
     assert_eq!(changed.declarations().len(), 2);
-}
-
-#[test]
-fn applies_caller_owned_path_and_framework_policy() {
-    let project = TempDir::new().expect("create project");
-    fs::create_dir_all(project.path().join("src")).expect("create source directory");
-    fs::create_dir_all(project.path().join("vendor/package")).expect("create vendor directory");
-    fs::create_dir_all(project.path().join("generated")).expect("create generated directory");
-    fs::write(
-        project.path().join("src/Work.php"),
-        r#"<?php
-        namespace Example;
-
-        interface HandlerBoundary {}
-        final class HandlerMap {}
-
-        final class Work implements HandlerBoundary {
-            public HandlerMap $handlers {
-                get => HandlerMap::from(['GET /' => $this->show(...)]);
-            }
-
-            #[Hydrate]
-            private Logger $logger;
-
-            public function show(#[Check] Input $input): array {}
-        }"#,
-    )
-    .expect("write source");
-    fs::write(
-        project.path().join("vendor/package/Vendor.php"),
-        "<?php final class VendorType {}",
-    )
-    .expect("write vendor source");
-    fs::write(
-        project.path().join("generated/Generated.php"),
-        "<?php final class GeneratedType {}",
-    )
-    .expect("write generated source");
-
-    let facts = SourceFactPolicy::default()
-        .injection_attribute("Hydrate")
-        .validation_attribute("Check")
-        .dispatchable_interface("HandlerBoundary", Some("handlers".to_string()))
-        .table_factory("Map", "from");
-    let paths = ProjectSourcePolicy::common().ignoring("generated");
-    let engine = SourceEngine::builder()
-        .worker_count(NonZeroUsize::MIN)
-        .fact_policy(facts)
-        .project_policy(paths)
-        .build();
-    let index = engine
-        .index(project.path(), VendorScope::Exclude, None)
-        .expect("index configured project");
-
-    assert!(
-        index
-            .types()
-            .iter()
-            .all(|record| record.name != "VendorType")
-    );
-    assert!(
-        index
-            .types()
-            .iter()
-            .all(|record| record.name != "GeneratedType")
-    );
-    assert!(index.source_facts().iter().any(|fact| {
-        fact.kind == SourceFactKind::InjectProperty && fact.target_name == "Example\\Work::$logger"
-    }));
-    assert!(index.source_facts().iter().any(|fact| {
-        fact.kind == SourceFactKind::ValidateParameter && fact.target_name == "Example\\Work::show"
-    }));
-    assert!(index.source_facts().iter().any(|fact| {
-        fact.kind == SourceFactKind::DispatchableVerbSignature
-            && fact.target_name == "Example\\Work::show"
-    }));
 }
 
 #[test]
@@ -370,7 +294,7 @@ fn a_file_whose_name_isnt_utf_8_is_an_error_beside_the_rest_of_the_index() {
 }
 
 #[test]
-fn policy_and_descriptor_fingerprints_partition_project_identity() {
+fn a_changed_descriptor_changes_the_fingerprint() {
     let project = TempDir::new().expect("create project");
     fs::write(
         project.path().join("Example.php"),

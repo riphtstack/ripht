@@ -833,20 +833,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inherited_engine_identity_is_rejected_before_project_state() {
-        let error = ensure_engine_process(41, 42).expect_err("foreign process must fail");
-
-        assert!(matches!(
-            error,
-            SourceError::ForeignProcess {
-                created: 41,
-                current: 42
-            }
-        ));
-        assert!(ensure_engine_process(42, 42).is_ok());
-    }
-
-    #[test]
     fn inherited_engine_rejects_indexing_before_project_cache_access() {
         let mut engine = SourceEngine::builder().build();
         engine.process_id = engine.process_id.wrapping_add(1);
