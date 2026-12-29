@@ -289,6 +289,8 @@
   could get `502`.
 - A roll ends with `RollError::ReplacementFailed` when a new worker ends before
   its first request. It could go on without end.
+- A PHP request whose client left before the response has its report in
+  `RequestCompletion::php`, and its call tree if it was traced.
 - A static file dated before 1970 or after 9999 is sent, without `ETag` and
   `Last-Modified`. The connection closed without a response.
 - A request body in a transfer coding other than `chunked`, such as

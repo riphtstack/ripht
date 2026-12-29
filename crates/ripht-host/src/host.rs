@@ -385,7 +385,7 @@ impl PhpResponseEvent {
     ///
     /// [`ProtocolError::UnsupportedFrame`] for a frame the worker transport
     /// handles itself and never forwards.
-    fn from_frame(frame: &WorkerResponseFrame) -> Result<Self, ProtocolError> {
+    pub(crate) fn from_frame(frame: &WorkerResponseFrame) -> Result<Self, ProtocolError> {
         Ok(match frame {
             WorkerResponseFrame::TraceSelectionRefused { .. }
             | WorkerResponseFrame::HostRequest { .. }
@@ -1586,9 +1586,6 @@ where
                 return Err(error);
             }
         };
-        if let Some(observer) = &self.observer {
-            observer.observe_php_event(&event);
-        }
         let result = self
             .adapter
             .as_mut()

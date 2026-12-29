@@ -20,6 +20,7 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use ripht_php_protocol::WorkerResponseFrame;
 
 const MAX_LOG_PATH_BYTES: usize = 4096;
 /// The status nginx logs for a client that left before its response. No client
@@ -301,7 +302,21 @@ impl AccessObserver {
         self.record_failure(failure);
     }
 
-    pub(crate) fn observe_php_event(&self, event: &PhpResponseEvent) {
+    /// Records what a worker's `frame` says about its request.
+    ///
+    /// The worker's side calls it, since nobody receives the frames of a client
+    /// that left.
+    pub(crate) fn observe_frame(&self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+        if !matches!(frame, WorkerResponseFrame::Body { .. }) {
+            let event =
+                PhpResponseEvent::from_frame(frame).map_err(RuntimeError::from_wire_protocol)?;
+            self.observe_php_event(&event);
+        }
+
+        Ok(())
+    }
+
+    fn observe_php_event(&self, event: &PhpResponseEvent) {
         match event {
             PhpResponseEvent::Head { status, .. } => self.set_status(*status),
             PhpResponseEvent::Trace { trace } => {
@@ -417,6 +432,10 @@ pub(crate) struct ObserverLease(Option<AccessObserver>);
 impl ObserverLease {
     pub(crate) fn new(observer: Option<AccessObserver>) -> Self {
         Self(observer)
+    }
+
+    pub(crate) fn observer(&self) -> Option<&AccessObserver> {
+        self.0.as_ref()
     }
 
     pub(crate) fn into_observer(mut self) -> Option<AccessObserver> {

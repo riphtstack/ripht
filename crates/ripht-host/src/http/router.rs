@@ -672,8 +672,7 @@ where
         match frame {
             // Unreachable, and present for exhaustiveness. `ResponseSequence`
             // admits a trace only once the response is terminal, and this loop
-            // has already returned by then. The frame still reaches the observer
-            // through `dispatch.emit` above, on the drain that follows.
+            // has already returned by then.
             WorkerResponseFrame::TraceSelectionRefused { .. }
             | WorkerResponseFrame::Trace { .. } => {}
             WorkerResponseFrame::Body { bytes, .. } => {

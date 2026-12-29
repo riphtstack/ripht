@@ -2090,6 +2090,65 @@ fn serve_logs_what_php_reports() {
     server.stop();
 }
 
+/// The log says why a page failed after its client left, also when it goes on
+/// after `fastcgi_finish_request()`.
+#[test]
+fn serve_logs_what_php_reports_after_the_client_left() {
+    let fixture = Fixture::new();
+    let started = fixture.app.join("late-started");
+    let release = fixture.app.join("late-release");
+    fs::write(
+        fixture.app.join("public/late.php"),
+        r#"<?php
+$root = dirname(__DIR__);
+touch($root . '/late-started');
+while (!is_file($root . '/late-release')) {
+    usleep(1_000);
+    clearstatcache();
+}
+if (isset($_GET['finish'])) {
+    fastcgi_finish_request();
+}
+json_encode([]);
+throw new RuntimeException('no paper');
+"#,
+    )
+    .expect("write late.php");
+    let server = Server::start_with(&fixture, &["--trace", "json_encode"]);
+
+    for path in ["/late.php", "/late.php?finish"] {
+        let client = server.request(path);
+        wait_for_marker(&started);
+        drop(client);
+        thread::sleep(Duration::from_millis(200));
+        fs::write(&release, "").expect("release the page");
+
+        let events = server.logged_request();
+        let [failed, traced, completed] = &events[..] else {
+            panic!("expected a message, a call tree and a request: {events:?}");
+        };
+
+        for (event, target) in [(failed, "ripht::php"), (traced, "ripht::trace")] {
+            assert_eq!(event["target"], target);
+            assert_eq!(event["request_id"], completed["request_id"]);
+        }
+        assert_eq!(failed["path"], "/late.php");
+        assert!(
+            failed["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Uncaught RuntimeException: no paper")),
+            "{failed}"
+        );
+        assert_eq!(completed["status"], 499);
+        assert_eq!(completed["outcome"], "client_closed");
+
+        fs::remove_file(&started).expect("remove the marker");
+        fs::remove_file(&release).expect("remove the release");
+    }
+
+    server.stop();
+}
+
 #[test]
 fn serve_hides_php_messages_when_asked() {
     let fixture = Fixture::new();
