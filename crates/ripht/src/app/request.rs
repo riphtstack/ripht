@@ -670,10 +670,14 @@ pub enum RequestError {
 impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Entrypoint { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::MissingConsole(root) => {
-                write!(f, "no PHP console script found in {}", root.display())
+            Self::Entrypoint { path, source } => {
+                write!(f, "{}: {source}", ripht_php_sapi::php_path(path).display())
             }
+            Self::MissingConsole(root) => write!(
+                f,
+                "no PHP console script found in {}",
+                ripht_php_sapi::php_path(root).display()
+            ),
             Self::EnvVarKey(key) => {
                 write!(f, "PHP requires a UTF-8 environment name: {key:?}")
             }

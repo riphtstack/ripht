@@ -1643,7 +1643,11 @@ mod reload {
             if paths.is_empty() {
                 return Ok(Self { running: None });
             }
-            let paths: Vec<PathBuf> = paths.into_iter().map(|path| root.join(path)).collect();
+            // The watcher's events and errors name these paths to the user.
+            let paths: Vec<PathBuf> = paths
+                .into_iter()
+                .map(|path| ripht_php_sapi::php_path(&root.join(path)).into_owned())
+                .collect();
             let watched = paths.clone();
             let (events_tx, events) = mpsc::unbounded_channel();
             let (watcher, stop) = std_mpsc::channel();
@@ -1884,9 +1888,10 @@ mod reload {
 
         #[test]
         fn a_missing_directory_fails_with_the_watcher_s_error() {
-            let root = tempfile::tempdir().unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
 
-            let error = Watch::start(vec!["routes".into()], root.path(), WorkerCount::Auto)
+            let error = Watch::start(vec!["routes".into()], &root, WorkerCount::Auto)
                 .err()
                 .expect("nothing to watch");
 
@@ -1895,6 +1900,8 @@ mod reload {
             };
             let source = error.get_ref().expect("the watcher's error");
             assert!(source.is::<ripht_host::watch::Error>(), "{source:?}");
+            let named = format!("[{:?}]", ripht_php_sapi::php_path(&root).join("routes"));
+            assert!(error.to_string().ends_with(&named), "{error}");
         }
 
         #[test]

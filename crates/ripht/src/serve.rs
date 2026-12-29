@@ -2199,8 +2199,8 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::ExecutableMismatch { expected, actual } => write!(
                 formatter,
                 "worker executable {} does not match runtime artifact {}",
-                actual.display(),
-                expected.display()
+                ripht_php_sapi::php_path(actual).display(),
+                ripht_php_sapi::php_path(expected).display()
             ),
         }
     }
@@ -2325,6 +2325,34 @@ mod tests {
                 "configuring the PHP engine: {}",
                 crate::command::CommandConfigError::EmptyIniKey
             )
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_error_names_a_path_as_windows_shows_it() {
+        let path = |name: &str| Path::new(r"\\?\C:\app").join(name);
+        let mismatch = ApplicationWorkerBootstrapError::ExecutableMismatch {
+            expected: path("worker.exe"),
+            actual: path("other.exe"),
+        };
+        let entrypoint = crate::app::RequestError::Entrypoint {
+            path: path("index.php"),
+            source: std::io::Error::other("the disk is full"),
+        };
+        let console = crate::app::RequestError::MissingConsole(path("shop"));
+
+        assert_eq!(
+            [
+                mismatch.to_string(),
+                entrypoint.to_string(),
+                console.to_string()
+            ],
+            [
+                r"worker executable C:\app\other.exe does not match runtime artifact C:\app\worker.exe",
+                r"C:\app\index.php: the disk is full",
+                r"no PHP console script found in C:\app\shop",
+            ]
         );
     }
 

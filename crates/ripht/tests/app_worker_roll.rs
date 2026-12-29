@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use ripht::advanced::execution::php_path;
 use ripht::host::{WorkerState, WorkerStatus};
 use ripht::tower::Connection;
 use ripht::{App, HostControl, ProcessModel, RollError, RollRequest, ShutdownRequest};
@@ -66,7 +67,7 @@ fn main() -> Outcome {
     }
 
     let project = tempfile::tempdir()?;
-    let root = project.path().to_owned();
+    let root = php_path(&project.path().canonicalize()?).into_owned();
     write_app(&root)?;
     // SAFETY: no other thread runs yet. Workers inherit this environment.
     unsafe {
@@ -567,7 +568,7 @@ async fn a_file_that_every_start_writes_rolls_once_more(root: &Path) -> Outcome 
         .await?;
     let control = server.control();
     let ignored = format!(
-        "{} changed again during reload; skipping further reloads for these paths. Watch source directories only.",
+        "ripht::server: {} changed again during reload; skipping further reloads for these paths. Watch source directories only.",
         root.join("watched").join("cache.php").display()
     );
 
