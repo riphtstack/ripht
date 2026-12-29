@@ -1043,6 +1043,8 @@ pub struct WorkerExecutionReport {
     pub abort_reason: Option<WorkerAbortReason>,
     /// PHP messages captured during the request, in order.
     pub messages: Vec<WorkerExecutionMessage>,
+    /// How many messages the worker left out of `messages`.
+    pub messages_left_out: u64,
 }
 
 impl WorkerExecutionReport {
@@ -1059,6 +1061,7 @@ impl WorkerExecutionReport {
             post_finish_duration_ns: None,
             abort_reason: None,
             messages: Vec::new(),
+            messages_left_out: 0,
         }
     }
 
@@ -1080,6 +1083,7 @@ impl WorkerExecutionReport {
             post_finish_duration_ns: None,
             abort_reason: None,
             messages: Vec::new(),
+            messages_left_out: 0,
         }
     }
 }
@@ -2638,6 +2642,7 @@ mod tests {
                 level: WorkerMessageLevel::Warning,
                 message: "deadline reached".to_string(),
             }],
+            messages_left_out: 2,
         };
         let frame = WorkerResponseFrame::RequestDone {
             request_id: 9,

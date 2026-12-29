@@ -243,6 +243,19 @@ impl Fixture {
         }
     }
 
+    /// Writes `fail.php`, which logs a line and then throws, and shows neither.
+    fn write_failing_page(&self) {
+        fs::write(
+            self.app.join("public/fail.php"),
+            r#"<?php
+ini_set('display_errors', '0');
+error_log('looking for paper');
+throw new RuntimeException('no paper');
+"#,
+        )
+        .expect("write fail.php");
+    }
+
     /// `ripht <command>` against this fixture's store, Composer, and application.
     fn ripht(&self, command: &str, flags: &[&str]) -> Command {
         let mut ripht = support::ripht_command(self.temp.path());
@@ -520,7 +533,8 @@ impl Server {
             .unwrap_or_else(|error| panic!("GET {path} is not JSON ({error}): {text}"))
     }
 
-    /// The request log events written up to and including the first finished request.
+    /// The events about requests and PHP's messages written up to and including
+    /// the first finished request.
     fn logged_request(&self) -> Vec<Value> {
         let deadline = Instant::now() + REQUEST_BOUND;
         let mut events = Vec::new();
@@ -533,7 +547,7 @@ impl Server {
             let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
             let name = event["event"].as_str().unwrap_or_default().to_owned();
 
-            if name.starts_with("request.") {
+            if name.starts_with("request.") || name.starts_with("php.") {
                 events.push(event);
             }
             if name == "request.completed" {
@@ -1930,6 +1944,82 @@ fn serve_logs_a_request_after_its_call_tree() {
     assert_eq!(completed["path"], "/");
     assert_eq!(completed["status"], 200);
     assert!(!completed.to_string().contains("secret"), "{completed}");
+
+    server.stop();
+}
+
+/// A page that fails without a word to its visitor names the reason in the log.
+#[test]
+fn serve_logs_what_php_reports() {
+    let fixture = Fixture::new();
+    fixture.write_failing_page();
+    let server = Server::start(&fixture);
+    assert_eq!(server.get("/fail.php?token=secret"), (500, Vec::new()));
+
+    let events = server.logged_request();
+    let [noted, failed, completed] = &events[..] else {
+        panic!("expected two messages and a request: {events:?}");
+    };
+
+    for (event, level) in [(noted, "INFO"), (failed, "ERROR")] {
+        assert_eq!(event["target"], "ripht::php");
+        assert_eq!(event["event"], "php.message");
+        assert_eq!(event["level"], level, "{event}");
+        assert_eq!(event["request_id"], completed["request_id"]);
+        assert_eq!(event["path"], "/fail.php");
+    }
+    assert_eq!(noted["message"], "looking for paper");
+    let reason = failed["message"].as_str().expect("message");
+    assert!(
+        reason.contains("Uncaught RuntimeException: no paper in ")
+            && reason.contains("/public/fail.php:")
+            && reason.contains("\nStack trace:\n#0 {main}\n"),
+        "{reason}"
+    );
+
+    server.stop();
+}
+
+#[test]
+fn serve_hides_php_messages_when_asked() {
+    let fixture = Fixture::new();
+    fixture.write_failing_page();
+    let server = Server::start_with(&fixture, &["--log-level", "info,ripht::php=off"]);
+    assert_eq!(server.get("/fail.php").0, 500);
+
+    let events = server.logged_request();
+    assert_eq!(events.len(), 1, "{events:?}");
+
+    server.stop();
+}
+
+/// The log holds the first and the last messages of a page that never stops
+/// logging, and says how many are missing.
+#[test]
+fn serve_limits_the_messages_of_one_request() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("public/loop.php"),
+        "<?php for ($i = 1; $i <= 5_000; $i++) { error_log(\"{$i} \" . str_repeat('x', 1_000)); }
+error_log(str_repeat('é', 100_000)); echo 'done';",
+    )
+    .expect("write loop.php");
+    let server = Server::start(&fixture);
+    assert_eq!(server.get("/loop.php"), (200, b"done".to_vec()));
+
+    let events = server.logged_request();
+    let [messages @ .., left_out, _completed] = &events[..] else {
+        panic!("{events:?}");
+    };
+    let text = |index: usize| messages[index]["message"].as_str().expect("message");
+
+    assert_eq!(messages.len(), 1_000);
+    assert!(text(499).starts_with("500 x"));
+    assert!(text(500).starts_with("4502 x"));
+    assert!(text(999).len() <= 16 * 1024 && text(999).ends_with("é…"));
+    assert_eq!(left_out["event"], "php.messages_left_out");
+    assert_eq!(left_out["level"], "WARN");
+    assert_eq!(left_out["left_out"], 4_001);
 
     server.stop();
 }

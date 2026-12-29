@@ -13,12 +13,13 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ripht::EnvVars;
 use ripht::PhpValue;
 use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
-use ripht::advanced::extension::{Router, routing};
+use ripht::advanced::extension::{EngineProcess, Router, routing};
 use ripht::advanced::serve::PhpBuildServer;
 use ripht::advanced::serve::{
     DevelopmentServer, HostRouterConfig, HostServeError, MountPrefix, PoolConfig, RouteMountError,
@@ -226,6 +227,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 /// Runs the worker half, registering the extension set the host selected.
 fn run_worker() -> Result<(), Box<dyn Error>> {
+    if ripht::advanced::serve::is_development_worker() {
+        let process = EngineProcess::enter(RegisteredExtensions::default())?;
+        return Ok(ripht::advanced::serve::run_development_worker_in(&process)?);
+    }
     let colliding = std::env::var_os(WORKER_MODE_ENV).is_some_and(|mode| mode == COLLIDING_WORKER);
     let extensions = if colliding {
         colliding_extensions()?
@@ -258,6 +263,39 @@ async fn run() -> Result<(), Box<dyn Error>> {
     refuses_routes_and_host_calls_on_the_development_server(&fixture).await?;
     println!("engine_extension_serve: development server refusals ok");
 
+    logs_no_php_message_the_development_server_prints().await?;
+    println!("engine_extension_serve: development server messages ok");
+
+    Ok(())
+}
+
+async fn logs_no_php_message_the_development_server_prints() -> Result<(), Box<dyn Error>> {
+    let documents = TempDir::new()?;
+    fs::write(
+        documents.path().join("index.php"),
+        "<?php error_log('noted'); echo 'ok';",
+    )?;
+    let log = documents.path().join("log");
+    tracing_subscriber::fmt()
+        .with_writer(Mutex::new(fs::File::create(&log)?))
+        .init();
+
+    let server = DevelopmentServer::new(
+        loopback(),
+        documents.path(),
+        CommandStartup::default(),
+        "php",
+    );
+    let server = within(START_BOUND, "the start", server.start()).await??;
+    let address = server.local_address();
+    let control = server.control();
+    let reply = within(REQUEST_BOUND, "the request", request(address, "/")).await;
+    stop(server, control).await?;
+
+    expect_reply("the page that logs", &reply??, "ok")?;
+    let log = fs::read_to_string(log)?;
+    assert!(log.contains("worker.ready"), "{log}");
+    assert!(!log.contains("ripht::php"), "{log}");
     Ok(())
 }
 

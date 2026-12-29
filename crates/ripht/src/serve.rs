@@ -1056,6 +1056,10 @@ impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
         project_request(request).map_err(Into::into)
     }
 
+    fn reports_messages(&self) -> bool {
+        true
+    }
+
     fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
         if let PhpResponseEvent::RequestDone { report, .. } = event {
             let time = ripht_host::php_log_time();
@@ -1064,6 +1068,15 @@ impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
                 let _ = std::io::Write::write_fmt(
                     &mut stderr,
                     format_args!("[{time}] {}\n", message.message),
+                );
+            }
+            if report.messages_left_out > 0 {
+                let _ = std::io::Write::write_fmt(
+                    &mut stderr,
+                    format_args!(
+                        "[{time}] {} messages between the first and the last ones are left out\n",
+                        report.messages_left_out
+                    ),
                 );
             }
         }

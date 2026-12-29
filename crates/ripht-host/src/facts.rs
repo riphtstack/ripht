@@ -8,9 +8,13 @@
 //! These are plain, serializable data types suited for access logging,
 //! metrics, and OpenTelemetry-style span export. Request paths are stripped of
 //! query strings, fragments, and control characters so secrets in query
-//! parameters cannot leak into access logs. PHP's own messages
-//! ([`PhpExecutionReport::messages`]) keep their text, which can quote request
-//! data, as in PHP's error log.
+//! parameters cannot leak into access logs.
+//!
+//! PHP's own messages ([`PhpExecutionReport::messages`]) keep their text, which
+//! can quote request data, secrets included, as in PHP's error log. The host
+//! also logs each one as a `tracing` event of the target `ripht::php`, unless
+//! [`RuntimeAdapter::reports_messages`](crate::RuntimeAdapter::reports_messages)
+//! returns `true`.
 
 use std::fmt;
 use std::num::NonZeroU64;
