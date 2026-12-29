@@ -4179,7 +4179,7 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
     next.await.expect("next response");
     upload.send_reset(h2::Reason::CANCEL);
 
-    for path in [
+    let uploads = [
         "/abandoned-declared-closed",
         "/abandoned-declared-reset",
         "/abandoned-chunked-closed",
@@ -4187,11 +4187,17 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
         "/abandoned-mid-chunk-closed",
         "/abandoned-mid-chunk-reset",
         "/abandoned-h2-reset",
-    ] {
+    ];
+    for path in uploads {
         let abandoned = wait_for_completion(path, |_| true).await;
         assert_eq!(
-            (abandoned.outcome, abandoned.client_closed),
-            (ripht_host::RequestOutcome::ClientClosed, true),
+            (
+                abandoned.status_code,
+                abandoned.response_bytes,
+                abandoned.outcome,
+                abandoned.client_closed
+            ),
+            (499, 0, ripht_host::RequestOutcome::ClientClosed, true),
             "{abandoned:?}"
         );
     }
@@ -4223,6 +4229,7 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("runtime shutdown");
+    assert_eq!(completion_events_for("/abandoned-").len(), uploads.len());
 }
 
 /// Each script gets the whole request timeout, however long its body took.

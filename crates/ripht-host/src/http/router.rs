@@ -303,6 +303,8 @@ where
             };
             let RequestBody { bytes, lease } = match read {
                 Ok(body) => body,
+                // Nobody receives a response, so the observer ends without one.
+                Err(error @ RequestBodyError::ClientLeft) => return error.response(),
                 Err(error) => {
                     observer.record_failure(error.outcome());
                     observer.mark_not_running();
