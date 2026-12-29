@@ -54,6 +54,8 @@ use crate::php_function::{
 ///   PHP frees the object, at the end of the request at the latest.
 /// - **Final, closed objects**: PHP refuses to extend the class, clone or
 ///   serialize its instances, or assign dynamic properties.
+/// - **Comparison**: An object equals only itself: `==` is false for two objects,
+///   even when their Rust values are equal.
 /// - **Static-only classes**: A class with only static methods needs no
 ///   constructor, and PHP refuses `new` for it. A class with instance methods
 ///   must declare a constructor before registration.
