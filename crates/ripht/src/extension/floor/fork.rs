@@ -1201,7 +1201,11 @@ fn boot_code(program: &Program, spare: bool) -> Vec<u8> {
     push_php_literal(&mut code, entry.as_bytes());
     code.extend_from_slice(b")) { if (!class_exists(");
     push_php_literal(&mut code, class.as_bytes());
-    code.extend_from_slice(b")) ");
+    code.extend_from_slice(b") && !interface_exists(");
+    push_php_literal(&mut code, class.as_bytes());
+    code.extend_from_slice(b", false) && !trait_exists(");
+    push_php_literal(&mut code, class.as_bytes());
+    code.extend_from_slice(b", false)) ");
     push_refusal(
         &mut code,
         entry,

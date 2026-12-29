@@ -1420,16 +1420,18 @@ fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResul
 /// bootstrap or the entry runs, and its stderr names the entry, the autoload file
 /// and what is missing.
 fn a_child_without_its_entry_says_what_is_missing(_process: EngineProcess) -> CaseResult {
+    const NO_METHOD: &str =
+        "class TestChild\\Entry has no public static method main; the autoload file is FILE";
+
     for (autoload, missing) in [
         ("missing.php", "its autoload file FILE does not exist"),
         (
             "no_class.php",
             "class TestChild\\Entry is not found; the autoload file is FILE",
         ),
-        (
-            "no_method.php",
-            "class TestChild\\Entry has no public static method main; the autoload file is FILE",
-        ),
+        ("no_method.php", NO_METHOD),
+        ("interface.php", NO_METHOD),
+        ("trait.php", NO_METHOD),
     ] {
         let autoload = boot_error_fixture(autoload);
         let (status, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
