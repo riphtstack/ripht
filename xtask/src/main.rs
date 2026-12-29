@@ -10,6 +10,7 @@ use std::{
 use cargo_metadata::MetadataCommand;
 use clap::{Parser, Subcommand};
 
+mod composer;
 #[cfg(unix)]
 mod examples;
 mod php_security_floor;
@@ -57,6 +58,8 @@ enum Task {
     CheckRelease(release_check::CheckRelease),
     /// Validate every production crate from the cohesive workspace root.
     CheckWorkspace,
+    /// Compare the Composer in `ripht-composer` with Composer's newest release.
+    Composer(composer::Composer),
     /// Compare the PHP security floor and pins with PHP's newest releases.
     PhpSecurityFloor(php_security_floor::PhpSecurityFloor),
     /// Package a built `ripht` and its PHP prefix as a release tarball.
@@ -84,6 +87,7 @@ fn run(cli: Cli) -> DynResult<()> {
         #[cfg(unix)]
         Task::CheckRelease(args) => release_check::run(args),
         Task::CheckWorkspace => run_check_workspace(),
+        Task::Composer(args) => composer::run(args),
         Task::PhpSecurityFloor(args) => php_security_floor::run(args),
         #[cfg(unix)]
         Task::PackageRelease(args) => release_package::run(args),
