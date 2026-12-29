@@ -683,11 +683,10 @@ fn has_phar(bundle: &PhpBuild) -> bool {
         .any(|extension| extension.name().as_str() == "phar")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     fn run_script(script: &str, timeout: Duration) -> ComposerReport {
         let app = tempfile::tempdir().unwrap();
         let args = vec!["-c".to_string(), script.to_string()];
@@ -705,7 +704,6 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(unix)]
     #[test]
     fn timed_out_composer_reports_the_typed_timeout_code() {
         let report = run_script("sleep 60", Duration::from_millis(20));
@@ -714,7 +712,6 @@ mod tests {
         assert!(report.timed_out);
     }
 
-    #[cfg(unix)]
     #[test]
     fn composer_is_told_a_root_version() {
         let report = run_script(r#"echo "\"$COMPOSER_ROOT_VERSION\"""#, COMPOSER_TIMEOUT);
