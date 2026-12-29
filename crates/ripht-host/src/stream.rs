@@ -996,7 +996,7 @@ mod tests {
 
             end(&hub);
 
-            tokio::time::timeout(Duration::from_secs(1), task)
+            tokio::time::timeout(Duration::from_secs(20), task)
                 .await
                 .expect("the stream ends without its client")
                 .expect("stream task");

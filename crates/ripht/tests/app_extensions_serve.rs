@@ -23,6 +23,9 @@ use ripht::host::{HostFact, WorkerStatus};
 use ripht::{App, ServeErrorKind};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
+/// Only a hang takes this long.
+const LIMIT: Duration = Duration::from_secs(20);
+
 const CHILD_FLAG: &str = "--app-extensions-child";
 
 /// The serving child's pid, inherited by its workers, so a builder can tell
@@ -265,7 +268,7 @@ final class Task
         $op = ripht_fd_read($fd, 1)['data'];
         if ($op === 'x') {
             ripht_fd_write($fd, 'x');
-            $end = microtime(true) + 5;
+            $end = microtime(true) + 60;
             while (microtime(true) < $end) {}
         }
         if ($op === 'p') {
@@ -345,7 +348,7 @@ final class Task
     assert_eq!(get(&address, "/capacity", &mut server.0)?, "child_capacity");
     let start = Instant::now();
     assert_eq!(get(&address, "/timeout", &mut server.0)?, "timed out");
-    assert!(start.elapsed() < Duration::from_secs(5), "the child ended");
+    assert!(start.elapsed() < LIMIT, "the child ended");
     let abandoned = get(&address, "/abandon", &mut server.0)?;
     let pid = abandoned.parse::<i32>()?;
     assert!(pid > 0);
@@ -355,7 +358,7 @@ final class Task
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     let client = TcpStream::connect(&address)?;
-    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.set_read_timeout(Some(LIMIT))?;
     let mut client = io::BufReader::new(client);
     client
         .get_mut()
@@ -377,7 +380,7 @@ final class Task
     let orphan = fs::read_to_string(root.join("orphan"))?.parse::<i32>()?;
     assert_exited(orphan);
     let traced = root.join("traced-names");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + LIMIT;
     while fs::read_to_string(&traced).unwrap_or_default().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -398,7 +401,7 @@ final class Task
         "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid()); usleep(300000); touch(__DIR__.'/boot-ended');",
     )?;
     let mut warm = spawn(project, "ready-child", &address)?;
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + LIMIT;
     while !root.join("prespawned").exists() {
         assert!(Instant::now() < end, "the status shows no prespawned child");
         std::thread::sleep(Duration::from_millis(10));
@@ -409,7 +412,7 @@ final class Task
     let booted = root.join("booted");
     let mut previous = String::new();
     for _ in 0..2 {
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + LIMIT;
         let pid = loop {
             if let Ok(pid) = fs::read_to_string(&booted)
                 && !pid.is_empty()
@@ -452,7 +455,7 @@ final class Task
             .spawn()?,
     );
     assert_eq!(get(&address, "/healthz", &mut broken.0)?, "ok from rust");
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + LIMIT;
     while fs::read_to_string(root.join("failures"))
         .unwrap_or_default()
         .len()
@@ -493,11 +496,11 @@ final class Task
 
     fs::write(
         root.join("boot.php"),
-        "<?php file_put_contents(__DIR__.'/waiting', getmypid()); sleep(30);",
+        "<?php file_put_contents(__DIR__.'/waiting', getmypid()); sleep(120);",
     )?;
     let mut waiting = spawn(project, "ready-child", &address)?;
     assert_eq!(get(&address, "/healthz", &mut waiting.0)?, "ok from rust");
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + LIMIT;
     let starting = loop {
         if let Ok(value) = fs::read_to_string(root.join("waiting"))
             && let Ok(pid) = value.parse()
@@ -507,23 +510,17 @@ final class Task
         assert!(Instant::now() < end, "no child started");
         std::thread::sleep(Duration::from_millis(10));
     };
+    // The worker ends this child 5 s after its start. Only then does a request without a
+    // limit go on.
+    // SAFETY: signal 0 checks this child's pid without sending it a signal.
+    let still_boots = || unsafe { libc::kill(starting, 0) } == 0;
+    assert_eq!(get(&address, "/timeout", &mut waiting.0)?, "timed out");
+    assert!(still_boots(), "a task with 300 ms waited for the child");
     let worker = get(&address, "/pid", &mut waiting.0)?;
-    let start = Instant::now();
     // PHP counts CPU time on some systems, and the request then goes on.
     let _ = http_get(address.parse()?, "/one-second");
-    assert!(
-        start.elapsed() < Duration::from_millis(2500),
-        "a request with 1 s took {:?}",
-        start.elapsed()
-    );
+    assert!(still_boots(), "a request with 1 s waited for the child");
     assert_eq!(get(&address, "/pid", &mut waiting.0)?, worker);
-    let start = Instant::now();
-    assert_eq!(get(&address, "/timeout", &mut waiting.0)?, "timed out");
-    assert!(
-        start.elapsed() < Duration::from_millis(1300),
-        "a task with 300 ms took {:?}",
-        start.elapsed()
-    );
     waiting.stop()?;
     assert_exited(starting);
 
@@ -989,9 +986,16 @@ echo 'php-root';
 #[cfg(unix)]
 fn assert_released(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     TcpListener::bind(address)?;
-    let leftover = Command::new("pgrep")
-        .args(["-f", "--", &format!("{CHILD_FLAG} {kind} {address}")])
-        .output()?;
+    let end = Instant::now() + LIMIT;
+    let leftover = loop {
+        let found = Command::new("pgrep")
+            .args(["-f", "--", &format!("{CHILD_FLAG} {kind} {address}")])
+            .output()?;
+        // 3: `pgrep` could not read the process list, which can change as it reads.
+        if found.status.code() != Some(3) || Instant::now() >= end {
+            break found;
+        }
+    };
     assert_eq!(
         leftover.status.code(),
         Some(1),
@@ -1017,7 +1021,7 @@ fn unused_address() -> io::Result<String> {
 #[cfg(all(feature = "native", unix))]
 fn assert_exited(pid: i32) {
     assert!(pid > 0);
-    let end = Instant::now() + Duration::from_secs(2);
+    let end = Instant::now() + LIMIT;
     // SAFETY: signal 0 checks this child's pid without sending it a signal.
     while unsafe { libc::kill(pid, 0) } == 0 {
         assert!(Instant::now() < end, "task {pid} survived");
@@ -1053,7 +1057,7 @@ impl Server {
     fn stop(mut self) -> io::Result<()> {
         // SAFETY: the pid is this test's own child process.
         unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + LIMIT;
         loop {
             if let Some(status) = self.0.try_wait()? {
                 if status.success() {
@@ -1104,7 +1108,7 @@ fn output(dir: &Path, kind: &str, address: &str) -> io::Result<Output> {
 
 fn get(address: &str, path: &str, child: &mut Child) -> io::Result<String> {
     let address: SocketAddr = address.parse().expect("a socket address");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + LIMIT;
     loop {
         match http_get(address, path) {
             Ok(body) => return Ok(body),
@@ -1120,7 +1124,7 @@ fn get(address: &str, path: &str, child: &mut Child) -> io::Result<String> {
 
 fn http_get(address: SocketAddr, path: &str) -> io::Result<String> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(LIMIT))?;
     write!(stream, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;

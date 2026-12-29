@@ -1245,7 +1245,6 @@ fn linked_worker_config(
     let config = super::worker_closing_entries(
         php_ini::apply(
             super::serving_sapi_config()
-                .sapi_name("embed")
                 .function_tracing(settings.function_tracing)
                 .server_environment(true),
             php_ini,

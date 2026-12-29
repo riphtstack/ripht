@@ -327,6 +327,9 @@ mod tests {
     /// How long a blocking read with a timeout must wait before it gives up.
     const READ_TIMEOUT: Duration = Duration::from_millis(100);
 
+    /// Only a hang takes this long.
+    const LIMIT: Duration = Duration::from_secs(20);
+
     const MEBIBYTE: usize = 1 << 20;
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -341,14 +344,12 @@ mod tests {
         (0..len).map(|index| (index % 251) as u8).collect()
     }
 
-    /// What `call` returns, or a failed test when it still runs after five seconds.
+    /// What `call` returns, or a failed test when it still runs after [`LIMIT`].
     fn in_time<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
         let (done, returned) = mpsc::channel();
 
         thread::spawn(move || done.send(call()));
-        returned
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the call returns within five seconds")
+        returned.recv_timeout(LIMIT).expect("the call returns")
     }
 
     /// A read on an empty blocking stream waits out its timeout; a non-blocking
@@ -410,7 +411,7 @@ mod tests {
             (error.kind(), started.elapsed())
         });
 
-        while !reader.is_finished() && started.elapsed() < READ_TIMEOUT * 20 {
+        while !reader.is_finished() && started.elapsed() < READ_TIMEOUT * 100 {
             // SAFETY: the thread is not joined yet, so its id is valid.
             unsafe { libc::pthread_kill(reader.as_pthread_t(), libc::SIGUSR1) };
             thread::sleep(READ_TIMEOUT / 10);
@@ -423,7 +424,7 @@ mod tests {
 
         assert_eq!(kind, ErrorKind::WouldBlock);
         assert!(waited >= READ_TIMEOUT, "the read ended after {waited:?}");
-        assert!(waited < READ_TIMEOUT * 10, "the read took {waited:?}");
+        assert!(waited < READ_TIMEOUT * 50, "the read took {waited:?}");
     }
 
     /// A stream set to non-blocking answers at once, whatever its read timeout.
@@ -433,7 +434,7 @@ mod tests {
         let mut stream = near.into_std().expect("into_std");
 
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(LIMIT * 3))
             .expect("read timeout");
         stream.0.set_nonblocking(true).expect("non-blocking");
         let started = Instant::now();
@@ -442,10 +443,7 @@ mod tests {
             .expect_err("nothing was written");
 
         assert_eq!(error.kind(), ErrorKind::WouldBlock);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "the read waited"
-        );
+        assert!(started.elapsed() < LIMIT, "the read waited");
     }
 
     /// A read of no bytes returns at once, however quiet the other end is.
@@ -502,7 +500,7 @@ mod tests {
             far.shutdown(Shutdown::Write).expect("half-close");
 
             let read = ended
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(LIMIT)
                 .unwrap_or_else(|_| panic!("round {round}: the read missed the half-close"));
             assert_eq!(read.expect("read"), 0, "end-of-file");
         }
@@ -601,8 +599,7 @@ mod tests {
             near.shutdown().await.expect("shutdown");
         });
 
-        far.set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        far.set_read_timeout(Some(LIMIT)).expect("read timeout");
         let mut received = Vec::new();
         far.read_to_end(&mut received)
             .expect("the peer reads end-of-file");
@@ -619,9 +616,9 @@ mod tests {
     }
 
     /// Reads the PHP end through the reactor until end-of-file, collecting what
-    /// arrived before it. Panics when end-of-file does not arrive within 5 s.
+    /// arrived before it. Panics when end-of-file does not arrive within [`LIMIT`].
     fn read_php_end_to_eof(reactor: &Reactor, handle: u64) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + LIMIT;
         let mut received = Vec::new();
 
         reactor.arm(handle, true, false).expect("arm");

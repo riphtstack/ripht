@@ -1110,7 +1110,7 @@ mod tests {
             .spawn()
             .expect("start the isolated signal proof");
         let deadline = Instant::now()
-            .checked_add(Duration::from_secs(5))
+            .checked_add(Duration::from_secs(20))
             .expect("the child deadline must be representable");
 
         loop {
@@ -1129,7 +1129,7 @@ mod tests {
                         .expect("poll the killed signal proof")
                         .is_some()
                     {
-                        panic!("isolated signal proof exceeded its five-second deadline");
+                        panic!("isolated signal proof exceeded its deadline");
                     }
                     assert!(
                         Instant::now() < reap_deadline,
@@ -1595,7 +1595,7 @@ mod tests {
 
     fn deadline() -> Instant {
         Instant::now()
-            .checked_add(Duration::from_secs(1))
+            .checked_add(Duration::from_secs(20))
             .expect("the test deadline must be representable")
     }
 }

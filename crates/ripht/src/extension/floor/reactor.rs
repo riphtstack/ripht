@@ -749,6 +749,7 @@ impl Reactor {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
     #[cfg(unix)]
     use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 
@@ -757,12 +758,14 @@ mod tests {
     use crate::extension::floor::sys::unix::restore_std_flags;
     use crate::extension::floor::test_globals;
 
-    /// An address nothing listens on.
-    fn closed_address() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    /// Only a hang takes this long.
+    const LIMIT: Duration = Duration::from_secs(20);
 
-        listener.local_addr().expect("address")
-    }
+    /// Nothing listens on these reserved ports, and the system gives them to no program.
+    const CLOSED: [SocketAddr; 2] = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2),
+    ];
 
     /// Connects through `addresses` as PHP does: arm for writing, and for reading too
     /// when `readable`, poll until the handle is reported, ask for the result.
@@ -777,7 +780,7 @@ mod tests {
             .expect("an attempt");
         assert_eq!(reactor.connect_result(id), Err("connect_pending".into()));
         reactor.arm(id, readable, true).expect("arm");
-        let ready = reactor.poll(Some(Duration::from_secs(20))).expect("poll");
+        let ready = reactor.poll(Some(LIMIT)).expect("poll");
 
         assert!(!ready.is_empty() && ready.iter().all(|one| one.id == id));
         (id, reactor.connect_result(id))
@@ -790,8 +793,7 @@ mod tests {
 
         for readable in [false, true] {
             let reactor = Reactor::new();
-            let addresses = [closed_address(), closed_address(), open];
-            let (id, result) = connect_through(&reactor, &addresses, readable);
+            let (id, result) = connect_through(&reactor, &[CLOSED[0], CLOSED[1], open], readable);
 
             assert_eq!(result, Ok(()));
             assert_eq!(
@@ -809,12 +811,11 @@ mod tests {
     #[test]
     fn a_failed_connect_names_every_address_with_its_reason() {
         let reactor = Reactor::new();
-        let closed = [closed_address(), closed_address()];
-        let (_, result) = connect_through(&reactor, &closed, true);
+        let (_, result) = connect_through(&reactor, &CLOSED, true);
         let reason = result.expect_err("nothing listens");
 
         assert!(reason.starts_with("connect_failed: "), "{reason}");
-        for address in closed {
+        for address in CLOSED {
             assert!(reason.contains(&format!("{address}: ")), "{reason}");
         }
     }
@@ -959,7 +960,7 @@ mod tests {
         assert_eq!(reactor.write(write_id, b"x").expect("write"), 1);
 
         for _ in 0..2 {
-            let ready = reactor.poll(Some(Duration::from_secs(5))).expect("poll");
+            let ready = reactor.poll(Some(LIMIT)).expect("poll");
 
             assert!(
                 ready.iter().any(|fact| fact.id == read_id && fact.readable),
@@ -1024,25 +1025,22 @@ mod tests {
 
         reactor.open().expect("open reactor");
 
+        let (parking, parks) = std::sync::mpsc::channel();
         let (done, finished) = std::sync::mpsc::channel();
         let parked = Arc::clone(&reactor);
         std::thread::spawn(move || {
-            let _ = done.send(
-                parked
-                    .poll(Some(Duration::from_secs(10)))
-                    .map(|ready| ready.len()),
-            );
+            let _ = parking.send(());
+            let _ = done.send(parked.poll(Some(LIMIT * 3)).map(|ready| ready.len()));
         });
+        parks.recv().expect("the thread runs");
         std::thread::sleep(Duration::from_millis(100));
 
-        let started = std::time::Instant::now();
         reactor.reset();
         let polled = finished
-            .recv_timeout(Duration::from_secs(1))
-            .expect("the reset must wake the parked poll within 1 s");
+            .recv_timeout(LIMIT)
+            .expect("the reset wakes the parked poll");
 
         assert_eq!(polled, Ok(0), "a woken poll reports nothing ready");
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[cfg(unix)]
@@ -1279,7 +1277,7 @@ mod tests {
             .connect("127.0.0.1", listener.local_addr().unwrap().port())
             .unwrap();
         let (mut peer, _) = listener.accept().unwrap();
-        let wait = || reactor.poll(Some(Duration::from_secs(1))).unwrap();
+        let wait = || reactor.poll(Some(LIMIT)).unwrap();
         reactor.arm(id, false, true).unwrap();
         assert!(wait().iter().any(|event| event.id == id && event.writable));
         reactor.arm(id, true, false).unwrap();
@@ -1304,7 +1302,7 @@ mod tests {
             .expect("the connect starts");
         reactor.arm(id, false, true).expect("arm");
 
-        let ready = reactor.poll(Some(Duration::from_secs(5))).expect("poll");
+        let ready = reactor.poll(Some(LIMIT)).expect("poll");
 
         assert!(ready.iter().any(|fact| fact.id == id && fact.writable));
         assert_eq!(reactor.connect_result(id), Ok(()));

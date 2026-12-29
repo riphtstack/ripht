@@ -804,9 +804,7 @@ fn php_build_worker_config(
     php_binary: Option<&Path>,
     php_ini: &[PhpIniEntry],
 ) -> Result<ripht_php_sapi::SapiConfig, ApplicationWorkerBootstrapError> {
-    // Explicit: served requests rely on embed's stdio duplicates and `opcache.enable`; a changed default must not reach serving.
     let mut config = serving_sapi_config()
-        .sapi_name("embed")
         .function_tracing(settings.function_tracing)
         .server_environment(settings.app_server)
         .ini_default("extension_dir", extension_dir(root)?);

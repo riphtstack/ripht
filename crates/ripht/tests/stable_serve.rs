@@ -4,7 +4,6 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::time::Duration;
 
 use ripht::EnvVars;
 use ripht::advanced::serve::{PoolConfig, WorkerCount};
@@ -15,7 +14,7 @@ use tempfile::TempDir;
 
 mod support;
 
-use support::serve_fixture::{PHP_VERSION, request, stop, write_php_build};
+use support::serve_fixture::{LIMIT, PHP_VERSION, request, stop, within, write_php_build};
 
 fn main() -> Result<(), Box<dyn Error>> {
     if ripht::advanced::serve::worker::is_worker_process() {
@@ -60,7 +59,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let address = server.local_address();
     let control = server.control();
 
-    let operation = tokio::time::timeout(Duration::from_secs(5), async {
+    let operation = within(LIMIT, "the served request", async {
         let generation = control
             .set_trace_patterns(TracePatterns::from_lists(
                 vec!["strtoupper".to_string()],
@@ -82,15 +81,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
         Ok::<_, Box<dyn Error>>(())
     })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "stable serve operation timed out"));
+    .await;
     stop(server, control).await?;
-    match operation {
-        Ok(operation) => operation?,
-        Err(timeout) => return Err(timeout.into()),
-    }
 
-    Ok(())
+    operation?
 }
 
 async fn the_configuration_of_a_plan_serves_unless_the_builder_overrides_it(
@@ -128,7 +122,7 @@ async fn the_configuration_of_a_plan_serves_unless_the_builder_overrides_it(
         let control = server.control();
         let mut facts = control.subscribe_facts();
         request(server.local_address(), "/").await?;
-        let names = tokio::time::timeout(Duration::from_secs(5), async {
+        let names = within(LIMIT, "the traced request", async {
             loop {
                 if let HostFact::RequestTraced(request) = facts.receive().await? {
                     return Ok::<_, Box<dyn Error>>(request.trace.names.clone());

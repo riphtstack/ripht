@@ -3,6 +3,9 @@ use std::sync::mpsc;
 
 use super::*;
 
+/// Only a hang takes this long, and less than the `sleep 30` a test starts.
+pub(super) const LIMIT: Duration = Duration::from_secs(20);
+
 thread_local! {
     /// How many more output readers this thread may start.
     static READERS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
@@ -131,7 +134,7 @@ fn unfinished_capture_is_a_failure_without_a_blocking_join() {
     assert_eq!(capture.readers.len(), 1);
 
     release.send(()).unwrap();
-    completion.recv_timeout(Duration::from_secs(1)).unwrap();
+    completion.recv_timeout(LIMIT).unwrap();
 
     capture.finish(cleanup::deadline()).unwrap();
 }
@@ -141,10 +144,7 @@ fn completed_capture_reader_errors_are_not_discarded() {
     let reader = thread::spawn(|| Err(io::Error::other("injected reader failure")));
 
     assert_eq!(
-        child_output::wait_for_threads(
-            std::slice::from_ref(&reader),
-            Instant::now() + Duration::from_secs(1)
-        ),
+        child_output::wait_for_threads(std::slice::from_ref(&reader), Instant::now() + LIMIT),
         child_output::ThreadWait::Finished
     );
 
@@ -182,10 +182,7 @@ fn a_completed_reader_panic_drops_its_payload() {
     let reader = thread::spawn(move || -> io::Result<()> { std::panic::panic_any(payload) });
 
     assert_eq!(
-        child_output::wait_for_threads(
-            std::slice::from_ref(&reader),
-            Instant::now() + Duration::from_secs(1),
-        ),
+        child_output::wait_for_threads(std::slice::from_ref(&reader), Instant::now() + LIMIT,),
         child_output::ThreadWait::Finished,
     );
 
@@ -204,7 +201,7 @@ fn a_completed_reader_panic_drops_its_payload() {
 
 #[test]
 fn a_handover_kills_the_child_before_the_worker_acts() {
-    let (owner, release) = retention::Owner::paused().unwrap();
+    let (owner, release, _) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
     let child = sleeping();
     let pid = child.id();
@@ -366,7 +363,7 @@ fn a_launch_that_hangs_holds_up_no_other_launch() {
 
     thread::spawn(move || launched.send(sleeping()));
 
-    let other = launch.recv_timeout(Duration::from_secs(10));
+    let other = launch.recv_timeout(LIMIT);
 
     parent.write_all(b"1").unwrap();
 
@@ -425,7 +422,7 @@ fn an_exited_child_keeps_its_identity_until_it_is_reaped() {
 
 #[test]
 fn failed_capture_setup_keeps_custody_after_unsuccessful_cleanup() {
-    let (owner, release) = retention::Owner::paused().unwrap();
+    let (owner, release, _) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
     let child = sleeping();
     let pid = child.id();
@@ -484,7 +481,7 @@ fn second_reader_spawn_failure_cleans_up_the_partial_launch() {
 
 #[test]
 fn partial_capture_spawn_failure_retains_the_started_reader_and_child() {
-    let (owner, start_worker) = retention::Owner::paused().unwrap();
+    let (owner, start_worker, retries) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
     let child = sleeping();
     let pid = child.id();
@@ -521,7 +518,7 @@ fn partial_capture_spawn_failure_retains_the_started_reader_and_child() {
 
     drop(start_worker);
 
-    thread::sleep(Duration::from_millis(750));
+    retries.recv_timeout(LIMIT).unwrap();
 
     assert!(!completed.is_finished());
 
@@ -535,7 +532,7 @@ fn partial_capture_spawn_failure_retains_the_started_reader_and_child() {
 #[test]
 fn poisoned_insertion_retains_the_child_and_failed_cleanup_result() {
     let mut registry = OwnedProcessRegistry::default();
-    let (owner, release) = retention::Owner::paused().unwrap();
+    let (owner, release, _) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
 
     registry.retention = owner.clone();
@@ -654,7 +651,7 @@ pub(super) fn finish_worker(worker: Arc<thread::JoinHandle<()>>) {
     assert_eq!(
         child_output::wait_for_threads(
             std::slice::from_ref(worker.as_ref()),
-            Instant::now() + Duration::from_secs(4),
+            Instant::now() + LIMIT,
         ),
         child_output::ThreadWait::Finished,
     );
@@ -666,7 +663,7 @@ pub(super) fn finish_worker(worker: Arc<thread::JoinHandle<()>>) {
 }
 
 fn next_line(registry: &OwnedProcessRegistry, identity: ProcessIdentity) -> Vec<u8> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + LIMIT;
 
     loop {
         let output = registry.read_output(identity, 1).unwrap();

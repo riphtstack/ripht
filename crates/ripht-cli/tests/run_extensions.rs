@@ -184,3 +184,41 @@ fn a_setting_loads_a_shared_and_a_zend_extension() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// PHP warns before the script runs, on the streams its settings name.
+#[test]
+fn a_missing_extension_warns_where_php_does() {
+    let home = tempfile::tempdir().expect("temporary home");
+    for settings in [
+        &[][..],
+        &["display_startup_errors=0"],
+        &["log_errors=1"],
+        &["log_errors=1", "display_errors=0"],
+    ] {
+        let mut arguments = vec!["-n", "-d", "extension=/missing/probe.so"];
+        for setting in settings {
+            arguments.extend(["-d", setting]);
+        }
+        arguments.extend(["-r", "echo 'ran';"]);
+        let stock = support::isolated_command(support::stock_php(), home.path())
+            .args(&arguments)
+            .output()
+            .expect("php starts");
+        let ripht = ripht_run(&arguments);
+
+        assert!(stock.status.success(), "{settings:?}: {stock:?}");
+        assert_eq!(
+            warned_streams(&ripht),
+            warned_streams(&stock),
+            "{settings:?}: {ripht:?}"
+        );
+    }
+}
+
+/// Whether stdout and stderr name the missing extension.
+fn warned_streams(output: &Output) -> [bool; 2] {
+    [&output.stdout, &output.stderr].map(|stream| {
+        String::from_utf8_lossy(stream)
+            .contains("PHP Startup: Unable to load dynamic library '/missing/probe.so'")
+    })
+}

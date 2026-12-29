@@ -6,11 +6,11 @@
 //! handles `SIGHUP` and `SIGQUIT`. A program that catches a signal itself
 //! (`pcntl_signal`) keeps its own handler.
 
-use std::io::{self, PipeReader, PipeWriter, Read};
+use std::io::{self, PipeWriter, Read};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -50,7 +50,9 @@ static WATCHER: OnceLock<Option<Watcher>> = OnceLock::new();
 struct Watcher {
     /// The process with the watching thread. A `pcntl_fork` child has none.
     process: Pid,
-    signals: PipeWriter,
+    /// The first signal the handler got, or 0. It ends the process.
+    received: AtomicI32,
+    wake: PipeWriter,
 }
 
 /// Serves one console over `socket`.
@@ -74,6 +76,10 @@ pub(crate) fn serve_console(socket: UnixStream) {
 /// terminal back. Returns at once in a process that opened none.
 ///
 /// Shuts each socket down, since a `pcntl_fork` child can hold a copy of it.
+///
+/// Never returns once the watcher has a signal. The signal also ends the call PHP
+/// waits in, so the script can reach its own exit before the watcher ends the
+/// process, and that exit's status must not replace the signal's.
 pub(crate) fn close_consoles() {
     if OPENER.load(Ordering::Acquire) != std::process::id() {
         return;
@@ -91,6 +97,10 @@ pub(crate) fn close_consoles() {
     }
     let left = CLOSE_LIMIT.saturating_sub(started.elapsed());
     let _ = CONSOLE_CLOSED.wait_timeout_while(open, left, |open| !open.is_empty());
+
+    if let Some(watcher) = watcher() {
+        end_by(watcher.received.load(Ordering::Acquire));
+    }
 }
 
 /// Whether PHP sent something the console has not read. Shutting the socket down
@@ -128,43 +138,49 @@ fn watch_signals() {
 
 /// The console's thread blocks every signal, and a thread it starts does too.
 fn start_watcher() -> io::Result<Watcher> {
-    let (received, signals) = io::pipe()?;
+    let (mut woken, wake) = io::pipe()?;
     thread::Builder::new()
         .name("ripht-console-signals".to_owned())
-        .spawn(move || end_after_consoles(received))?;
+        .spawn(move || {
+            if woken.read_exact(&mut [0]).is_ok() {
+                close_consoles();
+            }
+        })?;
 
     Ok(Watcher {
         process: getpid(),
-        signals,
+        received: AtomicI32::new(0),
+        wake,
     })
+}
+
+/// The watcher of this process. Async-signal-safe.
+fn watcher() -> Option<&'static Watcher> {
+    WATCHER
+        .get()?
+        .as_ref()
+        .filter(|watcher| watcher.process == getpid())
 }
 
 extern "C" fn on_signal(number: c_int) {
     let errno = Errno::last_raw();
-    let watcher = WATCHER.get().and_then(Option::as_ref);
-    if let Some(watcher) = watcher.filter(|watcher| watcher.process == getpid()) {
-        let _ = write(&watcher.signals, &[number as u8]);
-    } else if let Ok(number) = Signal::try_from(number) {
+    let is_watched = watcher().is_some_and(|watcher| {
+        let _ = watcher
+            .received
+            .compare_exchange(0, number, Ordering::AcqRel, Ordering::Acquire);
+        write(&watcher.wake, &[0]).is_ok()
+    });
+    if !is_watched {
         end_by(number);
     }
     Errno::set_raw(errno);
 }
 
-/// Waits for a signal, closes the consoles and lets the signal end the process.
-fn end_after_consoles(mut received: PipeReader) {
-    let mut number = [0];
-    if received.read_exact(&mut number).is_err() {
+/// Raises `number` with its default action, unless it is 0. Async-signal-safe.
+fn end_by(number: c_int) {
+    let Ok(number) = Signal::try_from(number) else {
         return;
-    }
-    close_consoles();
-
-    if let Ok(number) = Signal::try_from(c_int::from(number[0])) {
-        end_by(number);
-    }
-}
-
-/// Raises `number` with its default action. Async-signal-safe.
-fn end_by(number: Signal) {
+    };
     let mut unblocked = SigSet::empty();
     unblocked.add(number);
     // SAFETY: the default action installs no handler.

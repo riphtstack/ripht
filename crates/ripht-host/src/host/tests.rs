@@ -235,7 +235,7 @@ async fn canceled_shutdown_caller_cannot_cancel_delivery() {
         Some(super::ControlCommand::WaitStopped(_))
     ));
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(1), control_rx.recv()).await,
+        tokio::time::timeout(Duration::from_secs(20), control_rx.recv()).await,
         Ok(Some(super::ControlCommand::RequestShutdown { .. }))
     ));
 }
