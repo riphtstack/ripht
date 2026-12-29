@@ -1,9 +1,9 @@
 //! A served app beside programs its executable started: `main` starts a program
-//! and a service before it dispatches, and PHP starts programs from the
-//! workers.
+//! before it dispatches, the host starts a service, and PHP starts programs from
+//! the workers.
 //!
 //! The binary is its own worker, so the host, the worker template and every
-//! executed worker run `main` and start their own program and service.
+//! executed worker run `main` and start their own program.
 
 #[cfg(unix)]
 mod native {
@@ -34,15 +34,16 @@ echo implode(' ', [
     getmypid(),
     Ripht\Test\Native\stop_a_program(),
     Ripht\Test\Native\leave_a_program_running(),
-    Ripht\Test\Native\programs_from_main_run() ? 'running' : 'ended',
+    Ripht\Test\Native\program_from_main_runs() ? 'running' : 'ended',
 ]);
 ";
 
     pub fn main() -> Outcome {
-        let programs = Programs::start()?;
+        let registry = OwnedProcessRegistry::default();
+        let program = registry.launch(sleeping())?.identity().pid().get();
 
         if let Some(root) = std::env::var_os(ROOT_ENV) {
-            let dispatched = ripht::worker::dispatch_with(&app(&PathBuf::from(root), &programs)?)?;
+            let dispatched = ripht::worker::dispatch_with(&app(&PathBuf::from(root), program)?)?;
 
             assert!(dispatched, "only a worker finds the root");
 
@@ -59,59 +60,30 @@ echo implode(' ', [
         unsafe { std::env::set_var(ROOT_ENV, project.path()) };
 
         Runtime::new()?.block_on(async {
+            let service = Service::launch(Config::new(sleeping(), NonZeroU64::MIN)).await?;
+            let supervised = service.status.borrow().root.pid().get();
+
             for model in [ProcessModel::Fork, ProcessModel::Exec] {
-                a_worker_ends_only_the_programs_it_started(project.path(), &programs, model)
-                    .await?;
+                a_worker_ends_only_the_programs_it_started(project.path(), program, model).await?;
+
+                assert!(is_alive(program) && is_alive(supervised));
             }
 
             Ok(())
         })
     }
 
-    /// A program and a service that run as long as the process that started
-    /// them.
-    struct Programs {
-        _registry: OwnedProcessRegistry,
-        _service: Service,
-        /// Runs the service's supervisor.
-        _runtime: Runtime,
-        pids: [u32; 2],
-    }
-
-    impl Programs {
-        fn start() -> Outcome<Self> {
-            let registry = OwnedProcessRegistry::default();
-            let program = registry.launch(sleeping())?.identity().pid().get();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let service =
-                runtime.block_on(Service::launch(Config::new(sleeping(), NonZeroU64::MIN)))?;
-            let supervised = service.status.borrow().root.pid().get();
-
-            Ok(Self {
-                _registry: registry,
-                _service: service,
-                _runtime: runtime,
-                pids: [program, supervised],
-            })
-        }
-    }
-
     fn sleeping() -> ProcessLaunchSpec {
         ProcessLaunchSpec::new("sleep").arguments(["60"])
     }
 
-    fn app(root: &Path, programs: &Programs) -> Outcome<App> {
+    fn app(root: &Path, program: u32) -> Outcome<App> {
         let native = PhpNamespace::new("Ripht\\Test\\Native")?;
-        let pids = programs.pids;
 
         Ok(App::discover(root)?.functions([
             native.function("stop_a_program", [], stop_a_program)?,
             native.function("leave_a_program_running", [], leave_a_program_running)?,
-            native.function("programs_from_main_run", [], move || {
-                pids.into_iter().all(is_alive)
-            })?,
+            native.function("program_from_main_runs", [], move || is_alive(program))?,
         ])?)
     }
 
@@ -143,10 +115,10 @@ echo implode(' ', [
 
     async fn a_worker_ends_only_the_programs_it_started(
         root: &Path,
-        programs: &Programs,
+        program: u32,
         model: ProcessModel,
     ) -> Outcome {
-        let server = app(root, programs)?
+        let server = app(root, program)?
             .serve("127.0.0.1:0")
             .workers(1)
             .max_requests(1)
@@ -162,8 +134,6 @@ echo implode(' ', [
         }
 
         server.shutdown(ShutdownRequest::forced(None)).await?;
-
-        assert!(programs.pids.into_iter().all(is_alive));
 
         Ok(())
     }
