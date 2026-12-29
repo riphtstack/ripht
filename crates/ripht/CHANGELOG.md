@@ -222,6 +222,8 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   that process is killed. Programs the child started end with the worker of a
   server and keep running under `ripht run`.
 - A server whose workers could not start responds again once they can.
+- Ctrl-C and `SIGTERM` stop `AppServer::run` at once while its workers are still
+  starting. The start had to finish first.
 - `reload_on_change` stops reloading for a file that PHP writes at each start,
   and logs a warning that names it (`reload.file_ignored`).
 - An app can `send()` a request before it serves, and its workers still use the
@@ -244,8 +246,13 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   with status 0.
 - All output of a PHP child arrives, and programs a child starts do not inherit
   its socket.
+- On Linux, PHP children start after an update replaced the program's file. On
+  macOS, `ripht_process_run` refuses them until the program restarts instead of
+  starting the new file.
 - The first `ripht_fd_poll` waits as long as it is asked to, and `ripht_fd_read`
   returns at once when asked for 0 bytes.
+- On Linux, `ripht_fd_poll` no longer returns early without an event after a
+  process that the script forked with `pcntl_fork` has ended.
 - `ripht_net_connect` tries every address of a name, and
   `ripht_net_connect_result` names each one and why it failed. Before the
   connection is open it returns `connect_pending`.
@@ -254,6 +261,10 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   `ripht_fd_read`.
 - PHP's Reflection shows the default values of the `ripht_*` functions'
   parameters.
+- A `PhpClass` method can have a PHP keyword as its name, such as `list` or
+  `print`.
+- An object of a `PhpClass` equals only itself with `==`. Two different objects
+  of a class were equal, also for `in_array` and `switch`.
 - `App::discover` takes a path of only spaces as a directory with that name.
 - The fixes of [`ripht-host`](../ripht-host/CHANGELOG.md),
   [`ripht-php-sapi`](../ripht-php-sapi/CHANGELOG.md) and the other crates above.
