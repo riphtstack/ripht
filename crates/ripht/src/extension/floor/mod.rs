@@ -302,6 +302,7 @@ mod tests {
                 &facts.fingerprints,
                 &Reactor::new(),
                 None,
+                None,
                 None
             ),
             Err(fork::ChildRefusal::EntryUnwired)

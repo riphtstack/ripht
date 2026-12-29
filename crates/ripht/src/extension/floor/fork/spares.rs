@@ -71,14 +71,16 @@ impl Pool {
         }
     }
 
-    /// Takes a ready spare. With none ready but one booting, waits for that one:
-    /// it started first, so it is ready no later than a child launched now. `None`
-    /// asks the caller to launch its own, also while spares fail to start.
-    pub(super) fn take(&self) -> Option<Child> {
+    /// Takes a ready spare. With none ready but one booting, waits for that one for
+    /// up to `time_left`: it started first, so it is ready no later than a child
+    /// launched now. `None` asks the caller to launch its own, also while spares fail
+    /// to start.
+    pub(super) fn take(&self, time_left: Option<Duration>) -> Option<Child> {
+        let longest = time_left.map_or(PREAMBLE_TIMEOUT, |left| left.min(PREAMBLE_TIMEOUT));
         let (mut state, _) = self
             .shared
             .changed
-            .wait_timeout_while(self.shared.lock(), PREAMBLE_TIMEOUT, |state| {
+            .wait_timeout_while(self.shared.lock(), longest, |state| {
                 state.ready.is_empty()
                     && state.starting.is_some()
                     && !state.failing
@@ -185,10 +187,14 @@ fn refill(
                         .changed
                         .wait_timeout_while(shared.lock(), pause, |state| !state.stopped),
                 );
-                pause = (pause * 2).min(LONGEST_PAUSE);
+                pause = longer(pause);
             }
         }
     }
+}
+
+fn longer(pause: Duration) -> Duration {
+    (pause * 2).min(LONGEST_PAUSE)
 }
 
 fn start_one(shared: &Shared, target: usize, launch: impl Fn() -> Result<Child, String>) -> Step {
@@ -301,10 +307,9 @@ mod tests {
     use super::*;
     use crate::extension::floor::test_globals;
 
-    /// A child that is ready at once, and the end its PHP would hold.
-    fn ready_child() -> (Child, Stream) {
-        let (ours, mut theirs) = Stream::pair().expect("pair");
-        theirs.write_all(b"R").expect("ready byte");
+    /// A child that boots, and the end its PHP would hold.
+    fn booting_child() -> (Child, Stream) {
+        let (ours, theirs) = Stream::pair().expect("pair");
         let pid = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -339,7 +344,8 @@ mod tests {
                 if let Some(reason) = failure {
                     return Err((*reason).to_owned());
                 }
-                let (child, theirs) = ready_child();
+                let (child, mut theirs) = booting_child();
+                theirs.write_all(b"R").expect("ready byte");
                 *peer.borrow_mut() = Some(theirs);
                 Ok(child)
             },
@@ -355,12 +361,72 @@ mod tests {
                 "a ready PHP child started after 3 failed".to_owned(),
             ]
         );
-        let child = pool.take().expect("the ready child");
+        let child = pool.take(None).expect("the ready child");
         let mut byte = [0];
         let mut peer = peer.into_inner().expect("the child's end");
         peer.read_exact(&mut byte).expect("lease");
         assert_eq!(&byte, b"L");
         assert_eq!(discard(child.pid), Some(Exit::Signaled(libc::SIGKILL)));
+    }
+
+    /// Refills `pool` with one child that boots, after `failures` failed tries, and
+    /// returns the end its PHP would hold.
+    fn refill_with_a_booting_child(pool: &Pool, failures: usize) -> Stream {
+        let (launched, booting) = mpsc::channel();
+        let tries = Cell::new(0);
+        pool.refill(move || {
+            if tries.replace(tries.get() + 1) != failures {
+                return Err("no processes left".to_owned());
+            }
+            let (child, theirs) = booting_child();
+            launched.send(theirs).expect("the test listens");
+            Ok(child)
+        });
+
+        booting.recv().expect("a booting child")
+    }
+
+    #[test]
+    fn a_task_waits_for_a_booting_child_while_it_has_time() {
+        let _globals = test_globals();
+        let pool = Pool::new(1);
+        let mut booting = refill_with_a_booting_child(&pool, 0);
+        let limit = Duration::from_millis(200);
+        let asked = Instant::now();
+
+        assert!(pool.take(Some(limit)).is_none());
+        assert!((limit..PREAMBLE_TIMEOUT / 2).contains(&asked.elapsed()));
+
+        booting.write_all(b"R").expect("ready byte");
+        let child = pool.take(None).expect("the child that got ready");
+        pool.shutdown();
+        discard(child.pid);
+    }
+
+    #[test]
+    fn a_task_does_not_wait_for_a_child_started_after_a_failure() {
+        let _globals = test_globals();
+        let pool = Pool::new(1);
+        let _booting = refill_with_a_booting_child(&pool, 1);
+        let asked = Instant::now();
+
+        assert!(pool.take(None).is_none());
+        assert!(asked.elapsed() < PREAMBLE_TIMEOUT / 2);
+
+        pool.shutdown();
+    }
+
+    #[test]
+    fn the_pause_doubles_up_to_ten_seconds() {
+        let pauses = std::iter::successors(Some(FIRST_PAUSE), |pause| Some(longer(*pause)))
+            .take(9)
+            .map(|pause| pause.as_millis())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            pauses,
+            [100, 200, 400, 800, 1600, 3200, 6400, 10_000, 10_000]
+        );
     }
 
     #[test]
@@ -374,7 +440,10 @@ mod tests {
         for _ in 0..5 {
             tries.recv().expect("a try");
         }
-        assert!(pool.take().is_none(), "a task waited for a failing child");
+        assert!(
+            pool.take(None).is_none(),
+            "a task waited for a failing child"
+        );
 
         let stopped = Instant::now();
         pool.shutdown();

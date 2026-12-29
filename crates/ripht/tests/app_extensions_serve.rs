@@ -458,18 +458,15 @@ final class Task
     fs::remove_file(&booted)?;
     fs::write(
         root.join("repaired.php"),
-        "<?php const CHILD_LABEL = 'Child Process'; file_put_contents(__DIR__.'/booted', getmypid());",
+        "<?php const CHILD_LABEL = 'Child Process'; file_put_contents(__DIR__.'/started-in', getcwd()); file_put_contents(__DIR__.'/pid', getmypid()); rename(__DIR__.'/pid', __DIR__.'/booted');",
     )?;
-    fs::rename(root.join("repaired.php"), root.join("boot.php"))?;
-    let end = Instant::now() + Duration::from_secs(10);
-    while fs::read_to_string(&booted).unwrap_or_default().is_empty() {
-        assert!(Instant::now() < end, "no child after the repair");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let repaired = get(&address, "/repair", &mut broken.0)?;
     assert_eq!(
-        get(&address, "/spare", &mut broken.0)?,
-        fs::read_to_string(&booted)?
+        fs::read_to_string(root.join("started-in"))?,
+        app,
+        "where a child starts while a request is in another directory"
     );
+    assert_eq!(get(&address, "/spare", &mut broken.0)?, repaired);
     broken.stop()?;
     let stderr = fs::read_to_string(&log)?;
     let logged = stderr
@@ -496,6 +493,23 @@ final class Task
         assert!(Instant::now() < end, "no child started");
         std::thread::sleep(Duration::from_millis(10));
     };
+    let worker = get(&address, "/pid", &mut waiting.0)?;
+    let start = Instant::now();
+    // PHP counts CPU time on some systems, and the request then goes on.
+    let _ = http_get(address.parse()?, "/one-second");
+    assert!(
+        start.elapsed() < Duration::from_millis(2500),
+        "a request with 1 s took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(get(&address, "/pid", &mut waiting.0)?, worker);
+    let start = Instant::now();
+    assert_eq!(get(&address, "/timeout", &mut waiting.0)?, "timed out");
+    assert!(
+        start.elapsed() < Duration::from_millis(1300),
+        "a task with 300 ms took {:?}",
+        start.elapsed()
+    );
     waiting.stop()?;
     assert_exited(starting);
 
@@ -819,6 +833,16 @@ if ($path === '/poll') {
     exit;
 }
 
+if ($path === '/pid') {
+    exit((string) getmypid());
+}
+
+if ($path === '/one-second') {
+    set_time_limit(1);
+    ripht_process_run();
+    exit;
+}
+
 if ($path === '/leak') {
     ripht_fd_open();
     echo getmypid(), ' ', ripht_duplex_open('echo')['handle'];
@@ -891,6 +915,16 @@ if ($path === '/directories') {
         ripht_process_reap($run['pid']);
     }
     echo implode(' ', $directories);
+    exit;
+}
+if ($path === '/repair') {
+    $root = dirname(__DIR__);
+    chdir(sys_get_temp_dir());
+    rename("$root/repaired.php", "$root/boot.php");
+    for ($tries = 0; $tries < 1000 && !is_file("$root/booted"); $tries++) {
+        usleep(10_000);
+    }
+    echo file_get_contents("$root/booted");
     exit;
 }
 if ($path === '/child') {

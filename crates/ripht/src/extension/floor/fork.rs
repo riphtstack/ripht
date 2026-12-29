@@ -29,7 +29,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ripht_php_sapi::native::{class_name_problem, is_php_identifier};
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
@@ -330,11 +330,16 @@ pub(crate) fn is_php_child() -> bool {
 /// one another thread opened without `CLOEXEC` during the spawn. The pid is recorded
 /// in the children table before it is returned, so `ripht_process_kill` and
 /// `ripht_process_reap` accept it; PHP reaps it through that table.
+///
+/// A child that boots ahead of its task is waited for, at most until `deadline` and
+/// for `run_left`, the time PHP and the host leave the caller. A new child starts
+/// when that time is over.
 pub(crate) fn spawn_child(
     state: &ForkState,
     fingerprints: &FingerprintState,
     reactor: &Reactor,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
+    run_left: Option<Duration>,
     control: Option<std::sync::Weak<ripht_php_sapi::ExecutionControl>>,
 ) -> Result<(u64, i64), ChildRefusal> {
     if !state.entry_wired.load(Ordering::Acquire) {
@@ -350,11 +355,7 @@ pub(crate) fn spawn_child(
         return Err(ChildRefusal::Capacity);
     }
     reactor.open()?;
-    #[cfg(not(feature = "serve"))]
-    let ready = None;
-    #[cfg(feature = "serve")]
-    let ready = state.spares.get().and_then(spares::Pool::take);
-    let child = match ready {
+    let child = match ready_child(state, deadline, run_left) {
         Some(child) => child,
         None => launch(
             &preamble(state, fingerprints, program)?,
@@ -377,6 +378,25 @@ pub(crate) fn spawn_child(
         return Err(reason.into());
     }
     Ok((handle, i64::from(pid)))
+}
+
+/// A ready child, waited for as [`spawn_child`] says.
+#[cfg(feature = "serve")]
+fn ready_child(
+    state: &ForkState,
+    deadline: Option<Instant>,
+    run_left: Option<Duration>,
+) -> Option<Child> {
+    let task_left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+    let time_left = [task_left, run_left].into_iter().flatten().min();
+
+    state.spares.get()?.take(time_left)
+}
+
+/// Only a worker starts children ahead of their tasks.
+#[cfg(not(feature = "serve"))]
+fn ready_child(_: &ForkState, _: Option<Instant>, _: Option<Duration>) -> Option<Child> {
+    None
 }
 
 #[cfg(feature = "serve")]

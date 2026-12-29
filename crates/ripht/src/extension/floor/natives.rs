@@ -952,7 +952,9 @@ fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpVal
 
 /// `ripht_process_run(array $options = []): array` → `{ok: true, handle: int, pid: int}` or a refusal.
 ///
-/// Leases a booted child or starts one on demand. PHP exchanges one task and
+/// Leases a booted child or starts one on demand. A child that still boots is waited
+/// for, at most 5 seconds and never past `timeout_ms`, `max_execution_time` or the
+/// host's deadline; then a new one starts. PHP exchanges one task and
 /// reply over the handle and calls `ripht_process_reap` with the pid. A supplied
 /// `timeout_ms` (1 through 3,600,000) counts from this call. When the deadline
 /// kills the child, reaping it returns `timed_out: true`. `ripht_process_reap` waits
@@ -980,7 +982,14 @@ fn process_run(
     };
     let control = call.request_state::<Weak<ExecutionControl>>().cloned();
     Ok(
-        match fork::spawn_child(&facts.fork, &facts.fingerprints, reactor, deadline, control) {
+        match fork::spawn_child(
+            &facts.fork,
+            &facts.fingerprints,
+            reactor,
+            deadline,
+            time_remaining(call),
+            control,
+        ) {
             Ok((handle, pid)) => protocol::ok_value([
                 ("handle", PhpValue::from(handle as i64)),
                 ("pid", PhpValue::from(pid)),
