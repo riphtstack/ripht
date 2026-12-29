@@ -351,7 +351,7 @@ fn a_grant_is_lifted_out_of_the_head_and_held_only_where_it_can_be() {
     assert!(!html.headers.contains_key(RIPHT_STREAM));
 }
 
-/// Plain SSE appended to encoded bytes can't be decoded.
+/// Plain SSE appended to encoded bytes cannot be decoded.
 #[test]
 fn only_an_unencoded_or_identity_response_holds() {
     let grant = ("ripht-stream", "orders");
@@ -938,8 +938,8 @@ async fn a_path_through_many_links_sends_the_file_that_was_checked() {
 
     let fixture = Fixture::new();
     let public = fixture._temp.path().join("public");
-    for folder in [".git/objects", ".git/pages", "pages", "real"] {
-        fs::create_dir_all(public.join(folder)).expect("folder");
+    for directory in [".git/objects", ".git/pages", "pages", "real"] {
+        fs::create_dir_all(public.join(directory)).expect("directory");
     }
     fs::write(public.join("pages/index.html"), "public").expect("public page");
     fs::write(public.join(".git/pages/index.html"), "hidden").expect("hidden page");
@@ -951,7 +951,7 @@ async fn a_path_through_many_links_sends_the_file_that_was_checked() {
         ("real/again", "../self/real"),
         ("real/wd", "../.git/pages"),
     ] {
-        symlink(target, public.join(link)).expect("folder link");
+        symlink(target, public.join(link)).expect("directory link");
     }
 
     for links in 0..=45 {
@@ -987,7 +987,7 @@ async fn a_link_put_in_place_after_the_check_is_not_followed() {
             let fixture = Fixture::with_symlink_policy(policy);
             let plan = fixture.plan("");
             let public = fixture._temp.path().join("public");
-            fs::create_dir(public.join(".git")).expect("hidden folder");
+            fs::create_dir(public.join(".git")).expect("hidden directory");
             fs::write(public.join(".git/app.css"), "secret").expect("hidden file");
             fs::write(public.join(".env"), "secret").expect("hidden file");
             fs::write(public.join("assets/.env"), "secret").expect("hidden file");
@@ -997,7 +997,7 @@ async fn a_link_put_in_place_after_the_check_is_not_followed() {
 
             let error = static_response(plan, &Method::GET, &HeaderMap::new())
                 .await
-                .expect_err("a link isn't followed");
+                .expect_err("a link is not followed");
 
             assert_eq!(
                 static_error_response(error).status(),

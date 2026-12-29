@@ -66,7 +66,7 @@ const ABSENT: u32 = u32::MAX;
 ///
 /// | Setting | Default | When exceeded |
 /// |---|---|---|
-/// | `max_streams` | `10,000` | New grant is answered `503` with `Retry-After: 5` and counted in [`HostSnapshot::held_stream_refused`](crate::HostSnapshot::held_stream_refused) |
+/// | `max_streams` | `10,000` | New grant returns `503` with `Retry-After: 5` and is counted in [`HostSnapshot::held_stream_refused`](crate::HostSnapshot::held_stream_refused) |
 /// | `queue` | `64` messages (`1..=65,536`, rounded up to a power of two per channel) | Slow stream is closed so the browser reconnects |
 /// | `max_message_bytes` | `64 KiB` (data only, excluding `event`/`id`) | Publish fails with [`StreamError::InvalidMessage`] |
 /// | `max_buffered_bytes` | `256 MiB` total queued message bytes across the server | Publish fails with [`StreamError::Full`] and writes nothing |
@@ -229,7 +229,7 @@ impl StreamMessage {
 pub enum StreamError {
     /// The channel name is not 1 to 164 bytes of `A-Z a-z 0-9 _ - = @ , . ;`.
     InvalidChannel,
-    /// The message can't be written as one SSE event.
+    /// The message cannot be written as one SSE event.
     InvalidMessage(&'static str),
     /// The message would take the hub past `max_buffered_bytes`.
     Full,

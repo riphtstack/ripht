@@ -5,7 +5,7 @@
 //!   assets, hidden files, symlinks, byte ranges, and conditional requests.
 //! - [`PoolConfig`] (built via [`PoolConfigBuilder`]) controls the fixed pool
 //!   of PHP worker processes: how many workers run, how many requests queue
-//!   before answering `503`, how many requests each worker serves before
+//!   before returning `503`, how many requests each worker serves before
 //!   recycling, timeouts, memory limits, restart rules, and whether workers
 //!   start by forking or spawning fresh processes.
 
@@ -256,7 +256,7 @@ impl PoolConfig {
     /// Returns the end-to-end request timeout.
     ///
     /// A request still running past this limit is stopped, its worker is
-    /// replaced, and the HTTP host answers `504 Gateway Timeout` if no headers
+    /// replaced, and the HTTP host returns `504 Gateway Timeout` if no headers
     /// were sent yet (or closes an already-open SSE stream).
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout

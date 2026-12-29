@@ -5,7 +5,7 @@
 //! done) and exact request and worker identity on every frame. A host request
 //! is not part of that ordering: it may fall between any two frames of its
 //! request before request done and leaves the phase where it was. The worker
-//! transport answers it and never forwards it, so no adapter sees one.
+//! transport handles it and never forwards it, so no adapter sees one.
 
 use ripht_php_protocol::{MAX_HOST_CALL_ID, ProtocolError, WorkerIdentity, WorkerResponseFrame};
 
@@ -132,7 +132,7 @@ impl ResponseSequence {
             (ResponsePhase::Streaming, WorkerResponseFrame::ResponseEnd { .. }) => {
                 ResponsePhase::ResponseEnded
             }
-            // The host answers a declined request itself; the worker sends no
+            // The host handles a declined request itself; the worker sends no
             // head, and the request ends as a completed response would.
             (ResponsePhase::AwaitingHead, WorkerResponseFrame::RouterDeclined { .. }) => {
                 ResponsePhase::ResponseEnded

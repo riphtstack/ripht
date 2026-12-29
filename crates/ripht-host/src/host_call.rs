@@ -138,7 +138,7 @@ impl HostCalls {
     ///
     /// # Errors
     ///
-    /// Returns [`HostCallNameError`] for a name PHP can't call.
+    /// Returns [`HostCallNameError`] for a name PHP cannot call.
     pub fn register<F, Fut>(
         &mut self,
         name: impl Into<String>,
@@ -186,7 +186,7 @@ fn is_callable(name: &str) -> bool {
         && name.bytes().all(is_name_byte)
 }
 
-/// A host call name PHP can't call.
+/// A host call name PHP cannot call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostCallNameError {
     name: String,

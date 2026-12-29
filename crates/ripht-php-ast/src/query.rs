@@ -137,7 +137,7 @@ fn reaches_any<'a>(
 }
 
 impl TokenQuery {
-    /// `file` isn't compared here: it decides which files are read.
+    /// `file` is not compared here: it decides which files are read.
     pub(crate) fn matches(&self, kind: TokenKind, text: &str) -> bool {
         self.text.as_deref().is_none_or(|wanted| wanted == text)
             && self

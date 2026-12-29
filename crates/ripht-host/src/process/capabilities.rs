@@ -269,7 +269,7 @@ impl Drop for StateClaim<'_> {
 /// `CapabilityScope` is `!Send` and `!Sync` because receiver and waiter tables
 /// belong strictly to the execution thread. Any fork must happen while the
 /// parent is single-threaded and outside any capability callback, so the
-/// shared sender store can't be inherited locked.
+/// shared sender store cannot be inherited locked.
 #[must_use]
 pub struct CapabilityScope {
     runtime: CapabilityRuntime,

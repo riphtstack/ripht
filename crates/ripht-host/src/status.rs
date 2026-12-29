@@ -204,7 +204,7 @@ impl HostSnapshot {
         self.held_streams
     }
 
-    /// Returns how many `Ripht-Stream` grants were answered `503 Service Unavailable`
+    /// Returns how many `Ripht-Stream` grants returned `503 Service Unavailable`
     /// because the host already held `max_streams` concurrent streams.
     #[must_use]
     pub const fn held_stream_refused(&self) -> u64 {

@@ -15,12 +15,12 @@ use ripht_php_protocol::{
 };
 use ripht_php_sapi::ExecutionControl;
 
-use crate::host_mailbox::{Answer, Mailbox};
+use crate::host_mailbox::{Mailbox, ResponseValue};
 use crate::worker_response::WorkerResponseError;
 
 /// Default wait timeout for a host call when the caller does not specify one.
 ///
-/// Set higher than the host's own 1-second answer bound so a slow host replies
+/// Set higher than the host's own 1-second response bound so a slow host replies
 /// with a deferral before the worker times out.
 pub const DEFAULT_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -35,7 +35,7 @@ pub const MAX_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// every variant explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOutcome<R = HostDecision> {
-    /// The host answered.
+    /// The host responded.
     Reply(R),
     /// No reply arrived within the call's timeout.
     TimedOut,
@@ -246,8 +246,8 @@ impl HostPort {
     ///
     /// Payloads larger than [`HOST_CALL_PAYLOAD_LIMIT`](crate::HOST_CALL_PAYLOAD_LIMIT)
     /// fail locally with `payload_too_large` without writing to the host; an
-    /// oversized reply fails the same way. Unknown handler names are answered
-    /// by the host with `unknown_call`.
+    /// oversized reply fails the same way. Unknown handler names receive
+    /// `unknown_call` from the host.
     ///
     /// Like [`request`](Self::request), this does not clamp `timeout` to PHP's
     /// `max_execution_time`.
@@ -281,8 +281,8 @@ impl HostPort {
     }
 
     /// Registers a call, writes the frame `frame` builds for its id, and waits
-    /// for the answer.
-    fn exchange<T: Answer>(
+    /// for the response.
+    fn exchange<T: ResponseValue>(
         &self,
         timeout: Duration,
         frame_limit: usize,
@@ -325,13 +325,13 @@ fn payload_too_large(whose: &str, length: usize) -> HostCallResult {
     )
 }
 
-/// The host's answer, or the failure a call that ended without one reports.
+/// The host's response, or the failure a call that ended without one reports.
 fn call_result(outcome: HostOutcome<HostCallResult>) -> HostCallResult {
     let (reason, message) = match outcome {
         HostOutcome::Reply(result) => return result,
         HostOutcome::TimedOut => (
             HostCallFailure::Timeout,
-            "the host did not answer within the call's wait",
+            "the host did not respond within the call's wait",
         ),
         HostOutcome::HostAbort => (HostCallFailure::HostAbort, "the host aborted the request"),
         HostOutcome::ClientClosed => (

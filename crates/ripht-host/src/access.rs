@@ -22,7 +22,7 @@ use axum::http::request::Parts;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 
 const MAX_LOG_PATH_BYTES: usize = 4096;
-/// The status nginx logs for a client that left before its answer. No client
+/// The status nginx logs for a client that left before its response. No client
 /// ever receives it.
 const CLIENT_CLOSED_REQUEST: u16 = 499;
 
@@ -188,14 +188,14 @@ impl AccessState {
                 request_id = self.request_id.get(),
                 path = self.path,
                 left_out = report.messages_left_out,
-                "{} messages between the first and the last ones are left out",
+                "{} messages between the first and last were left out",
                 report.messages_left_out
             );
         }
     }
 }
 
-/// Records a request that never reached its end. One without an answer lost its
+/// Records a request that never reached its end. One without a response lost its
 /// client while it waited, unless the server closed the connection.
 impl Drop for AccessState {
     fn drop(&mut self) {
@@ -700,27 +700,27 @@ mod tests {
     #[test]
     fn the_server_closing_a_connection_is_not_the_client_leaving() {
         let ends = [
-            // Before the answer, while it is sent, and after the client left.
+            // Before the response, while it is sent, and after the client left.
             (false, false, (503, false, RequestOutcome::Canceled)),
             (true, false, (200, false, RequestOutcome::Canceled)),
             (true, true, (200, true, RequestOutcome::ClientClosed)),
         ];
 
-        for (answered, client_left_first, expected) in ends {
+        for (responded, client_left_first, expected) in ends {
             let connection = ClosedByServer::default();
             let (observer, mut subscriber) =
                 observer_on(connection.clone(), request_id(17), "GET", "/page");
 
             observer.set_route(RequestRoute::FrontController);
             observer.set_status(200);
-            if answered {
+            if responded {
                 observer.mark_response_finalized();
             }
             if client_left_first {
                 observer.mark_body_dropped();
             }
             connection.set();
-            if answered {
+            if responded {
                 observer.mark_body_dropped();
             }
             observer.observe_php_event(&PhpResponseEvent::RequestDone {
@@ -920,7 +920,7 @@ mod tests {
             })
             .to_vec();
         expected.push(
-            "WARN ripht::php 7 messages between the first and the last ones are left out \
+            "WARN ripht::php 7 messages between the first and last were left out \
              event=php.messages_left_out request_id=21 path=/print left_out=7"
                 .to_string(),
         );

@@ -6,7 +6,7 @@ use super::*;
 pub enum StaticFileError {
     /// Opening the selected file failed (for example missing or permission denied).
     Open(io::Error),
-    /// The blocking thread-pool task that opened the file panicked or was cancelled.
+    /// The blocking thread-pool task that opened the file panicked or was canceled.
     OpenTask(tokio::task::JoinError),
     /// Reading file metadata (size and modification time) failed.
     Metadata(io::Error),
@@ -180,7 +180,7 @@ pub(super) fn redirect_response(status: u16, location: &str) -> Response {
     response
 }
 
-/// A request a router declined, which the host answers as php's development
+/// A request a router declined, which the host responds to as php's development
 /// server does: the file, or php's 404 page.
 pub(super) struct DeclinedRequest {
     pub(super) decline: RouterDecline,
@@ -328,8 +328,8 @@ fn open_without_symlinks(public_dir: &Dir, relative_path: &Path) -> io::Result<c
 }
 
 /// Platforms report an unfollowed link with different errors.
-fn link_refusal(folder: &Dir, name: &OsStr, error: io::Error) -> io::Error {
-    if folder
+fn link_refusal(directory: &Dir, name: &OsStr, error: io::Error) -> io::Error {
+    if directory
         .symlink_metadata(name)
         .is_ok_and(|metadata| metadata.is_symlink())
     {

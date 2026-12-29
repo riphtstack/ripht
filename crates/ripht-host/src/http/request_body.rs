@@ -43,7 +43,7 @@ pub(super) enum RequestBodyError {
 }
 
 impl From<axum::Error> for RequestBodyError {
-    /// Hyper gives a body it can't decode, such as a broken chunk, one of these
+    /// Hyper gives a body it cannot decode, such as a broken chunk, one of these
     /// two kinds. Any other error is the connection's end.
     fn from(error: axum::Error) -> Self {
         let malformed = successors(error.source(), |&error| error.source())

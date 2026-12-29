@@ -12,7 +12,7 @@ declare(strict_types=1);
  * no dispatch code and know nothing about HTTP.
  *
  *   /                          Home::index()
- *   /about                     Home::about()          no About controller, so the default one answers
+ *   /about                     Home::about()          no About controller, so the default one responds
  *   /api/v1/users                Api\V1\Users::index()
  *   /api/v1/users/getUsers       Api\V1\Users::getUsers()
  *   /api/v1/users/getUser/2      Api\V1\Users::getUser('2')
@@ -110,7 +110,7 @@ function route(array $segments): ?array
 /**
  * The public instance methods a controller declares itself. Inherited, static
  * and magic methods are not routable, so a URL cannot reach something that was
- * never written to answer one.
+ * never written to handle one.
  *
  * @param class-string $class
  *

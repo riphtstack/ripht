@@ -445,20 +445,22 @@ where
         let mut listener = listener_authority.clone();
         let task = tokio::spawn(async move {
             let workers = task_control.wait_stopped();
-            let stopped = match first_end(supervisor_stopped, workers, listener.finished()).await {
-                End::Asked(ListenerStopReason::Control) => Some(task_control.wait_stopped().await),
-                End::Asked(ListenerStopReason::Drop) => {
+            let stopped = match first_exit(supervisor_stopped, workers, listener.finished()).await {
+                ServerExit::Asked(ListenerStopReason::Control) => {
+                    Some(task_control.wait_stopped().await)
+                }
+                ServerExit::Asked(ListenerStopReason::Drop) => {
                     let request =
                         ShutdownRequest::forced(Some("running server dropped".to_string()));
 
                     Some(task_control.shutdown(request).await)
                 }
-                End::Workers(stopped) => {
+                ServerExit::Workers(stopped) => {
                     task_control.stop_listener(ListenerStopReason::Control);
 
                     Some(stopped)
                 }
-                End::Listener => None,
+                ServerExit::Listener => None,
             };
             let result = match stopped {
                 Some(stopped) => {
@@ -781,25 +783,25 @@ impl Drop for RunningServer {
     }
 }
 
-/// What a running server ends with.
-enum End {
+/// What a running server exits with.
+enum ServerExit {
     /// A stop that was asked for.
     Asked(ListenerStopReason),
     Workers(Result<ShutdownOutcome, RuntimeError>),
     Listener,
 }
 
-async fn first_end(
+async fn first_exit(
     mut asked: oneshot::Receiver<ListenerStopReason>,
     workers: impl Future<Output = Result<ShutdownOutcome, RuntimeError>>,
     listener: impl Future<Output = ()>,
-) -> End {
+) -> ServerExit {
     tokio::select! {
         biased;
-        reason = &mut asked => End::Asked(reason.unwrap_or(ListenerStopReason::Drop)),
-        stopped = workers => End::Workers(stopped),
+        reason = &mut asked => ServerExit::Asked(reason.unwrap_or(ListenerStopReason::Drop)),
+        stopped = workers => ServerExit::Workers(stopped),
         // The stop may have been asked for since the look above.
-        () = listener => asked.try_recv().map_or(End::Listener, End::Asked),
+        () = listener => asked.try_recv().map_or(ServerExit::Listener, ServerExit::Asked),
     }
 }
 
@@ -826,7 +828,7 @@ async fn finish_listener(
     }
 }
 
-/// Lets the listener send the answers still under way until `deadline`
+/// Lets the listener send the responses still under way until `deadline`
 /// completes.
 async fn finish_stopped_host(
     stopped: Result<ShutdownOutcome, RuntimeError>,
@@ -1031,13 +1033,13 @@ mod tests {
                 }
                 pending().await
             };
-            let end = first_end(asked, workers, async {}).await;
+            let exit = first_exit(asked, workers, async {}).await;
 
             assert_eq!(
-                match end {
-                    End::Asked(reason) => Some(reason),
-                    End::Listener => None,
-                    End::Workers(_) => panic!("the workers still run"),
+                match exit {
+                    ServerExit::Asked(reason) => Some(reason),
+                    ServerExit::Listener => None,
+                    ServerExit::Workers(_) => panic!("the workers still run"),
                 },
                 reason
             );
@@ -1063,12 +1065,12 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
-    /// How long a stop waits for a listener that needs `answers` for its last
-    /// answers, and whether the listener ended by itself.
-    async fn stop_listener(drain: &Drain, answers: Duration) -> (Duration, bool) {
+    /// How long a stop waits for a listener that needs `response_time` for its
+    /// last responses, and whether the listener ended by itself.
+    async fn stop_listener(drain: &Drain, response_time: Duration) -> (Duration, bool) {
         let (ended, ends_itself) = oneshot::channel();
         let (listener, _) = spawn_listener(async move {
-            tokio::time::sleep(answers).await;
+            tokio::time::sleep(response_time).await;
             let _ = ended.send(());
         });
         let started = Instant::now();

@@ -359,7 +359,7 @@ async fn control_stops_listener_and_reaps_workers() {
 }
 
 /// PHP asks the host to drain twice inside one request. The first starts the
-/// graceful shutdown, the second is answered with the first outcome, the
+/// graceful shutdown, the second receives the first outcome, the
 /// request itself finishes, and then the listener is gone and every worker is
 /// reaped.
 #[tokio::test]
@@ -502,7 +502,7 @@ async fn a_worker_flooding_host_requests_is_bounded_by_the_request_deadline() {
             serde_json::from_str::<Vec<HostDecision>>(&body).as_deref(),
             Ok([HostDecision::Status(_)])
         ),
-        "the other worker answered its own host request: {body}"
+        "the other worker responded to its own host request: {body}"
     );
     assert!(
         !flooded.is_finished(),
@@ -541,7 +541,7 @@ impl Drop for DropFlag {
     }
 }
 
-/// One worker serves three host calls in turn. The first handler answers while
+/// One worker serves three host calls in turn. The first handler responds while
 /// the host's read of the worker's next frame is half done, and the read
 /// finishes intact. The second call's client leaves mid-call: the worker learns
 /// it from the host, stops waiting, and its next frame makes the host drop the
@@ -1018,12 +1018,12 @@ async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
 }
 
 /// A mounted router that carries its own `.fallback` is nested beside the
-/// host's PHP fallback, and each answers only its own paths.
+/// host's PHP fallback, and each responds only to its own paths.
 ///
-/// The smoke worker answers a PHP request with `generation-<n>:<path>`, so a
+/// The smoke worker responds to a PHP request with `generation-<n>:<path>`, so a
 /// body in that shape proves the request reached the worker and not a mount.
 #[tokio::test]
-async fn a_mount_with_its_own_fallback_and_the_php_application_answer_their_own_paths() {
+async fn a_mount_with_its_own_fallback_and_the_php_application_respond_to_their_own_paths() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let mounted = Router::new()

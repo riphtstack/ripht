@@ -364,7 +364,7 @@ async fn prove_forked_workers() -> Outcome {
     }
     a_kill_reaches_only_the_worker_it_names(root.path()).await?;
     a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root.path()).await?;
-    a_template_that_hangs_holds_up_neither_an_answer_nor_a_shutdown(root.path()).await?;
+    a_template_that_hangs_holds_up_neither_a_response_nor_a_shutdown(root.path()).await?;
     for limit in [Duration::from_secs(10), Duration::from_millis(1500)] {
         a_start_that_a_hung_template_leaves_unanswered_gets_a_new_one(root.path(), limit).await?;
     }
@@ -654,9 +654,9 @@ async fn a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root: &
     .await
 }
 
-/// A process that got SIGSTOP answers nothing until SIGCONT or SIGKILL.
-async fn a_template_that_hangs_holds_up_neither_an_answer_nor_a_shutdown(root: &Path) -> Outcome {
-    // A worker start that the hung template never answers takes `LIMIT`.
+/// A process that got SIGSTOP sends no response until SIGCONT or SIGKILL.
+async fn a_template_that_hangs_holds_up_neither_a_response_nor_a_shutdown(root: &Path) -> Outcome {
+    // A worker start that the hung template never responds to takes `LIMIT`.
     let limit = LIMIT / 3;
     let served = Pool::forked(2).start(root).await?;
     let unused = served.idle_pids(&BTreeSet::new()).await?;
@@ -669,7 +669,7 @@ async fn a_template_that_hangs_holds_up_neither_an_answer_nor_a_shutdown(root: &
     signal(template, libc::SIGSTOP);
     let (status, _) = tokio::time::timeout(limit, served.get("/crash.php"))
         .await
-        .map_err(|_| "the crashed page got no answer")??;
+        .map_err(|_| "the crashed page got no response")??;
     assert_eq!(status, 502);
     wait_for(|| !is_alive(template), "the hung template to end").await?;
     let after = served.idle_pids(&before).await?;

@@ -101,7 +101,7 @@ pub(super) enum ShutdownScope {
     /// Begins shutdown only from `Running`.
     ///
     /// In every later phase the request changes nothing, so the reason and the
-    /// deadlines stay as the first request left them, and the answer carries
+    /// deadlines stay as the first request left them, and the response carries
     /// the current control state. A drain requested from PHP uses this so it
     /// cannot shorten an operator's deadlines.
     WhileRunning,
@@ -129,7 +129,7 @@ pub(super) enum ControlCommand {
         identity: WorkerIdentity,
         result: oneshot::Sender<HostDecision>,
     },
-    /// Replaces every worker generation; answered when the roll completes or
+    /// Replaces every worker generation; responded to when the roll completes or
     /// fails.
     RollWorkers {
         request: RollRequest,
@@ -442,9 +442,9 @@ impl Rolls {
         }
     }
 
-    /// Reports whether `prepared` answers the preparation in flight, and
+    /// Reports whether `prepared` fulfills the preparation in flight, and
     /// clears it if so. A canceled or superseded one does not.
-    fn answer(&mut self, prepared: &Prepared) -> bool {
+    fn accept_prepared(&mut self, prepared: &Prepared) -> bool {
         let current = self
             .preparing
             .as_ref()
@@ -999,7 +999,7 @@ where
     /// roll runs and the host is running; otherwise drops it, which ends its
     /// templates.
     fn handle_prepared(&mut self, prepared: Prepared) {
-        if !self.rolls.answer(&prepared)
+        if !self.rolls.accept_prepared(&prepared)
             || self.rolls.active.is_none()
             || self.pool.shutdown_snapshot().phase != ShutdownPhase::Running
         {
@@ -1042,7 +1042,7 @@ where
         }
     }
 
-    /// Stops the next stale workers the budget allows, and answers every
+    /// Stops the next stale workers the budget allows, and responds to every
     /// caller once no slot is stale.
     async fn advance_roll(&mut self) {
         let Some(roll) = self.rolls.active.as_ref() else {
@@ -1084,7 +1084,7 @@ where
         }
     }
 
-    /// Answers every caller of the roll, and drops its document root if none of
+    /// Responds to every caller of the roll, and drops its document root if none of
     /// its workers was ready to serve it. A failure's typed source goes to the
     /// latest caller; earlier callers get its message.
     fn end_roll(&mut self, end: RollEnd) {
@@ -1097,7 +1097,7 @@ where
         let mut waiters = roll.waiters;
         let latest = waiters.pop();
         for (started, waiter) in waiters {
-            let answer = match &end {
+            let outcome = match &end {
                 RollEnd::Complete { replaced } => Ok(roll_outcome(*replaced, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
                 RollEnd::PublicRoot(source) => Err(RollError::PublicRoot(Arc::clone(source))),
@@ -1106,7 +1106,7 @@ where
                     source: RuntimeError::WorkerStartupFailed(source.to_string()),
                 }),
             };
-            let _ = waiter.send(answer);
+            let _ = waiter.send(outcome);
         }
         if let Some((started, waiter)) = latest {
             let _ = waiter.send(match end {

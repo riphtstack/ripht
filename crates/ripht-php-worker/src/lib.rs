@@ -122,7 +122,7 @@ pub use worker_response::{
 /// Returns [`RequestMapError`] when the frame violates HTTP rules, names a
 /// missing or non-PHP script, escapes the document root, or is rejected by the
 /// SAPI request builder. Call [`RequestMapError::classification`] to decide
-/// whether to answer with HTTP `400` or `500`.
+/// whether to respond with HTTP `400` or `500`.
 pub fn execution_context(mut frame: PhpRequestFrame) -> Result<ExecutionContext, RequestMapError> {
     frame.ensure_valid()?;
 

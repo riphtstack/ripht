@@ -1277,7 +1277,7 @@ impl HostControl {
         &self.drain
     }
 
-    /// Builds the port that answers this host's worker-initiated requests.
+    /// Builds the port that responds to this host's worker-initiated requests.
     ///
     /// The port holds only weak handles to the control channel and the
     /// listener stop. A strong sender in a port would keep the supervisor's
@@ -1681,7 +1681,7 @@ struct Work<P> {
     canceled: watch::Receiver<Option<WorkerStopReason>>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
     worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
-    /// Answers the worker's host requests; a request without one is refused
+    /// Responds to the worker's host requests; a request without one is refused
     /// with `NotSupported`.
     host_port: Option<HostRequestPort>,
     observer: ObserverLease,

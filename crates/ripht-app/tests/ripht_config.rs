@@ -459,11 +459,11 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         ),
         (
             ConfigBuilder::new(&missing, &root),
-            format!("the application root {} can't be opened: entity not found", missing.display()),
+            format!("the application root {} cannot be opened: entity not found", missing.display()),
         ),
         (
             builder().config_file(Some(missing.clone())),
-            format!("{} can't be read: entity not found", missing.display()),
+            format!("{} cannot be read: entity not found", missing.display()),
         ),
     ];
     for (builder, message) in others {

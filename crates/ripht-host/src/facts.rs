@@ -80,15 +80,15 @@ impl fmt::Display for RequestId {
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum RequestRoute {
-    /// Answered directly from disk as a static file.
+    /// Served directly from disk as a static file.
     Static,
-    /// Answered by the built-in status endpoint configured via [`HostRouterConfig::with_status_path`](crate::HostRouterConfig::with_status_path).
+    /// Handled by the built-in status endpoint configured via [`HostRouterConfig::with_status_path`](crate::HostRouterConfig::with_status_path).
     Status,
     /// Executed the configured PHP front controller (`public/index.php`).
     FrontController,
     /// Executed a `.php` file directly under `public/`.
     ScriptFile,
-    /// Answered with a redirect (such as adding a trailing slash to a directory).
+    /// Returned a redirect (such as adding a trailing slash to a directory).
     Redirect,
     /// No static file or PHP route matched (`404`).
     NotFound,
@@ -226,7 +226,7 @@ pub struct RequestCompletion {
     /// Which route handled the request (static file, PHP front controller, status, etc.).
     pub route: RequestRoute,
     /// HTTP status code sent to the client, or `499` when the client disconnected
-    /// before its answer.
+    /// before its response.
     pub status_code: u16,
     /// Total end-to-end request duration observed by the host, in nanoseconds.
     pub duration_ns: u64,

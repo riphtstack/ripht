@@ -1112,7 +1112,7 @@ impl<T> WorkerPool<T> {
     }
 
     /// How many slots a roll may hold out of service: its budget, less one
-    /// while two or more slots can serve, so one worker always answers.
+    /// while two or more slots can serve, so one worker always responds.
     fn roll_limit(&self) -> Option<usize> {
         let budget = self.roll.max_unavailable?.get() as usize;
         let serving = self

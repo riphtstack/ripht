@@ -371,7 +371,7 @@ fn a_timeout_from_code_is_checked_too() {
 #[test]
 fn a_list_names_the_entry_it_refuses() {
     let root = tempfile::tempdir().expect("root");
-    let network = r#"a network or an IP address in quotes, such as "10.0.0.0/8""#;
+    let network = r#"an IP address or network in quotes, such as "10.0.0.0/8""#;
     let header =
         "X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto, or X-Forwarded-Port in quotes";
     let refused_by_variable = |name: &str, value: &str| {
@@ -445,7 +445,7 @@ fn a_list_names_the_entry_it_refuses() {
     assert_eq!(
         error,
         format!(
-            r#"[serve.trusted_proxies] networks from {variable} must be a list of networks and IP addresses in quotes, such as ["10.0.0.0/8", "::1"], not "10.0.0.0/8""#
+            r#"[serve.trusted_proxies] networks from {variable} must be a list of IP addresses and networks in quotes, such as ["10.0.0.0/8", "::1"], not "10.0.0.0/8""#
         )
     );
 

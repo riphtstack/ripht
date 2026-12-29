@@ -96,7 +96,7 @@ pub(super) fn sends_body(status: StatusCode) -> bool {
 
 /// The end of a response that has no body. Its length is unknown, because axum
 /// writes a known length of 0 as `Content-Length: 0`, which RFC 9110, section
-/// 8.6, forbids where it isn't the length `GET` would send.
+/// 8.6, forbids where it is not the length `GET` would send.
 struct HeadersOnly;
 
 impl HttpBody for HeadersOnly {

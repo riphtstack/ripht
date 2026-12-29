@@ -891,7 +891,7 @@ fn ensure_not_batch_file(program: &Path) -> io::Result<()> {
     if batch {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "a worker program can't be a batch file",
+            "a worker program cannot be a batch file",
         ));
     }
 

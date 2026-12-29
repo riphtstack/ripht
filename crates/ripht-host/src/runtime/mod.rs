@@ -149,7 +149,7 @@ struct HostCallReplyTo {
 /// continues past one; a request carries at most one of each
 /// ([`ResponseSequence`]), so a third such frame ends the request as a protocol
 /// error instead of growing the queue. A report of prespawned children belongs
-/// to no request and goes to `children_ready`. When the handler answers first,
+/// to no request and goes to `children_ready`. When the handler responds first,
 /// the reply is written and the read already in flight is finished, never
 /// restarted: a read cut short after its lengths would split a frame.
 async fn host_call_exchange<F: Future<Output = ()>>(

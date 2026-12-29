@@ -415,7 +415,7 @@ fn name_length(text: &str) -> usize {
 }
 
 /// The text after what `print_r` writes behind the name of a property that
-/// isn't public: `[password:protected]` or `[password:App\User:private]`.
+/// is not public: `[password:protected]` or `[password:App\User:private]`.
 fn after_visibility(after_name: &str) -> Option<&str> {
     let visibility = after_name.strip_prefix(':')?;
     let after = visibility.strip_prefix("protected]").or_else(|| {

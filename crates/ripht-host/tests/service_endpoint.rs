@@ -426,7 +426,7 @@ async fn a_client_that_has_finished_sending_gets_its_answer() {
         }
     })
     .await
-    .expect("every request is answered");
+    .expect("every request receives a response");
 
     stop(service).await;
     endpoint.shutdown().await;
@@ -569,7 +569,7 @@ impl<S: tracing::Subscriber> Layer<S> for AcceptFailures {
 }
 
 /// Whether the endpoint has room for one more observer. Revision 99 is never
-/// current, so an admitted observer is answered at once.
+/// current, so an admitted observer receives a response at once.
 fn can_observe(credentials: &Credentials) -> bool {
     let mut stream = send_request(credentials, &wait_request(99));
     let response = read_response(&mut stream);
