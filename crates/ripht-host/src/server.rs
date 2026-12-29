@@ -107,11 +107,11 @@ impl ListenerAuthority {
 
     async fn abort_and_wait(&mut self) {
         self.abort();
-        while !*self.finished.borrow_and_update() {
-            if self.finished.changed().await.is_err() {
-                break;
-            }
-        }
+        self.finished().await;
+    }
+
+    async fn finished(&mut self) {
+        let _ = self.finished.wait_for(|finished| *finished).await;
     }
 }
 
@@ -442,39 +442,31 @@ where
             &control,
             "running server dropped after lifecycle task failure",
         );
+        let mut listener = listener_authority.clone();
         let task = tokio::spawn(async move {
-            let mut listener_task = listener_task;
-            let result = tokio::select! {
-                biased;
-                reason = supervisor_stopped => {
-                    match reason {
-                        Ok(ListenerStopReason::Control) => {
-                            let stopped = task_control.wait_stopped().await;
-                            let deadline = task_control.drain().deadline(grace);
+            let workers = task_control.wait_stopped();
+            let stopped = match first_end(supervisor_stopped, workers, listener.finished()).await {
+                End::Asked(ListenerStopReason::Control) => Some(task_control.wait_stopped().await),
+                End::Asked(ListenerStopReason::Drop) => {
+                    let request =
+                        ShutdownRequest::forced(Some("running server dropped".to_string()));
 
-                            finish_stopped_host(stopped, listener_task, deadline).await
-                        }
-                        Ok(ListenerStopReason::Drop) | Err(_) => {
-                            let stopped = task_control
-                                .shutdown(ShutdownRequest::forced(Some(
-                                    "running server dropped".to_string(),
-                                )))
-                                .await;
-                            let deadline = task_control.drain().deadline(grace);
-
-                            finish_stopped_host(stopped, listener_task, deadline).await
-                        }
-                    }
+                    Some(task_control.shutdown(request).await)
                 }
-                stopped = task_control.wait_stopped() => {
+                End::Workers(stopped) => {
                     task_control.stop_listener(ListenerStopReason::Control);
+
+                    Some(stopped)
+                }
+                End::Listener => None,
+            };
+            let result = match stopped {
+                Some(stopped) => {
                     let deadline = task_control.drain().deadline(grace);
 
                     finish_stopped_host(stopped, listener_task, deadline).await
                 }
-                listener = &mut listener_task => {
-                    finish_listener(listener, &task_control).await
-                }
+                None => finish_listener(listener_task.await, &task_control).await,
             };
             let recorded = task_control.drain().all_recorded();
             let _ = tokio::time::timeout(LAST_RECORDS, recorded).await;
@@ -781,6 +773,28 @@ impl Drop for RunningServer {
     }
 }
 
+/// What a running server ends with.
+enum End {
+    /// A stop that was asked for.
+    Asked(ListenerStopReason),
+    Workers(Result<ShutdownOutcome, RuntimeError>),
+    Listener,
+}
+
+async fn first_end(
+    mut asked: oneshot::Receiver<ListenerStopReason>,
+    workers: impl Future<Output = Result<ShutdownOutcome, RuntimeError>>,
+    listener: impl Future<Output = ()>,
+) -> End {
+    tokio::select! {
+        biased;
+        reason = &mut asked => End::Asked(reason.unwrap_or(ListenerStopReason::Drop)),
+        stopped = workers => End::Workers(stopped),
+        // The stop may have been asked for since the look above.
+        () = listener => asked.try_recv().map_or(End::Listener, End::Asked),
+    }
+}
+
 async fn finish_listener(
     listener: Result<(), JoinError>,
     control: &HostControl,
@@ -972,6 +986,34 @@ mod tests {
         let failure = listener.await.expect_err("listener task must be canceled");
 
         assert!(failure.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_listener_ends_by_itself_only_if_nobody_asked_for_a_stop() {
+        for reason in [
+            None,
+            Some(ListenerStopReason::Control),
+            Some(ListenerStopReason::Drop),
+        ] {
+            let (ask, asked) = oneshot::channel();
+            let workers = async {
+                match reason {
+                    Some(reason) => ask.send(reason).expect("a server that listens"),
+                    None => drop(ask),
+                }
+                pending().await
+            };
+            let end = first_end(asked, workers, async {}).await;
+
+            assert_eq!(
+                match end {
+                    End::Asked(reason) => Some(reason),
+                    End::Listener => None,
+                    End::Workers(_) => panic!("the workers still run"),
+                },
+                reason
+            );
+        }
     }
 
     #[tokio::test]
