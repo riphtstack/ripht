@@ -101,6 +101,24 @@ fn php_binary_runs_ripht_as_php_again() {
 }
 
 #[test]
+fn a_hard_linked_php_beside_ripht_is_php_binary() {
+    let directory = tempfile::tempdir().expect("directory");
+    let copied = directory.path().join("ripht");
+    let php = directory.path().join("php");
+    std::fs::copy(ripht(), &copied).expect("copy ripht");
+    std::fs::hard_link(&copied, &php).expect("link php");
+
+    assert_eq!(
+        stdout(&run(
+            &copied,
+            &["run", "-r", "echo PHP_BINARY;"],
+            directory.path()
+        )),
+        php.to_str().expect("UTF-8 path")
+    );
+}
+
+#[test]
 fn setup_makes_the_symlink_once_and_keeps_other_files() {
     let directory = tempfile::tempdir().expect("directory");
     let target = directory.path().join("bin");

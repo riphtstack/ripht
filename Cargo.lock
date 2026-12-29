@@ -1973,6 +1973,7 @@ dependencies = [
  "ripht-php-protocol",
  "ripht-runtime-manifest",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

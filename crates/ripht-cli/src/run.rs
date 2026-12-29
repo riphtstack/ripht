@@ -92,7 +92,7 @@ impl Invocation<'_> {
 
     /// The path `PHP_BINARY` names. Under a php name it is the path as
     /// invoked, which runs this binary as php again; under `ripht run`, a
-    /// `php` beside the binary that resolves to it, else the binary itself.
+    /// `php` beside the binary that is the same file, else the binary itself.
     fn php_binary(self, managed: Option<&Path>) -> io::Result<PathBuf> {
         if let Some(path) = managed {
             return Ok(path.to_path_buf());
@@ -139,9 +139,9 @@ fn invoked_path(argv0: &OsStr) -> Option<PathBuf> {
         .and_then(|candidate| std::path::absolute(candidate).ok())
 }
 
-/// A `php` that resolves to the binary, beside it as invoked, as the OS
-/// reports it, or as resolved. Linux reports the resolved path, so the
-/// invoked directory is searched first.
+/// A `php` that is the binary itself, as a link or a hard link, beside it as
+/// invoked, as the OS reports it, or as resolved. Linux reports the resolved
+/// path, so the invoked directory is searched first.
 fn sibling_php(argv0: &OsStr, executable: &Path) -> Option<PathBuf> {
     let resolved = std::fs::canonicalize(executable).ok()?;
     let name = format!("php{}", std::env::consts::EXE_SUFFIX);
@@ -154,7 +154,7 @@ fn sibling_php(argv0: &OsStr, executable: &Path) -> Option<PathBuf> {
     .into_iter()
     .flatten()
     .map(|directory| directory.join(&name))
-    .find(|candidate| std::fs::canonicalize(candidate).is_ok_and(|target| target == resolved))
+    .find(|candidate| same_file::is_same_file(candidate, &resolved).unwrap_or(false))
 }
 
 /// Runs `php -l` across multiple files, executing each file in its own request,

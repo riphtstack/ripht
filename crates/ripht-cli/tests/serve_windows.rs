@@ -274,6 +274,30 @@ fn ripht_use_opens_its_store_after_setup() {
     assert!(!cargo_builds.join(generation.as_str().unwrap()).exists());
 }
 
+/// The installer makes `php.exe` a hard link of `ripht.exe`. Composer runs an
+/// `@php` script with `PHP_BINARY`.
+#[test]
+fn php_binary_is_the_php_beside_ripht() {
+    let release = Release::new();
+    let bin = release.release().join("bin");
+    let php = bin.join("php.exe");
+    fs::hard_link(bin.join("ripht.exe"), &php).unwrap();
+    let rerun = r#"passthru(escapeshellarg(PHP_BINARY) . " -r " . escapeshellarg("echo 6 * 7;"));"#;
+
+    for (code, expected) in [("echo PHP_BINARY;", php.to_str().unwrap()), (rerun, "42")] {
+        let output = release
+            .command(&bin.join("ripht.exe"))
+            .args(["run", "-r", code])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{output:?}"
+        );
+    }
+}
+
 #[test]
 fn doctor_checks_the_php_that_cargo_links() {
     let release = Release::new();
