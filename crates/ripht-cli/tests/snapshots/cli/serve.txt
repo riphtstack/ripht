@@ -11,15 +11,15 @@ Options:
       --front-controller <FILE>      Front-controller script relative to the application root (for example, public/index.php)
       --address <ADDRESS>            IP address or localhost, with a port
       --workers <WORKERS>            Number of PHP worker processes
-      --write-timeout <DURATION>     Close a connection whose writes stay stuck this long, such as 30s
+      --write-timeout <DURATION>     Close connections stalled on writes for this duration (for example, 30s)
       --child-entry <CLASS::METHOD>  Static method called in PHP child processes (for example, App\Task::run)
       --trace <PATTERN>              Function pattern to include in request traces; repeat for more patterns
       --trace-exclude <PATTERN>      Function pattern to exclude from request traces; repeat for more patterns
-  -d, --define <NAME[=VALUE]>        PHP INI entry the workers start with, over [php.ini]; repeat for more
+  -d, --define <NAME[=VALUE]>        PHP INI directive passed to workers, overriding [php.ini]; repeat for more
       --dev                          Include Composer require-dev platform requirements
       --composer <PATH>              Composer executable or PHAR used for the application platform check
       --log-format <LOG_FORMAT>      Log output format; auto uses compact output on a TTY and JSON otherwise [default: auto] [possible values: auto, compact, json]
-      --log-level <DIRECTIVE>        Tracing filter directive, overriding `RUST_LOG` when provided
+      --log-level <DIRECTIVE>        Log filter directive, overriding `RUST_LOG`
   -h, --help                         Print help (see more with '--help')
 
-Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml or [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE to clear one list.
+Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml or [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE to clear a list.

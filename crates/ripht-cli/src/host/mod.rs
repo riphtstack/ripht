@@ -99,7 +99,7 @@ pub(super) fn unknown_variables(config: &Config) -> Vec<Cow<'_, str>> {
 }
 
 pub(super) fn unknown_variable_warning(name: &str) -> String {
-    format!("Ripht does not read {name}. Check the name of that variable.")
+    format!("Unknown Ripht environment variable {name}. Check for a typo.")
 }
 
 pub(super) fn application_problem(path: &Path, error: &io::Error) -> Problem {

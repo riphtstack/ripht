@@ -208,7 +208,7 @@ enum CommandKind {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml or [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE to clear one list."
+    after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml or [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE to clear a list."
 )]
 struct ServeArgs {
     /// Application root containing the public directory and front controller.
@@ -229,7 +229,7 @@ struct ServeArgs {
     /// Number of PHP worker processes.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     workers: Option<u32>,
-    /// Close a connection whose writes stay stuck this long, such as 30s.
+    /// Close connections stalled on writes for this duration (for example, 30s).
     #[arg(long, value_name = "DURATION", value_parser = write_timeout)]
     write_timeout: Option<Duration>,
     /// Static method called in PHP child processes (for example, App\Task::run).
@@ -241,7 +241,7 @@ struct ServeArgs {
     /// Function pattern to exclude from request traces; repeat for more patterns.
     #[arg(long = "trace-exclude", value_name = "PATTERN")]
     trace_exclude: Vec<String>,
-    /// PHP INI entry the workers start with, over [php.ini]; repeat for more.
+    /// PHP INI directive passed to workers, overriding [php.ini]; repeat for more.
     #[arg(short = 'd', long = "define", value_name = "NAME[=VALUE]", value_parser = php_ini_define)]
     define: Vec<(String, String)>,
     /// Include Composer require-dev platform requirements.
@@ -253,7 +253,7 @@ struct ServeArgs {
     /// Log output format; auto uses compact output on a TTY and JSON otherwise.
     #[arg(long, value_enum, default_value_t = LogFormat::Auto)]
     log_format: LogFormat,
-    /// Tracing filter directive, overriding `RUST_LOG` when provided.
+    /// Log filter directive, overriding `RUST_LOG`.
     #[arg(long, value_name = "DIRECTIVE")]
     log_level: Option<String>,
 }
@@ -372,8 +372,7 @@ struct DoctorArgs {
     /// Composer executable or PHAR used for the application platform check.
     #[arg(long = "composer", value_name = "PATH")]
     composer: Option<PathBuf>,
-    /// Static method called in PHP child processes (for example, App\Task::run);
-    /// doctor does not check that it exists.
+    /// Static method run in PHP child processes (for example, App\Task::run); not verified by doctor.
     #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
     child_entry: Option<String>,
     /// Emit machine-readable output.

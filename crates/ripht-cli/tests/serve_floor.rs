@@ -1633,7 +1633,7 @@ fn serve_and_doctor_name_the_variables_ripht_does_not_read() {
         command.env("RIPHT_SERVE_WORKER", "4");
         output_within(&mut command, EXIT_BOUND)
     };
-    let warning = "Ripht does not read RIPHT_SERVE_WORKER. Check the name of that variable.";
+    let warning = "Unknown Ripht environment variable RIPHT_SERVE_WORKER. Check for a typo.";
 
     let doctor = run("doctor", &[]);
     assert!(doctor.status.success(), "{doctor:?}");

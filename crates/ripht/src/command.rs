@@ -1,6 +1,6 @@
 //! Parse and execute standard `php` CLI command lines from Rust.
 //!
-//! Use [`Command::parse`] (or [`Command::parse_with_trace`] to also accept
+//! Use [`Command::parse`] (or [`Command::parse_ripht_run`] to also accept
 //! Ripht's `--trace`, `--trace-exclude` and `--child-entry`) to interpret OS arguments the
 //! same way the `php` binary does — preserving raw OS bytes in script paths,
 //! inline code, and `$argv` entries.
@@ -102,7 +102,7 @@ impl Command {
     /// trace patterns, `--trace-exclude` without any `--trace`, trace flags
     /// attached to a non-executing action such as `-v` or `-i`, or
     /// `--child-entry` without a value.
-    pub fn parse_with_trace(args: &[OsString]) -> Result<Self, CommandParseError> {
+    pub fn parse_ripht_run(args: &[OsString]) -> Result<Self, CommandParseError> {
         Self::parse_options(args, true)
     }
 
@@ -1010,7 +1010,7 @@ impl PreparedCommand {
 
 /// Formats `php-cli`'s help text (`sapi/cli/php_cli.c` `php_cli_usage`,
 /// PHP License 3.01) for the linked PHP version, using `program` as the
-/// command name.
+/// command name. Leaves out `--repeat`, which Ripht refuses.
 #[must_use]
 pub fn usage(program: &str) -> String {
     let options = if ripht_php_sapi::PHP_VERSION_ID < 80500 {
@@ -1066,12 +1066,9 @@ const USAGE_OPTIONS: &str =
   --rz <name>      Show information about Zend extension <name>.
   --ri <name>      Show configuration for extension <name>.
 
-  --repeat <count> Repeat script execution <count> times.
-                   For internal purposes only.
-
 ";
 
-/// php-cli 8.4's options: `-z`, and no `--ini=diff` or `--repeat`.
+/// php-cli 8.4's options: `-z`, and no `--ini=diff`.
 const USAGE_OPTIONS_8_4: &str =
     "  -a               Run as interactive shell (requires readline extension)
   -c <path>|<file> Look for php.ini file in this directory
@@ -1195,9 +1192,9 @@ pub struct CommandStartup {
     /// Ordered `-d` INI directives (preserving duplicates and original OS bytes).
     pub directives: Vec<OsString>,
     /// Launch-time `--trace` / `--trace-exclude` patterns parsed by
-    /// [`Command::parse_with_trace`].
+    /// [`Command::parse_ripht_run`].
     pub trace: Option<CommandTracePatterns>,
-    /// The `--child-entry` value parsed by [`Command::parse_with_trace`], the
+    /// The `--child-entry` value parsed by [`Command::parse_ripht_run`], the
     /// method that `ripht_process_run` children call. The host checks it and
     /// passes it to `EngineProcess::child_boot` (feature `native`).
     pub child_entry: Option<OsString>,
@@ -1218,8 +1215,9 @@ impl CommandStartup {
     /// default of `lib/php/extensions` relative to the directory above the
     /// executable's directory (for example, `<prefix>/lib/php/extensions` for
     /// `<prefix>/bin/ripht`), and applies `-c` / `-n` and each `-d` entry in
-    /// order. As `php-cli` does, PHP starts even if it can't read a `-d` entry,
-    /// and ignores every one after it.
+    /// order. As `php-cli` does, PHP starts even if it cannot read the value of a
+    /// `-d` entry, and ignores every one after it. It does not start if a name
+    /// holds anything but ASCII letters, digits, `_`, `.` and `-`.
     ///
     /// # Errors
     ///
@@ -1378,7 +1376,7 @@ impl fmt::Display for CommandConfigError {
 impl Error for CommandConfigError {}
 
 /// Function-tracing include and exclude patterns parsed by
-/// [`Command::parse_with_trace`].
+/// [`Command::parse_ripht_run`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommandTracePatterns {
@@ -1416,7 +1414,7 @@ pub enum IniSelection {
     Path(OsString),
 }
 
-/// Error returned when [`Command::parse`] or [`Command::parse_with_trace`]
+/// Error returned when [`Command::parse`] or [`Command::parse_ripht_run`]
 /// rejects a CLI argument list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]

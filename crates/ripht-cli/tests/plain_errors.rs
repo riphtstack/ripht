@@ -326,6 +326,6 @@ fn run_takes_a_project_file_before_or_after_its_name() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "Missing value for --config: expected the path of a ripht.toml.\n"
+        "Missing value for --config: expected a path to ripht.toml.\n"
     );
 }

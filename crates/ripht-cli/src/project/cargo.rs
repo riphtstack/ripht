@@ -292,7 +292,7 @@ pub(crate) fn crt_static_conflict(
             let config = text.parse::<DocumentMut>().map_err(io::Error::other)?;
             if windows_rustflags(&config).is_some_and(Item::is_str) {
                 return Ok(Some(format!(
-                    "{} sets [target.{WINDOWS_TARGET}] rustflags as a string, which Cargo cannot join with the list ripht use writes. Write them as a list there.",
+                    "{} sets [target.{WINDOWS_TARGET}] rustflags as a string, which Cargo cannot merge with `ripht use`. Write them as an array instead.",
                     path.display()
                 )));
             }

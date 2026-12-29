@@ -420,7 +420,7 @@ fn os(args: &[&str]) -> Vec<OsString> {
 fn as_php(mut output: Output) -> Output {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let php_s = stdout
-        .split_once("Options of ripht run, ")
+        .split_once("Ripht options (")
         .map_or(&*stdout, |(php_s, _)| php_s);
     output.stdout = php_s.replace("ripht run", "php").into_bytes();
     output
@@ -445,7 +445,15 @@ fn help_and_option_errors_match_stock_php() {
         &["-r"],
         &["-n", "-r"],
     ] {
-        let (stock, ripht) = pair(&os(args), None, Some(empty.path()));
+        let (mut stock, ripht) = pair(&os(args), None, Some(empty.path()));
+        // Ripht refuses `--repeat`, so its usage leaves the option out.
+        stock.stdout = String::from_utf8(stock.stdout)
+            .expect("UTF-8 usage")
+            .replace(
+                "  --repeat <count> Repeat script execution <count> times.\n                   For internal purposes only.\n\n",
+                "",
+            )
+            .into_bytes();
         assert_same_streams(&stock, &as_php(ripht));
     }
 

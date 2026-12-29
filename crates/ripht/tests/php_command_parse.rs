@@ -14,10 +14,10 @@ fn parse(args: &[&str]) -> Command {
     Command::parse(&args).expect("supported PHP command")
 }
 
-fn parse_with_trace(args: &[&str]) -> Result<Command, CommandParseError> {
+fn parse_ripht_run(args: &[&str]) -> Result<Command, CommandParseError> {
     let args = args.iter().map(OsString::from).collect::<Vec<_>>();
 
-    Command::parse_with_trace(&args)
+    Command::parse_ripht_run(&args)
 }
 
 #[test]
@@ -27,7 +27,7 @@ fn trace_options_are_opt_in_and_keep_php_startup_order() {
         Err(CommandParseError::Option(_))
     ));
 
-    let command = parse_with_trace(&[
+    let command = parse_ripht_run(&[
         "-n",
         "--trace=App\\*",
         "-d",
@@ -65,33 +65,33 @@ fn trace_options_are_opt_in_and_keep_php_startup_order() {
 #[test]
 fn trace_selection_rejects_exclude_only_and_inspection() {
     assert_eq!(
-        parse_with_trace(&["--trace-exclude=helper", "script.php"]),
+        parse_ripht_run(&["--trace-exclude=helper", "script.php"]),
         Err(CommandParseError::TraceRequiresInclude)
     );
 
     for action in ["-i", "-m", "-l", "--version", "--rf=strlen"] {
         assert_eq!(
-            parse_with_trace(&["--trace=strlen", action]),
+            parse_ripht_run(&["--trace=strlen", action]),
             Err(CommandParseError::UnsupportedTraceAction),
             "{action}"
         );
     }
 
     assert_eq!(
-        parse_with_trace(&["--trace=", "script.php"]),
+        parse_ripht_run(&["--trace=", "script.php"]),
         Err(CommandParseError::MissingOperand { option: "--trace" })
     );
 
     for next in ["--trace-exclude=helper", "--", "-n"] {
         assert_eq!(
-            parse_with_trace(&["--trace", next, "script.php"]),
+            parse_ripht_run(&["--trace", next, "script.php"]),
             Err(CommandParseError::MissingOperand { option: "--trace" }),
             "{next}"
         );
     }
 
     assert_eq!(
-        parse_with_trace(&["--trace-exclude", "--trace=helper", "script.php"]),
+        parse_ripht_run(&["--trace-exclude", "--trace=helper", "script.php"]),
         Err(CommandParseError::MissingOperand {
             option: "--trace-exclude"
         })
@@ -106,7 +106,7 @@ fn trace_options_after_explicit_php_action_are_program_arguments() {
             .copied()
             .chain(["--trace=argument", "--trace-exclude=argument"])
             .collect::<Vec<_>>();
-        let command = parse_with_trace(&args).expect("PHP arguments");
+        let command = parse_ripht_run(&args).expect("PHP arguments");
 
         assert_eq!(command.startup.trace, None);
         match command.action {
@@ -123,7 +123,7 @@ fn trace_options_after_explicit_php_action_are_program_arguments() {
         }
     }
 
-    let stdin = parse_with_trace(&["--", "--trace=argument"]).expect("stdin argument");
+    let stdin = parse_ripht_run(&["--", "--trace=argument"]).expect("stdin argument");
     assert_eq!(stdin.startup.trace, None);
     assert_eq!(
         stdin.action,
@@ -140,11 +140,11 @@ fn trace_pattern_requires_utf8_but_php_argv_does_not() {
 
     let invalid = OsString::from_vec(vec![b'X', 0xff]);
     assert_eq!(
-        Command::parse_with_trace(&["--trace".into(), invalid.clone(), "script.php".into()]),
+        Command::parse_ripht_run(&["--trace".into(), invalid.clone(), "script.php".into()]),
         Err(CommandParseError::NonUtf8TracePattern)
     );
 
-    let command = Command::parse_with_trace(&[
+    let command = Command::parse_ripht_run(&[
         "--trace=strlen".into(),
         "script.php".into(),
         invalid.clone(),
@@ -301,7 +301,7 @@ fn trace_options_after_a_non_running_action_are_refused() {
             .chain(["--trace", "x"])
             .collect::<Vec<_>>();
         assert_eq!(
-            parse_with_trace(&args),
+            parse_ripht_run(&args),
             Err(CommandParseError::UnsupportedTraceAction),
             "{args:?}"
         );
@@ -573,7 +573,7 @@ fn a_server_refuses_trace_options() {
     ] {
         let arguments = arguments.map(OsString::from);
         assert_eq!(
-            Command::parse_with_trace(&arguments),
+            Command::parse_ripht_run(&arguments),
             Err(CommandParseError::UnsupportedTraceAction)
         );
     }
@@ -604,7 +604,7 @@ fn the_child_entry_is_an_option_until_the_program_is_named() {
         &["-S", "x:1", "-t", "public", "--child-entry=App\\Task::run"],
         &["-R", "echo 1;", "--child-entry", "App\\Task::run"],
     ] {
-        let command = parse_with_trace(args).expect("PHP command");
+        let command = parse_ripht_run(args).expect("PHP command");
         assert_eq!(command.startup.child_entry, entry, "{args:?}");
     }
 
@@ -615,7 +615,7 @@ fn the_child_entry_is_an_option_until_the_program_is_named() {
         &["-r", "echo 1;"],
         &["--"],
     ] {
-        let command = parse_with_trace(&[program, &later].concat()).expect("PHP command");
+        let command = parse_ripht_run(&[program, &later].concat()).expect("PHP command");
         assert_eq!(command.startup.child_entry, None, "{program:?}");
         let (CommandAction::Script { arguments, .. }
         | CommandAction::Inline { arguments, .. }
@@ -627,7 +627,7 @@ fn the_child_entry_is_an_option_until_the_program_is_named() {
     }
 
     assert_eq!(
-        parse_with_trace(&["--child-entry"]),
+        parse_ripht_run(&["--child-entry"]),
         Err(CommandParseError::MissingOperand {
             option: "--child-entry"
         })
@@ -747,7 +747,8 @@ fn ini_takes_only_diff() {
     );
 }
 
-/// The usage text is the linked PHP's own, when that PHP's CLI is at hand.
+/// The usage text is the linked PHP's own without `--repeat`, which Ripht
+/// refuses, when that PHP's CLI is at hand.
 #[test]
 fn usage_is_the_linked_php_clis() {
     let Some(prefix) = std::env::var_os("RIPHT_PHP_SAPI_PREFIX") else {
@@ -761,10 +762,13 @@ fn usage_is_the_linked_php_clis() {
         .arg("-h")
         .output()
         .expect("the prefix's php runs");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        ripht::command::usage("php")
-    );
+    let stock = String::from_utf8(output.stdout)
+        .expect("UTF-8 usage")
+        .replace(
+            "  --repeat <count> Repeat script execution <count> times.\n                   For internal purposes only.\n\n",
+            "",
+        );
+    assert_eq!(stock, ripht::command::usage("php"));
 }
 
 #[test]

@@ -68,7 +68,7 @@ pub(super) fn execute(
 
 /// `ripht run`'s own options, below php's usage text.
 const RIPHT_OPTIONS: &str = "\
-Options of ripht run, before the script or code:
+Ripht options (before the script or -r code):
   --config <file>                Use this ripht.toml; comes right after run
   --child-entry <class::method>  Static method that PHP children call, for ripht_process_run()
   --trace <pattern>              Print the calls of matching functions; repeat for more
@@ -262,10 +262,10 @@ pub(super) fn execute_arguments(
     let parsed = match invocation {
         Invocation::Run(_) => {
             let Some((_, arguments)) = split_config(arguments) else {
-                report("Missing value for --config: expected the path of a ripht.toml.");
+                report("Missing value for --config: expected a path to ripht.toml.");
                 return Ok(ExitCode::from(1));
             };
-            Command::parse_with_trace(arguments)
+            Command::parse_ripht_run(arguments)
         }
         Invocation::Php(_) => Command::parse(arguments),
     };
