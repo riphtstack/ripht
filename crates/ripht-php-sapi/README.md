@@ -15,7 +15,7 @@
 | You want | Call | Returns |
 | --- | --- | --- |
 | The whole response in memory | `Engine::execute` | `ExecutionResult` |
-| Output chunks as PHP flushes them | `Engine::execute_streaming` | `ExecutionResult` |
+| Output chunks as PHP writes them | `Engine::execute_streaming` | `ExecutionResult` |
 | Callbacks for start, headers, output, finish | `Engine::execute_with_hooks` | `ExecutionResult` |
 | Full host control over status, headers, and body | `Engine::execute_with_sink` | `ExecutionReport` |
 | Sink control plus a deadline or cancellation | `Engine::execute_with_sink_and_options` | `ExecutionReport` |
@@ -125,7 +125,7 @@ API docs build on docs.rs without PHP. Compiling a project that links this crate
 - `include/php/` headers
 - A staged schema-6 `lib/ripht-link-plan.json` (Linux and Windows required; macOS derives from `bin/php-config` if omitted)
 
-If neither `RIPHT_PHP_SAPI_PREFIX` nor `ripht use` selects a build, the build script checks `~/.ripht/php`, `~/.local/php`, and `/usr/local` in order (or `RIPHT_PHP_VERSION=8.4` / `8.6` for `~/.ripht/php84` / `~/.ripht/php86`).
+If neither `RIPHT_PHP_SAPI_PREFIX` nor `ripht use` selects a build, the build script checks `~/.ripht/php`, `~/.local/php`, and `/usr/local` in order. Setting `RIPHT_PHP_VERSION` (`8.4`, `8.5`, or `8.6`; any other value fails) requires that branch whether the prefix comes from `RIPHT_PHP_SAPI_PREFIX`, `RIPHT_PHP_BUILD`, `ripht use`, or a fallback—with no build selected, `8.4` checks `~/.ripht/php84`, `8.6` checks `~/.ripht/php86`, and `8.5` searches the fallbacks for PHP 8.5. When `RIPHT_BUILD_STORE` is set, it must name an existing directory.
 
 Every prefix must be non-thread-safe PHP at or above its branch security floor (`8.4.29`, `8.5.14`, or `8.6.1`). Windows targets require MSVC with `-C target-feature=+crt-static`. Full build and custom-extension guide: [Shipping →](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md)
 
@@ -136,7 +136,7 @@ Every prefix must be non-thread-safe PHP at or above its branch security floor (
 | Feature | Default | Adds |
 | --- | --- | --- |
 | `serde-json` | yes | `TryFrom<serde_json::Value>` for `native::PhpValue` |
-| `http` | yes | `from_http_parts` / `from_http_request` helpers for the `http` crate |
+| `http` | yes | `from_http_parts` / `from_http_request` helpers and `ExecutionResult::into_http_response` for the `http` crate |
 | `tracing` | no | Structured spans and events through the `tracing` crate; your program installs the subscriber |
 
 ---

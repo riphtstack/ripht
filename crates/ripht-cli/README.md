@@ -129,5 +129,5 @@ Every command supports `--help`, and most support `--json` for scripting. Full w
 ## Platform, features & license
 
 - **Targets:** macOS and Linux (glibc) on arm64 and x86_64, and Windows x86_64. On Windows, `php.exe`, `ripht run` and `ripht serve` use the PHP built into `ripht.exe`; `ripht app`, `build`, `builds`, `add`, `remove`, `clean`, and `spc` are macOS/Linux only.
-- **Features:** `console` (default) registers the `"console"` duplex endpoint so PHP scripts under `ripht run` can open a [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) terminal session. `test-support` is internal to this crate's tests.
+- **Features:** `console` (default) enables [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) terminal formatting and prompts in the CLI. `test-support` is internal to this crate's tests.
 - **Requirements:** Rust 1.96+ to build from source. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).
