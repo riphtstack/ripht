@@ -1155,6 +1155,57 @@ fn serve_runs_floor_natives_in_a_ripht_worker() {
     server.stop();
 }
 
+/// A page starts a PHP child after `fastcgi_finish_request()`. Its client
+/// leaves during the download, and the child still runs to its end.
+#[test]
+fn serve_lets_a_child_finish_after_the_client_left_the_download() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("public/index.php"),
+        r#"<?php
+        $root = dirname(__DIR__);
+        echo str_repeat('x', 16 << 20);
+        fastcgi_finish_request();
+        $run = ripht_process_run();
+        touch($root . '/child-started');
+        while (!is_file($root . '/client-left')) {
+            usleep(1000);
+            clearstatcache();
+        }
+        $frame = json_encode(['body' => 'b', 'fp' => ripht_fingerprint_mint('b')['fp']]);
+        $sent = ripht_fd_write($run['handle'], pack('N', strlen($frame)) . $frame);
+        pcntl_waitpid($run['pid'], $status);
+        file_put_contents($root . '/end', json_encode([$sent['ok'], pcntl_wifexited($status), pcntl_wexitstatus($status)]));
+        rename($root . '/end', $root . '/child-ended');
+        "#,
+    )
+    .expect("write index.php");
+    let server = Server::start_with(&fixture, &["--child-entry", "TestChild\\Entry::main"]);
+
+    let mut client = server.request("/");
+    client.read_exact(&mut [0; 512]).expect("part of the page");
+    wait_for_marker(&fixture.app.join("child-started"));
+    drop(client);
+    // The host sees the close before the page goes on.
+    thread::sleep(Duration::from_millis(100));
+    fs::write(fixture.app.join("client-left"), "").expect("let the page go on");
+
+    let ended = fixture.app.join("child-ended");
+    wait_for_marker(&ended);
+    assert_eq!(
+        fs::read_to_string(&ended).expect("child report"),
+        "[true,true,0]"
+    );
+    let events = server.logged_request();
+    let [completed] = &events[..] else {
+        panic!("expected one request: {events:?}");
+    };
+    assert_eq!(completed["status"], 200, "{completed}");
+    assert_eq!(completed["outcome"], "client_closed", "{completed}");
+
+    server.stop();
+}
+
 /// A process a request spawns inherits no worker marker, the tracing marker
 /// included: `ripht --version` run from PHP prints the version instead of
 /// waiting for an init frame.

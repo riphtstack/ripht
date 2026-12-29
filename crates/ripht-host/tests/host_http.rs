@@ -1092,10 +1092,6 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
         String::from_utf8_lossy(&headers)
     );
     wait_for_marker(&marker, "ordinary_response_end").await;
-    assert!(
-        !marker_contains(&marker, "ordinary_client_closed"),
-        "worker must complete before the slow client releases the body"
-    );
 
     let started = std::time::Instant::now();
     let rejected = request(address, "/budget-overload").await;
@@ -1110,13 +1106,21 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     .await;
     assert_eq!(completion.route, ripht_host::RequestRoute::FrontController);
 
+    // The budget comes back with the client, while its script still runs.
     drop(held);
-    wait_for_marker(&marker, "ordinary_client_closed").await;
-    wait_for_worker_idle(runtime.as_ref()).await;
-
-    let recovered = request(address, "/ordinary").await;
-    assert!(recovered.starts_with("HTTP/1.1 201"));
+    let recovered = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = request(address, "/ordinary").await;
+            if !response.starts_with("HTTP/1.1 503") {
+                return response;
+            }
+        }
+    })
+    .await
+    .expect("the budget comes back");
+    assert!(recovered.starts_with("HTTP/1.1 201"), "{recovered}");
     assert!(recovered.ends_with("ordinary"));
+    signal_marker(&marker, "ordinary_done");
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -2008,7 +2012,8 @@ async fn detached_projection_failures_are_observable_and_recoverable() {
 }
 
 #[tokio::test]
-async fn large_ordinary_disconnect_controls_pending_request_done_cleanup() {
+async fn a_script_goes_on_when_its_client_leaves_the_download() {
+    access_events();
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
@@ -2037,7 +2042,17 @@ async fn large_ordinary_disconnect_controls_pending_request_done_cleanup() {
     wait_for_marker(&marker, "ordinary_response_end").await;
     drop(stream);
 
-    wait_for_marker(&marker, "ordinary_client_closed").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_ne!(
+        runtime.snapshot().expect("host snapshot").workers()[0].state,
+        ripht_host::WorkerState::Idle
+    );
+    signal_marker(&marker, "ordinary_done");
+    let completion = wait_for_completion("/ordinary-disconnect", |completion| {
+        completion.outcome == ripht_host::RequestOutcome::ClientClosed
+    })
+    .await;
+    assert_eq!(completion.status_code, 200);
     wait_for_worker_idle(runtime.as_ref()).await;
     let recovered = runtime.snapshot().expect("host snapshot");
     assert_eq!(recovered.workers()[0].generation, original.generation);

@@ -507,11 +507,11 @@ where
         return finalize_failed_dispatch(dispatch, error).await;
     }
     if matches!(frame, WorkerResponseFrame::ResponseAbort { .. }) {
-        tokio::spawn(complete_background_dispatch(dispatch, None));
+        tokio::spawn(complete_background_dispatch(dispatch));
         return runtime_error_response(projection_error("worker aborted response delivery"));
     }
     if matches!(frame, WorkerResponseFrame::RouterDeclined { .. }) {
-        tokio::spawn(complete_background_dispatch(dispatch, None));
+        tokio::spawn(complete_background_dispatch(dispatch));
         return match decline {
             Some(decline) => decline.respond().await,
             None => runtime_error_response(projection_error(
@@ -539,7 +539,7 @@ where
         if head.streaming {
             send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
         }
-        tokio::spawn(complete_background_dispatch(dispatch, None));
+        tokio::spawn(complete_background_dispatch(dispatch));
         return response_from_head(head, Body::empty());
     }
     if head.streaming && sends_body(head.status) {
@@ -547,7 +547,7 @@ where
             Some(HoldAttempt::Held(hold, permit)) => Some((hold, permit)),
             Some(HoldAttempt::Refused) => {
                 send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
-                tokio::spawn(complete_background_dispatch(dispatch, None));
+                tokio::spawn(complete_background_dispatch(dispatch));
                 return held_stream_refused_response();
             }
             Some(HoldAttempt::Closed) | None => None,
@@ -589,14 +589,14 @@ where
                 finalize_failed_dispatch(dispatch, error).await
             }
             BufferedResponseError::Aborted => {
-                tokio::spawn(complete_background_dispatch(dispatch, None));
+                tokio::spawn(complete_background_dispatch(dispatch));
                 runtime_error_response(projection_error("worker aborted response delivery"))
             }
         };
     }
 
     if !sends_body(head.status) {
-        tokio::spawn(complete_background_dispatch(dispatch, None));
+        tokio::spawn(complete_background_dispatch(dispatch));
         return response_from_head(head, Body::empty());
     }
     match head.content_length {
@@ -610,10 +610,15 @@ where
                 .insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
         }
     }
-    let (body, incomplete) = OrdinaryResponseBody::with_lease(Bytes::from(body), buffer_lease);
-    tokio::spawn(complete_background_dispatch(dispatch, Some(incomplete)));
+    tokio::spawn(complete_background_dispatch(dispatch));
 
-    response_from_head(head, Body::new(body))
+    response_from_head(
+        head,
+        Body::new(OrdinaryResponseBody {
+            remaining: Bytes::from(body),
+            buffer_lease: Some(buffer_lease),
+        }),
+    )
 }
 
 async fn collect_buffered_body<A>(
@@ -877,7 +882,7 @@ async fn pump_streaming_response<A>(
     if !response_ended && !terminal && !host_abort_sent {
         send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
     }
-    complete_background_dispatch(dispatch, None).await;
+    complete_background_dispatch(dispatch).await;
 }
 
 pub(super) fn project_response_head(
@@ -990,7 +995,7 @@ where
 {
     dispatch.mark_runtime_error(&error);
     send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
-    tokio::spawn(complete_background_dispatch(dispatch, None));
+    tokio::spawn(complete_background_dispatch(dispatch));
 
     runtime_error_response(error)
 }
@@ -1001,42 +1006,9 @@ async fn send_control(control: Option<crate::WorkerRequestControl>, action: Work
     }
 }
 
-// The notification covers bytes Hyper never requested. Socket failure after Hyper
-// pulls the final chunk is outside the `http_body` completion boundary.
 pub(super) struct OrdinaryResponseBody {
-    remaining: Bytes,
-    incomplete: Option<tokio::sync::oneshot::Sender<bool>>,
-    buffer_lease: Option<ByteLease>,
-}
-
-impl OrdinaryResponseBody {
-    #[cfg(test)]
-    pub(super) fn new(frame: Bytes) -> (Self, tokio::sync::oneshot::Receiver<bool>) {
-        Self::with_optional_lease(frame, None)
-    }
-
-    pub(super) fn with_lease(
-        frame: Bytes,
-        buffer_lease: ByteLease,
-    ) -> (Self, tokio::sync::oneshot::Receiver<bool>) {
-        Self::with_optional_lease(frame, Some(buffer_lease))
-    }
-
-    fn with_optional_lease(
-        frame: Bytes,
-        buffer_lease: Option<ByteLease>,
-    ) -> (Self, tokio::sync::oneshot::Receiver<bool>) {
-        let (incomplete, receiver) = tokio::sync::oneshot::channel();
-
-        (
-            Self {
-                remaining: frame,
-                incomplete: Some(incomplete),
-                buffer_lease,
-            },
-            receiver,
-        )
-    }
+    pub(super) remaining: Bytes,
+    pub(super) buffer_lease: Option<ByteLease>,
 }
 
 impl HttpBody for OrdinaryResponseBody {
@@ -1066,38 +1038,11 @@ impl HttpBody for OrdinaryResponseBody {
     }
 }
 
-impl Drop for OrdinaryResponseBody {
-    fn drop(&mut self) {
-        if let Some(incomplete) = self.incomplete.take() {
-            let _ = incomplete.send(!self.remaining.is_empty());
-        }
-    }
-}
-
-async fn complete_background_dispatch<Request, A>(
-    mut dispatch: OwnedDispatch<Request, A>,
-    mut body_incomplete: Option<tokio::sync::oneshot::Receiver<bool>>,
-) where
+async fn complete_background_dispatch<Request, A>(mut dispatch: OwnedDispatch<Request, A>)
+where
     A: RuntimeAdapter<Request>,
 {
-    loop {
-        let next = if let Some(receiver) = body_incomplete.as_mut() {
-            tokio::select! {
-                frame = dispatch.next_frame() => frame,
-                result = receiver => {
-                    body_incomplete = None;
-                    if result == Ok(true) {
-                        send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
-                    }
-                    continue;
-                }
-            }
-        } else {
-            dispatch.next_frame().await
-        };
-        let Some(frame) = next else {
-            break;
-        };
+    while let Some(frame) = dispatch.next_frame().await {
         if let Err(error) = dispatch.emit(&frame) {
             let failures = dispatch.background_failures();
             let _ = dispatch.abort_cleanup(error).await;

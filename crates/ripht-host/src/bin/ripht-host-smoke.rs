@@ -1054,30 +1054,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )?;
             marker_event(marker.as_ref(), "ordinary_response_end")?;
-            let control = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
-                .ok_or("missing ordinary client-close control")?;
-            let WorkerInputFrame::Control {
-                request_id: control_request,
-                identity: control_identity,
-                action: WorkerControlAction::ClientClosed,
-            } = control
-            else {
-                return Err("ordinary disconnect fixture received unexpected input".into());
-            };
-            if control_request != request_id || control_identity != identity {
-                return Err("ordinary disconnect control identity mismatch".into());
-            }
-            marker_event(marker.as_ref(), "ordinary_client_closed")?;
-            let mut report = WorkerExecutionReport::success(200);
-            report.aborted = true;
-            report.client_closed = true;
-            report.abort_reason = Some(WorkerAbortReason::ClientClosed);
+            wait_for_signal(marker.as_ref(), "ordinary_done")?;
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::RequestDone {
                     request_id,
                     identity,
-                    report,
+                    report: WorkerExecutionReport::success(200),
                 },
             )?;
             continue;
