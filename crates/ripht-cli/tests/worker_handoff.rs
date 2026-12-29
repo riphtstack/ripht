@@ -37,11 +37,15 @@ fn handoff_keeps_an_unregistered_build_leased_and_hides_the_descriptor() {
     let pause = root.path().join("pause");
     fs::create_dir(&pause).unwrap();
     let code = r#"
-        $child = proc_open(
-            ['/bin/sh', '-c', 'for fd in /dev/fd/*; do [ "$fd" -ef "$1" ] && exit 9; done; exit 0', 'sh', $argv[1]],
+        $holdsTheBuild = 'for fd in /dev/fd/*; do set -- "$1" "$2" $(ls -Ldi "$fd" 2>/dev/null); [ "$3" = "$2" ] && exit 9; done; exit 0';
+        $exitCode = static fn (string $script): int => proc_close(proc_open(
+            ['/bin/sh', '-c', $script, 'sh', $argv[1], (string) fileinode($argv[1])],
             [0 => STDIN, 1 => STDOUT, 2 => STDERR], $pipes
-        );
-        echo json_encode([PHP_VERSION, PHP_BINARY, getenv('RIPHT_LEASE_FD'), proc_close($child)]);
+        ));
+        echo json_encode([
+            PHP_VERSION, PHP_BINARY, getenv('RIPHT_LEASE_FD'),
+            $exitCode($holdsTheBuild), $exitCode('exec 7< "$1"; ' . $holdsTheBuild),
+        ]);
     "#;
     let generation = builds.join("generations").join(id.as_str());
     let mut child = ripht_command(root.path())
@@ -96,7 +100,8 @@ fn handoff_keeps_an_unregistered_build_leased_and_hides_the_descriptor() {
             .unwrap()
     );
     assert_eq!(answer[2], false);
-    assert_eq!(answer[3], 0);
+    assert_eq!(answer[3], 0, "a PHP child holds the build's lock");
+    assert_eq!(answer[4], 9, "the check misses an open directory");
 }
 
 #[test]
