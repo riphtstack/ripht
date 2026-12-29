@@ -63,8 +63,8 @@ const PHP: &str = if cfg!(windows) { "php.exe" } else { "php" };
 const ENTRY: &str = "composer";
 /// Where macOS and Linux keep their commands. A shell looks there only when `PATH` is not set.
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
-/// A setting that PHP ignores. A process with this argument was started to run PHP, whatever its
-/// name is, and its children do not have it.
+/// A setting that PHP ignores. A process with this argument was started to run PHP, even when its
+/// name is another one and its environment, with [`DEPTH`], is gone. Its children do not have it.
 const STARTED_AS_PHP: &str = "ripht.started_as_php=1";
 /// How many runs of Composer are open around a process, each started inside the one before.
 const DEPTH: &str = "RIPHT_COMPOSER_DEPTH";
@@ -138,9 +138,10 @@ impl Composer {
 
     /// Starts Composer on this program's PHP; add Composer's arguments.
     ///
-    /// Composer and the scripts it runs find this `php` and this `composer` first on `PATH`. Keep
-    /// the command's program and `arg0`: a process under another name runs your program instead of
-    /// PHP, and [`in_dir`](Self::in_dir) fails there.
+    /// Composer and the scripts it runs find this `php` and this `composer` first on `PATH`.
+    ///
+    /// Keep the command's program, `arg0`, arguments and environment, and only add to them. Without
+    /// them your program can start itself instead of PHP, again and again without end.
     pub fn command(&self) -> Command {
         let mut command = self.php();
         command.arg(&self.entry);
@@ -150,7 +151,8 @@ impl Composer {
     /// Starts this program's PHP; add a script and its arguments.
     ///
     /// The script runs on plain PHP, as
-    /// [`run_if_named_php`](crate::command::run_if_named_php) describes.
+    /// [`run_if_named_php`](crate::command::run_if_named_php) describes. Keep this command whole too,
+    /// as [`command`](Self::command) says.
     pub fn php(&self) -> Command {
         let mut command = Command::new(&self.php);
         command
