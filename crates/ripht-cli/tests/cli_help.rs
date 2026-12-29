@@ -127,6 +127,22 @@ fn usage_explains_typos_and_bad_values_without_debug() {
             &["'30'", "a whole number of ms, s, m or h above zero"][..],
         ),
         (
+            &["serve", "--request-body-limit", "128MB"][..],
+            &["'128MB'", "--request-body-limit", "such as 128M"][..],
+        ),
+        (
+            &["serve", "--max-connections", "0"][..],
+            &["'0'", "--max-connections"][..],
+        ),
+        (
+            &["serve", "--trusted-proxy", "10.0.0.0/33"][..],
+            &["'10.0.0.0/33'", "--trusted-proxy", "such as 10.0.0.0/8"][..],
+        ),
+        (
+            &["serve", "--trusted-proxy-header", "Forwarded"][..],
+            &["'Forwarded'", "expected one of: x-forwarded-for"][..],
+        ),
+        (
             &["serve", "--define", "=1G"][..],
             &["'=1G'", "name the INI directive: -d NAME=VALUE"][..],
         ),

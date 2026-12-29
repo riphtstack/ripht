@@ -38,14 +38,16 @@
 use std::error::Error;
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::builder::{OsStringValueParser, TypedValueParser};
+use clap::builder::{OsStringValueParser, PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{Arg, Args, Parser, Subcommand, ValueEnum};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+use ripht::ForwardedHeader;
 use ripht::advanced::extension::exit_by_signal;
 use ripht::advanced::extension::{ChildBoot, EngineProcess, FingerprintSecret};
 use serde::Serialize;
@@ -127,7 +129,7 @@ enum CommandKind {
     /// Run PHP code or a PHP script.
     Run(run::RunArgs),
     /// Serve a PHP application.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Show or select the PHP build for this project.
     Use(build_args::UseArgs),
     /// List installed PHP builds.
@@ -206,6 +208,13 @@ enum CommandKind {
     Doctor(DoctorArgs),
 }
 
+const FORWARDED_HEADERS: [ForwardedHeader; 4] = [
+    ForwardedHeader::For,
+    ForwardedHeader::Host,
+    ForwardedHeader::Proto,
+    ForwardedHeader::Port,
+];
+
 #[derive(Debug, Args)]
 #[command(
     after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml or [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE to clear a list."
@@ -229,9 +238,41 @@ struct ServeArgs {
     /// Number of PHP worker processes.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     workers: Option<u32>,
-    /// Close connections stalled on writes for this duration (for example, 30s).
-    #[arg(long, value_name = "DURATION", value_parser = write_timeout)]
+    /// Close a client connection without an active request after this duration (default: 75s).
+    #[arg(long, value_name = "DURATION", value_parser = duration, hide_short_help = true)]
+    connection_idle_timeout: Option<Duration>,
+    /// Close a client connection that takes no bytes of its answers for this duration (default: 60s).
+    #[arg(long, value_name = "DURATION", value_parser = duration)]
     write_timeout: Option<Duration>,
+    /// Client connections open at once (default: 1024).
+    #[arg(long, value_name = "COUNT")]
+    max_connections: Option<NonZeroUsize>,
+    /// Largest request body (default: 128M).
+    #[arg(long, value_name = "SIZE", value_parser = size)]
+    request_body_limit: Option<NonZeroUsize>,
+    /// Bytes all request bodies share while they arrive (default: four times the limit).
+    #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
+    request_body_budget: Option<NonZeroUsize>,
+    /// Give up a request body that sends nothing for this duration (default: 60s).
+    #[arg(long, value_name = "DURATION", value_parser = duration, hide_short_help = true)]
+    request_body_timeout: Option<Duration>,
+    /// Largest buffered response (default: 128M).
+    #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
+    response_buffer_limit: Option<NonZeroUsize>,
+    /// Bytes all buffered responses share (default: four times the limit).
+    #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
+    response_buffer_budget: Option<NonZeroUsize>,
+    /// Address or network of a reverse proxy whose headers are believed; repeat for more.
+    #[arg(long = "trusted-proxy", value_name = "NETWORK", value_parser = network)]
+    trusted_proxy: Vec<String>,
+    /// Header that a trusted proxy sets; repeat for more.
+    #[arg(
+        long = "trusted-proxy-header",
+        value_name = "NAME",
+        ignore_case = true,
+        value_parser = PossibleValuesParser::new(FORWARDED_HEADERS.map(ForwardedHeader::name))
+    )]
+    trusted_proxy_header: Vec<String>,
     /// Static method called in PHP child processes (for example, App\Task::run).
     #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
     child_entry: Option<String>,
@@ -286,10 +327,23 @@ fn php_ini_define(define: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), value.to_owned()))
 }
 
-fn write_timeout(value: &str) -> Result<Duration, String> {
+fn duration(value: &str) -> Result<Duration, String> {
     ripht::config::parse_duration(value)
         .filter(|duration| !duration.is_zero())
         .ok_or_else(|| "a whole number of ms, s, m or h above zero, such as 30s".to_owned())
+}
+
+fn size(value: &str) -> Result<NonZeroUsize, String> {
+    ripht::config::parse_size(value).ok_or_else(|| {
+        "a whole number of bytes above zero, or of K, M or G, such as 128M".to_owned()
+    })
+}
+
+fn network(value: &str) -> Result<String, String> {
+    match ripht::config::parse_network(value) {
+        Some(_) => Ok(value.to_owned()),
+        None => Err("an IP address or a network, such as 10.0.0.0/8".to_owned()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -747,7 +801,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         CommandKind::Run(args) => {
             run::execute(args, context.process, context.php_binary()).map_err(php_diagnostic)
         }
-        CommandKind::Serve(args) => host::serve::run(args, config_file, extensions, context.build),
+        CommandKind::Serve(args) => host::serve::run(*args, config_file, extensions, context.build),
         CommandKind::Use(args) => build_commands::select(args, config_file),
         CommandKind::Builds(args) => {
             build_commands::execute(CommandName::Builds, args.options, config_file, |session| {
@@ -791,7 +845,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
     match cli.command {
         CommandKind::Run(args) => run::execute(args, context.process, None).map_err(php_diagnostic),
         CommandKind::Serve(args) => host::serve::run(
-            args,
+            *args,
             cli.config.as_deref(),
             context.process.registered(),
             context.build,

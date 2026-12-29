@@ -6,8 +6,8 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -57,10 +57,43 @@ pub enum ConfigKey {
     /// request traces (default: `[]`, env override:
     /// `RIPHT_SERVE_TRACE_EXCLUDE` as a JSON string array).
     TraceExclude,
-    /// `[serve] write_timeout` — how long a connection write may stay stalled
-    /// before being closed (default: unset, env override:
-    /// `RIPHT_SERVE_WRITE_TIMEOUT`, such as `"30s"`).
+    /// `[serve] connection_idle_timeout` — how long a client connection may go
+    /// without an active request before the server closes it (default: `75s`, env
+    /// override: `RIPHT_SERVE_CONNECTION_IDLE_TIMEOUT`).
+    ConnectionIdleTimeout,
+    /// `[serve] write_timeout` — how long a client connection may take no bytes
+    /// of its responses before the server closes it (default: `60s`, env
+    /// override: `RIPHT_SERVE_WRITE_TIMEOUT`).
     WriteTimeout,
+    /// `[serve] max_connections` — client connections open at once (default:
+    /// `1024`, plus one for each held stream the server allows; env override:
+    /// `RIPHT_SERVE_MAX_CONNECTIONS`).
+    MaxConnections,
+    /// `[serve] request_body_limit` — largest request body (default: `128M`, env
+    /// override: `RIPHT_SERVE_REQUEST_BODY_LIMIT`).
+    RequestBodyLimit,
+    /// `[serve] request_body_budget` — bytes all request bodies share (default:
+    /// four times the limit, env override: `RIPHT_SERVE_REQUEST_BODY_BUDGET`).
+    RequestBodyBudget,
+    /// `[serve] request_body_timeout` — how long the server waits for the next
+    /// bytes of a request body (default: `60s`, env override:
+    /// `RIPHT_SERVE_REQUEST_BODY_TIMEOUT`).
+    RequestBodyTimeout,
+    /// `[serve] response_buffer_limit` — largest buffered response (default:
+    /// `128M`, env override: `RIPHT_SERVE_RESPONSE_BUFFER_LIMIT`).
+    ResponseBufferLimit,
+    /// `[serve] response_buffer_budget` — bytes all buffered responses share
+    /// (default: four times the limit, env override:
+    /// `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET`).
+    ResponseBufferBudget,
+    /// `[serve.trusted_proxies] networks` — addresses and networks of the reverse
+    /// proxies whose headers count (default: none, env override:
+    /// `RIPHT_SERVE_TRUSTED_PROXIES_NETWORKS` as a JSON string array).
+    TrustedProxyNetworks,
+    /// `[serve.trusted_proxies] headers` — `X-Forwarded-*` headers those proxies
+    /// set (default: none, env override: `RIPHT_SERVE_TRUSTED_PROXIES_HEADERS` as
+    /// a JSON string array).
+    TrustedProxyHeaders,
 }
 
 /// The precedence layer that supplied a configuration setting.
@@ -230,6 +263,34 @@ struct IniValue {
     origin: ConfigOrigin,
 }
 
+/// The limits of `[serve]` on client connections, request bodies and buffered
+/// responses.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct ServeLimits {
+    /// How long a client connection may go without an active request. `None`: 75
+    /// seconds.
+    pub connection_idle_timeout: Option<Duration>,
+    /// How long a client connection may take no bytes of its responses. `None`:
+    /// 60 seconds.
+    pub write_timeout: Option<Duration>,
+    /// Client connections open at once. `None`: 1,024, plus one for each held
+    /// stream the server allows.
+    pub max_connections: Option<NonZeroUsize>,
+    /// Bytes of the largest request body. `None`: 128 MiB.
+    pub request_body_limit: Option<NonZeroUsize>,
+    /// Bytes all request bodies share. `None`: four times the largest body.
+    pub request_body_budget: Option<NonZeroUsize>,
+    /// How long the server waits for the next bytes of a request body. `None`:
+    /// 60 seconds.
+    pub request_body_timeout: Option<Duration>,
+    /// Bytes of the largest buffered response. `None`: 128 MiB.
+    pub response_buffer_limit: Option<NonZeroUsize>,
+    /// Bytes all buffered responses share. `None`: four times the largest
+    /// response.
+    pub response_buffer_budget: Option<NonZeroUsize>,
+}
+
 /// Explicit configuration overrides passed via [`ConfigBuilder::cli`] or
 /// [`ConfigBuilder::overrides`].
 ///
@@ -256,9 +317,13 @@ pub struct ConfigOverrides {
     pub trace_include: Option<Vec<String>>,
     /// Ordered function patterns excluded from request traces.
     pub trace_exclude: Option<Vec<String>>,
-    /// Maximum duration a connection write may remain stalled before closing
-    /// (must be nonzero and a whole number of milliseconds).
-    pub write_timeout: Option<Duration>,
+    /// Limits on connections, request bodies and buffered responses. Each
+    /// duration must be nonzero and a whole number of milliseconds.
+    pub limits: ServeLimits,
+    /// Networks (`10.0.0.0/8`) and addresses of trusted reverse proxies.
+    pub trusted_proxy_networks: Option<Vec<String>>,
+    /// Headers those proxies set, such as `X-Forwarded-For`.
+    pub trusted_proxy_headers: Option<Vec<String>>,
     /// Startup PHP INI `(directive, value)` pairs. Later entries for the same
     /// directive replace earlier ones; CLI entries win over Rust builder entries.
     pub php_ini: Vec<(String, String)>,
@@ -266,39 +331,61 @@ pub struct ConfigOverrides {
 
 impl ConfigOverrides {
     /// Every setting but `php_ini`, with its value where one is set.
-    fn written(&self) -> impl Iterator<Item = (ConfigKey, Written<'_>)> {
+    fn written<'a>(&'a self) -> impl Iterator<Item = (ConfigKey, Written<'a>)> {
+        let path = |path: &'a Option<PathBuf>| path.as_deref().map(Written::Path);
+        let list = |list: &'a Option<Vec<String>>| list.as_deref().map(Written::List);
+        let time = |time: Option<Duration>| time.map(Written::Duration);
+        let count = |count: Option<NonZeroUsize>| count.map(|count| Written::Number(count.get()));
+        let limits = &self.limits;
+
         [
-            (
-                ConfigKey::PublicRoot,
-                self.public_root.as_deref().map(Written::Path),
-            ),
-            (
-                ConfigKey::FrontController,
-                self.front_controller.as_deref().map(Written::Path),
-            ),
-            (
-                ConfigKey::BuildStore,
-                self.build_store.as_deref().map(Written::Path),
-            ),
+            (ConfigKey::PublicRoot, path(&self.public_root)),
+            (ConfigKey::FrontController, path(&self.front_controller)),
+            (ConfigKey::BuildStore, path(&self.build_store)),
             (
                 ConfigKey::Address,
                 self.address.as_deref().map(Written::Text),
             ),
             (
                 ConfigKey::Workers,
-                self.workers.map(|workers| Written::Number(workers.into())),
+                self.workers
+                    .map(|workers| Written::Number(workers as usize)),
+            ),
+            (ConfigKey::TraceInclude, list(&self.trace_include)),
+            (ConfigKey::TraceExclude, list(&self.trace_exclude)),
+            (
+                ConfigKey::ConnectionIdleTimeout,
+                time(limits.connection_idle_timeout),
+            ),
+            (ConfigKey::WriteTimeout, time(limits.write_timeout)),
+            (ConfigKey::MaxConnections, count(limits.max_connections)),
+            (
+                ConfigKey::RequestBodyLimit,
+                count(limits.request_body_limit),
             ),
             (
-                ConfigKey::TraceInclude,
-                self.trace_include.as_deref().map(Written::List),
+                ConfigKey::RequestBodyBudget,
+                count(limits.request_body_budget),
             ),
             (
-                ConfigKey::TraceExclude,
-                self.trace_exclude.as_deref().map(Written::List),
+                ConfigKey::RequestBodyTimeout,
+                time(limits.request_body_timeout),
             ),
             (
-                ConfigKey::WriteTimeout,
-                self.write_timeout.map(Written::Duration),
+                ConfigKey::ResponseBufferLimit,
+                count(limits.response_buffer_limit),
+            ),
+            (
+                ConfigKey::ResponseBufferBudget,
+                count(limits.response_buffer_budget),
+            ),
+            (
+                ConfigKey::TrustedProxyNetworks,
+                list(&self.trusted_proxy_networks),
+            ),
+            (
+                ConfigKey::TrustedProxyHeaders,
+                list(&self.trusted_proxy_headers),
             ),
         ]
         .into_iter()
@@ -369,7 +456,7 @@ pub enum ConfigError {
         name: String,
     },
     /// A top-level section (`[app]`, `[php]`, `[build]`, `[serve]`) or
-    /// nested table (`[serve.trace]`, `[php.ini]`) was not written as a TOML
+    /// nested table (`[serve.trace]`, `[serve.trusted_proxies]`, `[php.ini]`) was not written as a TOML
     /// table.
     #[error("{name} in {} must be a table of settings", place(file, *location))]
     InvalidSection {
@@ -417,6 +504,17 @@ pub enum ConfigError {
         /// Where the public directory setting came from, without exposing its value.
         public_root: Box<ConfigSourceSite>,
     },
+    /// One of the two lists in `[serve.trusted_proxies]` is set and the other is
+    /// not, so no proxy would be trusted.
+    #[error("{set} from {} does nothing without {missing}", site.described())]
+    TrustedProxiesIncomplete {
+        /// The list that is set.
+        set: ConfigKey,
+        /// Where it came from.
+        site: ConfigSourceSite,
+        /// The list that no layer sets.
+        missing: ConfigKey,
+    },
     /// A value under `[php.ini]` was written as a bare number, boolean, or
     /// other non-string TOML type instead of a quoted string.
     ///
@@ -449,6 +547,7 @@ impl ConfigError {
         "config_value_invalid",
         "config_environment_duplicate",
         "config_front_controller_outside_public",
+        "config_trusted_proxies_incomplete",
         "config_php_ini_not_string",
     ];
 
@@ -463,6 +562,7 @@ impl ConfigError {
             Self::InvalidValue { .. } => "config_value_invalid",
             Self::DuplicateEnvironment { .. } => "config_environment_duplicate",
             Self::FrontControllerOutsidePublic { .. } => "config_front_controller_outside_public",
+            Self::TrustedProxiesIncomplete { .. } => "config_trusted_proxies_incomplete",
             Self::PhpIniNotString { .. } => "config_php_ini_not_string",
         }
     }
@@ -475,7 +575,7 @@ fn but_is(value: Option<&str>) -> String {
 
 impl fmt::Display for ConfigKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (section, name) = self.place();
+        let (section, name) = self.parts();
 
         write!(formatter, "[{section}] {name}")
     }
@@ -483,7 +583,7 @@ impl fmt::Display for ConfigKey {
 
 impl ConfigKey {
     /// Every setting.
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 18] = [
         Self::PublicRoot,
         Self::FrontController,
         Self::BuildStore,
@@ -492,12 +592,21 @@ impl ConfigKey {
         Self::Workers,
         Self::TraceInclude,
         Self::TraceExclude,
+        Self::ConnectionIdleTimeout,
         Self::WriteTimeout,
+        Self::MaxConnections,
+        Self::RequestBodyLimit,
+        Self::RequestBodyBudget,
+        Self::RequestBodyTimeout,
+        Self::ResponseBufferLimit,
+        Self::ResponseBufferBudget,
+        Self::TrustedProxyNetworks,
+        Self::TrustedProxyHeaders,
     ];
 
     /// The setting's section and name in `ripht.toml`, which also name its
     /// variable: `RIPHT_SERVE_WORKERS` is `[serve] workers`.
-    fn place(self) -> (&'static str, &'static str) {
+    fn parts(self) -> (&'static str, &'static str) {
         match self {
             Self::PublicRoot => ("app", "public"),
             Self::FrontController => ("app", "front_controller"),
@@ -507,21 +616,30 @@ impl ConfigKey {
             Self::Workers => ("serve", "workers"),
             Self::TraceInclude => ("serve.trace", "include"),
             Self::TraceExclude => ("serve.trace", "exclude"),
+            Self::ConnectionIdleTimeout => ("serve", "connection_idle_timeout"),
             Self::WriteTimeout => ("serve", "write_timeout"),
+            Self::MaxConnections => ("serve", "max_connections"),
+            Self::RequestBodyLimit => ("serve", "request_body_limit"),
+            Self::RequestBodyBudget => ("serve", "request_body_budget"),
+            Self::RequestBodyTimeout => ("serve", "request_body_timeout"),
+            Self::ResponseBufferLimit => ("serve", "response_buffer_limit"),
+            Self::ResponseBufferBudget => ("serve", "response_buffer_budget"),
+            Self::TrustedProxyNetworks => ("serve.trusted_proxies", "networks"),
+            Self::TrustedProxyHeaders => ("serve.trusted_proxies", "headers"),
         }
     }
 
     fn in_file(section: &str, name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
-            .find(|key| key.place() == (section, name))
+            .find(|key| key.parts() == (section, name))
     }
 
     fn of_variable(variable: &OsStr) -> Option<Self> {
         let variable = variable.to_str()?;
 
         Self::ALL.into_iter().find(|key| {
-            let (section, name) = key.place();
+            let (section, name) = key.parts();
 
             format!("RIPHT_{section}_{name}")
                 .replace('.', "_")
@@ -544,11 +662,25 @@ impl ConfigKey {
             Self::Address => {
                 r#"an IP address or "localhost" with a port, such as "127.0.0.1:8747""#
             }
-            Self::Workers => "a whole number, 1 or higher",
+            Self::Workers | Self::MaxConnections => "a whole number, 1 or higher",
             Self::TraceInclude | Self::TraceExclude => {
                 r#"a list of names in quotes, such as ["strlen"]"#
             }
-            Self::WriteTimeout => r#"a positive whole number with ms, s, m, or h, such as "30s""#,
+            Self::ConnectionIdleTimeout | Self::WriteTimeout | Self::RequestBodyTimeout => {
+                r#"a positive whole number with ms, s, m, or h, such as "30s""#
+            }
+            Self::RequestBodyLimit
+            | Self::RequestBodyBudget
+            | Self::ResponseBufferLimit
+            | Self::ResponseBufferBudget => {
+                r#"a whole number of bytes above zero, or of K, M or G, such as "128M""#
+            }
+            Self::TrustedProxyNetworks => {
+                r#"a list of networks and IP addresses in quotes, such as ["10.0.0.0/8", "::1"]"#
+            }
+            Self::TrustedProxyHeaders => {
+                r#"a list of X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto and X-Forwarded-Port in quotes, such as ["X-Forwarded-For"]"#
+            }
         }
     }
 
@@ -562,7 +694,18 @@ impl ConfigKey {
             | Self::PhpBuild
             | Self::TraceInclude
             | Self::TraceExclude => false,
-            Self::Address | Self::Workers | Self::WriteTimeout => true,
+            Self::Address
+            | Self::Workers
+            | Self::ConnectionIdleTimeout
+            | Self::WriteTimeout
+            | Self::MaxConnections
+            | Self::RequestBodyLimit
+            | Self::RequestBodyBudget
+            | Self::RequestBodyTimeout
+            | Self::ResponseBufferLimit
+            | Self::ResponseBufferBudget
+            | Self::TrustedProxyNetworks
+            | Self::TrustedProxyHeaders => true,
         }
     }
 }
@@ -609,9 +752,21 @@ pub enum ConfigDirectory {
 /// | `[build] store` | none | `RIPHT_BUILD_STORE` | Directory holding project PHP runtime builds |
 /// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | IP address and port to listen on; `localhost` is `127.0.0.1` |
 /// | `[serve] workers` | `1` | `RIPHT_SERVE_WORKERS` | Number of PHP workers (must be >= 1) |
-/// | `[serve] write_timeout` | unset | `RIPHT_SERVE_WRITE_TIMEOUT` | Stalled connection write timeout (for example, `"30s"`) |
+/// | `[serve] connection_idle_timeout` | `75s` | `RIPHT_SERVE_CONNECTION_IDLE_TIMEOUT` | Closes a client connection that has no active request for this duration |
+/// | `[serve] write_timeout` | `60s` | `RIPHT_SERVE_WRITE_TIMEOUT` | Closes a client connection that takes no bytes of its responses for this duration |
+/// | `[serve] max_connections` | `1024`, plus one for each held stream the server allows | `RIPHT_SERVE_MAX_CONNECTIONS` | Client connections open at once |
+/// | `[serve] request_body_limit` | `128M` | `RIPHT_SERVE_REQUEST_BODY_LIMIT` | Largest request body |
+/// | `[serve] request_body_budget` | four times the limit | `RIPHT_SERVE_REQUEST_BODY_BUDGET` | Bytes all request bodies share |
+/// | `[serve] request_body_timeout` | `60s` | `RIPHT_SERVE_REQUEST_BODY_TIMEOUT` | How long the server waits for the next bytes of a request body |
+/// | `[serve] response_buffer_limit` | `128M` | `RIPHT_SERVE_RESPONSE_BUFFER_LIMIT` | Largest buffered response |
+/// | `[serve] response_buffer_budget` | four times the limit | `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET` | Bytes all buffered responses share |
 /// | `[serve.trace] include` | `[]` | `RIPHT_SERVE_TRACE_INCLUDE` (JSON array) | Ordered function patterns included in request traces |
 /// | `[serve.trace] exclude` | `[]` | `RIPHT_SERVE_TRACE_EXCLUDE` (JSON array) | Ordered function patterns excluded from request traces |
+/// | `[serve.trusted_proxies] networks` | none | `RIPHT_SERVE_TRUSTED_PROXIES_NETWORKS` (JSON array) | Addresses and networks of the reverse proxies whose headers count |
+/// | `[serve.trusted_proxies] headers` | none | `RIPHT_SERVE_TRUSTED_PROXIES_HEADERS` (JSON array) | `X-Forwarded-*` headers those proxies set |
+///
+/// A size is a number of bytes, or a string with `K`, `M` or `G` as in `php.ini`
+/// (`"128M"`). A duration is a string with `ms`, `s`, `m` or `h` (`"30s"`).
 ///
 /// Unknown sections or keys in `ripht.toml` return [`ConfigError::UnknownKey`].
 ///
@@ -668,7 +823,7 @@ pub enum ConfigDirectory {
 /// assert_eq!(config.public_root(), Path::new("web"));
 /// assert_eq!(config.front_controller(), Path::new("web/index.php"));
 /// assert_eq!(config.workers().get(), 4);
-/// assert_eq!(config.write_timeout(), Some(Duration::from_secs(30)));
+/// assert_eq!(config.limits().write_timeout, Some(Duration::from_secs(30)));
 ///
 /// // Ask which layer won and what it replaced:
 /// let workers_origin = config.origin(ConfigKey::Workers);
@@ -788,10 +943,20 @@ impl Config {
         &self.settings.trace_exclude
     }
 
-    /// Returns how long a connection's pending write may stay stalled before
-    /// the server closes it, or `None` when no timeout is configured.
-    pub fn write_timeout(&self) -> Option<Duration> {
-        self.settings.write_timeout
+    /// Returns the limits on connections, request bodies and buffered responses.
+    pub fn limits(&self) -> &ServeLimits {
+        &self.settings.limits
+    }
+
+    /// Returns the address and prefix length of each trusted reverse proxy's
+    /// network. A single address has the longest prefix.
+    pub fn trusted_proxy_networks(&self) -> &[(IpAddr, u8)] {
+        &self.settings.trusted_proxy_networks
+    }
+
+    /// Returns the headers trusted reverse proxies set, in lowercase.
+    pub fn trusted_proxy_headers(&self) -> &[&'static str] {
+        &self.settings.trusted_proxy_headers
     }
 
     /// Iterates over startup PHP INI entries as `(directive, value, origin)`,
@@ -1039,6 +1204,7 @@ impl ConfigBuilder {
         // `-d` wins over Rust entries, as php-cli puts it over php.ini.
         settings.apply_php_ini(cli_php_ini, ConfigSource::Cli);
         settings.ensure_valid_paths()?;
+        settings.ensure_complete_proxies()?;
 
         if !php_selection_only
             && settings.is_default(ConfigKey::PublicRoot)
@@ -1084,7 +1250,9 @@ struct Settings {
     workers: NonZeroU32,
     trace_include: Vec<String>,
     trace_exclude: Vec<String>,
-    write_timeout: Option<Duration>,
+    limits: ServeLimits,
+    trusted_proxy_networks: Vec<(IpAddr, u8)>,
+    trusted_proxy_headers: Vec<&'static str>,
     origins: BTreeMap<ConfigKey, ConfigOrigin>,
     php_ini: Vec<(String, IniValue)>,
 }
@@ -1100,7 +1268,9 @@ impl Default for Settings {
             workers: NonZeroU32::MIN,
             trace_include: Vec::new(),
             trace_exclude: Vec::new(),
-            write_timeout: None,
+            limits: ServeLimits::default(),
+            trusted_proxy_networks: Vec::new(),
+            trusted_proxy_headers: Vec::new(),
             origins: ConfigKey::ALL
                 .map(|key| (key, ConfigOrigin::default()))
                 .into(),
@@ -1121,8 +1291,10 @@ impl Settings {
         written: Written<'_>,
         site: ConfigSourceSite,
     ) -> Result<(), ConfigError> {
-        self.read(key, written)
-            .map_err(|refused| invalid(key, refused, &site))?;
+        self.read(key, written).map_err(|refused| match &refused {
+            Refused::Value => invalid(key, written, &site),
+            Refused::Entry(entry) => invalid(key, Written::Text(entry), &site),
+        })?;
         self.origins
             .get_mut(&key)
             .expect("every setting has an origin")
@@ -1131,14 +1303,13 @@ impl Settings {
         Ok(())
     }
 
-    /// Reads a value of `key`, or returns the part of it that `key` refuses.
-    fn read<'a>(&mut self, key: ConfigKey, written: Written<'a>) -> Result<(), Written<'a>> {
+    fn read(&mut self, key: ConfigKey, written: Written<'_>) -> Result<(), Refused> {
         match key {
             ConfigKey::PublicRoot => {
                 let public = written
                     .path()
                     .filter(|path| is_valid_relative_path(path))
-                    .ok_or(written)?;
+                    .ok_or(Refused::Value)?;
                 if self.is_default(ConfigKey::FrontController) {
                     self.front_controller = normalized_relative_path(&public.join("index.php"));
                 }
@@ -1149,45 +1320,70 @@ impl Settings {
                     .path()
                     .filter(|path| is_valid_script_path(path))
                     .map(normalized_relative_path)
-                    .ok_or(written)?;
+                    .ok_or(Refused::Value)?;
             }
             ConfigKey::BuildStore => {
                 let store = written
                     .path()
                     .filter(|path| is_valid_store_path(path))
-                    .ok_or(written)?;
+                    .ok_or(Refused::Value)?;
                 self.build_store = Some(store.to_owned());
             }
             ConfigKey::PhpBuild => {
                 let build = written
                     .text()
                     .filter(|build| !build.trim().is_empty() && *build != "builtin")
-                    .ok_or(written)?;
+                    .ok_or(Refused::Value)?;
                 self.php_build = Some(build.to_owned());
             }
             ConfigKey::Address => {
-                self.address = written.text().and_then(parse_address).ok_or(written)?;
+                self.address = written
+                    .text()
+                    .and_then(parse_address)
+                    .ok_or(Refused::Value)?;
             }
             ConfigKey::Workers => {
                 self.workers = written
                     .number()
                     .and_then(|workers| workers.try_into().ok())
-                    .ok_or(written)?;
+                    .ok_or(Refused::Value)?;
             }
-            ConfigKey::TraceInclude => {
-                self.trace_include = written
-                    .list()
-                    .filter(|patterns| is_valid_trace_patterns(patterns))
-                    .ok_or(written)?;
-            }
-            ConfigKey::TraceExclude => {
-                self.trace_exclude = written
-                    .list()
-                    .filter(|patterns| is_valid_trace_patterns(patterns))
-                    .ok_or(written)?;
+            ConfigKey::TraceInclude => self.trace_include = written.entries(trace_pattern)?,
+            ConfigKey::TraceExclude => self.trace_exclude = written.entries(trace_pattern)?,
+            ConfigKey::ConnectionIdleTimeout => {
+                self.limits.connection_idle_timeout =
+                    Some(written.duration().ok_or(Refused::Value)?);
             }
             ConfigKey::WriteTimeout => {
-                self.write_timeout = Some(written.duration().ok_or(written)?);
+                self.limits.write_timeout = Some(written.duration().ok_or(Refused::Value)?);
+            }
+            ConfigKey::MaxConnections => {
+                let connections = written
+                    .number()
+                    .and_then(|connections| connections.try_into().ok())
+                    .ok_or(Refused::Value)?;
+                self.limits.max_connections = Some(connections);
+            }
+            ConfigKey::RequestBodyLimit => {
+                self.limits.request_body_limit = Some(written.size().ok_or(Refused::Value)?);
+            }
+            ConfigKey::RequestBodyBudget => {
+                self.limits.request_body_budget = Some(written.size().ok_or(Refused::Value)?);
+            }
+            ConfigKey::RequestBodyTimeout => {
+                self.limits.request_body_timeout = Some(written.duration().ok_or(Refused::Value)?);
+            }
+            ConfigKey::ResponseBufferLimit => {
+                self.limits.response_buffer_limit = Some(written.size().ok_or(Refused::Value)?);
+            }
+            ConfigKey::ResponseBufferBudget => {
+                self.limits.response_buffer_budget = Some(written.size().ok_or(Refused::Value)?);
+            }
+            ConfigKey::TrustedProxyNetworks => {
+                self.trusted_proxy_networks = written.entries(parse_network)?;
+            }
+            ConfigKey::TrustedProxyHeaders => {
+                self.trusted_proxy_headers = written.entries(forwarded_header)?;
             }
         }
 
@@ -1389,6 +1585,33 @@ impl Settings {
 
         Ok(())
     }
+
+    /// Refuses one list of `[serve.trusted_proxies]` without the other. An empty
+    /// list turns the proxies of a lower layer off.
+    fn ensure_complete_proxies(&self) -> Result<(), ConfigError> {
+        let networks = ConfigKey::TrustedProxyNetworks;
+        let headers = ConfigKey::TrustedProxyHeaders;
+        let (set, missing) = if !self.trusted_proxy_networks.is_empty() && self.is_default(headers)
+        {
+            (networks, headers)
+        } else if !self.trusted_proxy_headers.is_empty() && self.is_default(networks) {
+            (headers, networks)
+        } else {
+            return Ok(());
+        };
+
+        Err(ConfigError::TrustedProxiesIncomplete {
+            set,
+            site: self.origins[&set].winner.clone(),
+            missing,
+        })
+    }
+}
+
+/// What a setting refuses: its value, or one entry of its list.
+enum Refused {
+    Value,
+    Entry(String),
 }
 
 /// A setting's value as one layer holds it.
@@ -1400,7 +1623,7 @@ enum Written<'a> {
     Variable(&'a OsStr),
     Text(&'a str),
     Path(&'a Path),
-    Number(u64),
+    Number(usize),
     Duration(Duration),
     List(&'a [String]),
 }
@@ -1426,7 +1649,7 @@ impl<'a> Written<'a> {
     fn number(self) -> Option<NonZeroU64> {
         match self {
             Self::Item(item) => u64::try_from(item.as_integer()?).ok()?.try_into().ok(),
-            Self::Number(number) => number.try_into().ok(),
+            Self::Number(number) => u64::try_from(number).ok()?.try_into().ok(),
             _ => self.text()?.parse().ok(),
         }
     }
@@ -1442,6 +1665,22 @@ impl<'a> Written<'a> {
             && std::time::Instant::now().checked_add(duration).is_some();
 
         usable.then_some(duration)
+    }
+
+    fn size(self) -> Option<NonZeroUsize> {
+        match self.text() {
+            Some(text) => parse_size(text),
+            None => self.number()?.try_into().ok(),
+        }
+    }
+
+    /// The list with each entry read by `parse`.
+    fn entries<T>(self, parse: impl Fn(&str) -> Option<T>) -> Result<Vec<T>, Refused> {
+        self.list()
+            .ok_or(Refused::Value)?
+            .into_iter()
+            .map(|entry| parse(&entry).ok_or(Refused::Entry(entry)))
+            .collect()
     }
 
     fn list(self) -> Option<Vec<String>> {
@@ -1489,7 +1728,7 @@ impl fmt::Display for Written<'_> {
 fn is_section(section: &str) -> bool {
     ConfigKey::ALL
         .into_iter()
-        .any(|key| key.place().0 == section)
+        .any(|key| key.parts().0 == section)
 }
 
 fn section_table<'a>(
@@ -1602,10 +1841,82 @@ pub fn parse_duration(value: &str) -> Option<Duration> {
     }
 }
 
-fn is_valid_trace_patterns(patterns: &[String]) -> bool {
-    patterns
-        .iter()
-        .all(|pattern| !pattern.is_empty() && !pattern.contains('\0'))
+/// Parses a size as `php.ini` writes it: a whole number of bytes above zero, or
+/// one with `K`, `M` or `G` in either case.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_app::parse_size;
+///
+/// assert_eq!(parse_size("128M").map(|size| size.get()), Some(128 * 1024 * 1024));
+/// assert_eq!(parse_size("4096").map(|size| size.get()), Some(4096));
+/// assert_eq!(parse_size("0"), None);
+/// assert_eq!(parse_size("1.5G"), None);
+/// ```
+pub fn parse_size(value: &str) -> Option<NonZeroUsize> {
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = value.split_at(digits);
+    let unit: usize = match unit {
+        "" => 1,
+        "K" | "k" => 1 << 10,
+        "M" | "m" => 1 << 20,
+        "G" | "g" => 1 << 30,
+        _ => return None,
+    };
+
+    NonZeroUsize::new(number.parse::<usize>().ok()?.checked_mul(unit)?)
+}
+
+/// Parses a network such as `10.0.0.0/8`, or a single IP address, into its
+/// address and prefix length.
+///
+/// An IPv4 address written as IPv6 (`::ffff:10.0.0.0`) takes a prefix of 96 or
+/// longer.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_app::parse_network;
+///
+/// assert_eq!(parse_network("10.0.0.0/8"), Some(([10, 0, 0, 0].into(), 8)));
+/// assert_eq!(parse_network("192.0.2.7"), Some(([192, 0, 2, 7].into(), 32)));
+/// assert_eq!(parse_network("10.0.0.0/33"), None);
+/// ```
+pub fn parse_network(value: &str) -> Option<(IpAddr, u8)> {
+    let (address, prefix) = match value.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (value, None),
+    };
+    let address: IpAddr = address.parse().ok()?;
+    let prefixes = match address {
+        IpAddr::V4(_) => 0..=32,
+        IpAddr::V6(address) if address.to_ipv4_mapped().is_some() => 96..=128,
+        IpAddr::V6(_) => 0..=128,
+    };
+    let prefix = match prefix {
+        Some(prefix) if prefix.bytes().all(|byte| byte.is_ascii_digit()) => prefix.parse().ok()?,
+        Some(_) => return None,
+        None => *prefixes.end(),
+    };
+
+    prefixes.contains(&prefix).then_some((address, prefix))
+}
+
+/// The header a trusted proxy may set that `name` is, in any case.
+fn forwarded_header(name: &str) -> Option<&'static str> {
+    [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-port",
+    ]
+    .into_iter()
+    .find(|header| header.eq_ignore_ascii_case(name))
+}
+
+fn trace_pattern(pattern: &str) -> Option<String> {
+    (!pattern.is_empty() && !pattern.contains('\0')).then(|| pattern.to_owned())
 }
 
 fn is_valid_relative_path(path: &Path) -> bool {
