@@ -41,7 +41,7 @@
 //! # Ok::<(), ripht_host::process::ProcessIdentityError>(())
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
@@ -243,6 +243,18 @@ impl ProcessIdentity {
             current.pid == self.pid && current.start_token == self.start_token
         }))
     }
+
+    /// The process `read` found, if this process started it.
+    ///
+    /// The parent PID alone does not prove that: it can be the PID of an ended
+    /// process, whose children all started before this one. A process that
+    /// Windows protects cannot be read, and is no child of this one.
+    #[cfg(any(windows, test))]
+    fn own_child(self, read: Result<Option<Self>, ProcessIdentityError>) -> Option<Self> {
+        read.ok()
+            .flatten()
+            .filter(|child| child.parent == Some(self.pid) && child.start_token >= self.start_token)
+    }
 }
 
 impl fmt::Display for ProcessIdentity {
@@ -341,6 +353,8 @@ impl ProcessSampler {
     /// Validates `identity` both before and after scanning so a PID reused
     /// mid-scan returns `Ok(None)` instead of mixing another process's metrics.
     /// Individual OS threads on Linux are excluded from `process_count`.
+    /// On Windows, so is a process that started before its parent or cannot be
+    /// read (see [`ProcessTopology`]).
     ///
     /// # Errors
     ///
@@ -362,7 +376,7 @@ impl ProcessSampler {
                 .without_tasks(),
         );
 
-        let members = descendant_pids(&self.system, identity.pid.get());
+        let members = descendant_pids(&self.system, identity);
         if members.is_empty() {
             return Ok(None);
         }
@@ -391,23 +405,67 @@ impl ProcessSampler {
     }
 }
 
-fn descendant_pids(system: &System, root_pid: u32) -> BTreeSet<u32> {
-    let root = Pid::from_u32(root_pid);
-    if system.process(root).is_none() {
-        return BTreeSet::new();
+/// The PIDs of `root` and of every process below it, or none when `system` does
+/// not hold `root`.
+fn descendant_pids(system: &System, root: ProcessIdentity) -> BTreeSet<u32> {
+    descendants(system, root).into_keys().collect()
+}
+
+/// A Unix process gets another parent when its own ends, so the PID it names is
+/// always its parent's.
+#[cfg(unix)]
+fn descendants(system: &System, root: ProcessIdentity) -> BTreeMap<u32, ()> {
+    family(root.pid.get(), (), &parents(system), |(), _| Some(()))
+}
+
+/// Windows never changes the parent PID of a process, and gives the PID of an
+/// ended parent to a new process, so every parent is checked. The identities
+/// are the ones that were checked: a process that takes a member's PID later
+/// has another one.
+#[cfg(windows)]
+fn descendants(system: &System, root: ProcessIdentity) -> BTreeMap<u32, ProcessIdentity> {
+    family(root.pid.get(), root, &parents(system), |parent, pid| {
+        parent.own_child(ProcessIdentity::read(pid))
+    })
+}
+
+/// Every process with the PID it names as its parent's, by its own PID. Linux
+/// threads are left out.
+fn parents(system: &System) -> BTreeMap<u32, Option<u32>> {
+    system
+        .processes()
+        .values()
+        .filter(|process| process.thread_kind().is_none())
+        .map(|process| (process.pid().as_u32(), process.parent().map(Pid::as_u32)))
+        .collect()
+}
+
+/// `root` and every process below it, each with what `join` returned for it, or
+/// none when `parents` does not hold `root`.
+///
+/// `join` gets a member and the PID of a process that names it as its parent,
+/// and leaves that process out by returning `None`.
+fn family<M: Copy>(
+    root_pid: u32,
+    root: M,
+    parents: &BTreeMap<u32, Option<u32>>,
+    join: impl Fn(M, u32) -> Option<M>,
+) -> BTreeMap<u32, M> {
+    let mut family = BTreeMap::new();
+    if !parents.contains_key(&root_pid) {
+        return family;
     }
 
-    let mut family = BTreeSet::from([root_pid]);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for process in system.processes().values() {
-            let Some(parent) = process.parent().map(Pid::as_u32) else {
-                continue;
-            };
-            let pid = process.pid().as_u32();
-            if process.thread_kind().is_none() && family.contains(&parent) && family.insert(pid) {
-                changed = true;
+    let mut unvisited = vec![(root_pid, root)];
+    while let Some((pid, member)) = unvisited.pop() {
+        family.insert(pid, member);
+
+        for (child, parent) in parents {
+            if *parent == Some(pid)
+                && !family.contains_key(child)
+                && let Some(joined) = join(member, *child)
+            {
+                unvisited.push((*child, joined));
             }
         }
     }
@@ -494,6 +552,78 @@ mod tests {
 
         assert!(sample.process_count >= 1);
         assert!(sample.rss_bytes > 0);
+    }
+
+    /// The PIDs of the family of process 10, which started at 100, among
+    /// `others`: each a PID, its parent's PID and its start, or `None` for a
+    /// start that cannot be read.
+    fn family_of_ten(others: &[(u32, u32, Option<u64>)]) -> Vec<u32> {
+        let identity = |pid, parent, start_token| ProcessIdentity {
+            pid: NonZeroU32::new(pid).expect("nonzero PID"),
+            parent: NonZeroU32::new(parent),
+            start_token,
+        };
+        let parents = [(10, Some(1))]
+            .into_iter()
+            .chain(others.iter().map(|(pid, parent, _)| (*pid, Some(*parent))))
+            .collect();
+        let read = |pid| {
+            let (_, parent, start) = others
+                .iter()
+                .find(|(other, ..)| *other == pid)
+                .expect("a listed process");
+
+            start
+                .map(|start| Some(identity(pid, *parent, start)))
+                .ok_or_else(|| ProcessIdentityError::Inspect("access denied".to_string()))
+        };
+
+        family(10, identity(10, 1, 100), &parents, |parent, pid| {
+            parent.own_child(read(pid))
+        })
+        .into_keys()
+        .collect()
+    }
+
+    #[test]
+    fn a_family_holds_every_process_below_its_root() {
+        let family = family_of_ten(&[
+            (20, 10, Some(100)),
+            (30, 20, Some(120)),
+            (40, 30, Some(130)),
+            (50, 1, Some(140)),
+        ]);
+
+        assert_eq!(family, [10, 20, 30, 40]);
+    }
+
+    /// Process 10 and process 30 each got the PID of an ended process whose
+    /// children still run.
+    #[test]
+    fn a_process_older_than_its_parent_belongs_to_an_ended_one() {
+        let family = family_of_ten(&[
+            (20, 10, Some(99)),
+            (21, 20, Some(150)),
+            (30, 10, Some(120)),
+            (31, 30, Some(119)),
+            (32, 31, Some(150)),
+        ]);
+
+        assert_eq!(family, [10, 30]);
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_read_is_no_child() {
+        let family = family_of_ten(&[(20, 10, None), (21, 20, Some(150)), (30, 10, Some(120))]);
+
+        assert_eq!(family, [10, 30]);
+    }
+
+    /// Process 1 and process 10 name each other as their parent, which reused
+    /// PIDs allow.
+    #[test]
+    fn a_circle_of_parents_ends_the_walk() {
+        assert_eq!(family_of_ten(&[(1, 10, Some(100))]), [1, 10]);
     }
 
     #[cfg(target_os = "linux")]
