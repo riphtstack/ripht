@@ -74,11 +74,12 @@ impl LineQueue {
 
             lost += u64::from(!written) + self.take_lost();
             if written && lost > 0 {
+                let noun = if lost == 1 { "line" } else { "lines" };
                 tracing::warn!(
                     target: "ripht::server",
                     event = "server.log_lines_lost",
                     lines = lost,
-                    "ripht lost {lost} log line(s) that stderr did not accept"
+                    "ripht lost {lost} log {noun} that stderr did not accept"
                 );
                 lost = 0;
             }
