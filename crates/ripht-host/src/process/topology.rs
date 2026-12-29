@@ -143,7 +143,9 @@ impl From<ProcessIdentityError> for ProcessTopologyError {
 /// Windows gives the PID of an ended process to a new one, while the children
 /// of the ended process still name that PID as their parent's. A process that
 /// started before its parent is therefore not in the tree, and neither is one
-/// that Windows protects from being read.
+/// that Windows protects from being read. Start times follow the system clock,
+/// so after the clock was set back the tree can hold a stranger or miss a child.
+/// To end a tree you started on Windows, start it in a job object.
 #[derive(Clone, Debug)]
 pub struct ProcessTopology {
     root: ProcessIdentity,
