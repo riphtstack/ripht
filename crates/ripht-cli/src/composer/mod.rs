@@ -248,7 +248,7 @@ pub(crate) fn check_blocking(
         Err(stop) => end_by(stop),
     };
 
-    // The handlers stay, and without them a signal would end the process by itself.
+    // The installed handlers stay, so a signal no longer ends the process by itself.
     std::thread::spawn(move || end_by(runtime.block_on(signals.next())));
 
     report
