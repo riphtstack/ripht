@@ -489,7 +489,9 @@ pub(super) struct ProjectedHead {
 
 enum BufferedResponseError {
     Projection(RuntimeError),
-    Aborted,
+    Aborted(WorkerAbortReason),
+    /// The worker stopped before the end of its answer.
+    Unfinished,
 }
 
 async fn prepare_dynamic_response<A>(
@@ -505,17 +507,14 @@ where
     A::Response: Send + 'static,
 {
     let Some(frame) = dispatch.next_frame().await else {
-        return match dispatch.finish().await {
-            Ok(_) => runtime_error_response(projection_error("worker omitted response head")),
-            Err(error) => runtime_error_response(error),
-        };
+        return unfinished_response(dispatch).await;
     };
     if let Err(error) = dispatch.emit(&frame) {
         return finalize_failed_dispatch(dispatch, error).await;
     }
-    if matches!(frame, WorkerResponseFrame::ResponseAbort { .. }) {
+    if let WorkerResponseFrame::ResponseAbort { reason, .. } = frame {
         tokio::spawn(complete_background_dispatch(dispatch));
-        return runtime_error_response(projection_error("worker aborted response delivery"));
+        return aborted_response(reason);
     }
     if matches!(frame, WorkerResponseFrame::RouterDeclined { .. }) {
         tokio::spawn(complete_background_dispatch(dispatch));
@@ -595,10 +594,11 @@ where
             BufferedResponseError::Projection(error) => {
                 finalize_failed_dispatch(dispatch, error).await
             }
-            BufferedResponseError::Aborted => {
+            BufferedResponseError::Aborted(reason) => {
                 tokio::spawn(complete_background_dispatch(dispatch));
-                runtime_error_response(projection_error("worker aborted response delivery"))
+                aborted_response(reason)
             }
+            BufferedResponseError::Unfinished => unfinished_response(dispatch).await,
         };
     }
 
@@ -641,9 +641,7 @@ where
 {
     loop {
         let Some(frame) = dispatch.next_frame().await else {
-            return Err(BufferedResponseError::Projection(projection_error(
-                "worker response ended before response_end",
-            )));
+            return Err(BufferedResponseError::Unfinished);
         };
         if let Err(error) = dispatch.emit(&frame) {
             return Err(BufferedResponseError::Projection(error));
@@ -676,8 +674,8 @@ where
             }
             WorkerResponseFrame::Flush { .. } => {}
             WorkerResponseFrame::ResponseEnd { .. } => return Ok(()),
-            WorkerResponseFrame::ResponseAbort { .. } => {
-                return Err(BufferedResponseError::Aborted);
+            WorkerResponseFrame::ResponseAbort { reason, .. } => {
+                return Err(BufferedResponseError::Aborted(reason));
             }
             // The worker transport answers a `HostRequest` or a `HostCall` and never forwards
             // it, and `emit` above refuses one that arrives anyway; the arm
@@ -990,6 +988,31 @@ fn response_from_head(head: ProjectedHead, body: Body) -> Response {
     *response.status_mut() = head.status;
     *response.headers_mut() = head.headers;
     response
+}
+
+/// Answers for a worker that gave its answer up.
+fn aborted_response(reason: WorkerAbortReason) -> Response {
+    runtime_error_response(match reason {
+        WorkerAbortReason::DeadlineExceeded => RuntimeError::RequestTimeout,
+        WorkerAbortReason::HostAbort => RuntimeError::RequestCanceled,
+        WorkerAbortReason::ClientClosed | WorkerAbortReason::SinkFailure => {
+            projection_error("worker aborted response delivery")
+        }
+    })
+}
+
+/// Answers for a worker whose frames ended too early, with why it stopped.
+async fn unfinished_response<Request, A>(dispatch: OwnedDispatch<Request, A>) -> Response
+where
+    A: RuntimeAdapter<Request>,
+{
+    let error = dispatch
+        .finish()
+        .await
+        .err()
+        .unwrap_or_else(|| projection_error("worker response ended before response_end"));
+
+    runtime_error_response(error)
 }
 
 async fn finalize_failed_dispatch<Request: 'static, A>(

@@ -1033,6 +1033,38 @@ async fn clients_that_take_no_bytes_are_recorded_as_canceled() {
     stop(server).await;
 }
 
+#[tokio::test]
+async fn an_answer_php_gives_up_says_why() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let facts = server.control().subscribe_facts();
+
+    for (path, status) in [
+        ("/deadline-abort", "504"),
+        ("/deadline-abort-after-head", "504"),
+        ("/host-abort", "503"),
+        ("/response-abort", "502"),
+    ] {
+        let answered = exchange(&mut connect(&server).await, path).await;
+
+        assert!(
+            answered.starts_with(&format!("HTTP/1.1 {status}")),
+            "{path}: {answered}"
+        );
+    }
+
+    stop(server).await;
+    assert_eq!(
+        records(facts),
+        [
+            "/deadline-abort 504 timeout",
+            "/deadline-abort-after-head 504 timeout",
+            "/host-abort 503 canceled",
+            "/response-abort 502 sink_failure",
+        ]
+    );
+}
+
 /// A pool leaves its connections to another server, and drains the same way.
 #[tokio::test]
 async fn a_stopping_pool_takes_uploads_that_began_and_refuses_new_ones() {
@@ -1091,9 +1123,14 @@ async fn a_graceful_stop_ends_at_its_deadline() {
     let server = server(&temp).start().await.expect("server");
     let facts = server.control().subscribe_facts();
     let mut upload = connect(&server).await;
+    let mut page = connect(&server).await;
     let mut download = connect(&server).await;
 
     begin_upload(&mut upload).await;
+    // Its script has sent its headers and half its body.
+    page.write_all(b"GET /ordinary-barrier HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
     download
         .write_all(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
@@ -1111,9 +1148,12 @@ async fn a_graceful_stop_ends_at_its_deadline() {
                 .expect("shutdown request"),
         ),
     );
-    let refused = answer(&mut upload).await;
 
-    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    for client in [&mut upload, &mut page] {
+        let refused = answer(client).await;
+
+        assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    }
     stopping.await.expect("task").expect("shutdown");
 
     let took = started.elapsed();
@@ -1121,7 +1161,11 @@ async fn a_graceful_stop_ends_at_its_deadline() {
     assert!((IDLE * 2..IDLE * 2 + LATE).contains(&took), "{took:?}");
     assert_eq!(
         records(facts),
-        ["/large.bin 200 canceled", "/upload 503 canceled",]
+        [
+            "/large.bin 200 canceled",
+            "/ordinary-barrier 503 canceled",
+            "/upload 503 canceled",
+        ]
     );
 }
 

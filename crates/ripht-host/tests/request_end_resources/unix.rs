@@ -410,7 +410,7 @@ fn assert_hold_ended(end: &str, status: u16, body: &[u8]) {
         "redeclare" => (500, "Cannot redeclare function"),
         "memory" => (500, "Allowed memory size"),
         "deadline" => (504, ""),
-        "cancel" => (502, ""),
+        "cancel" => (503, ""),
         _ => (200, "held"),
     };
 
