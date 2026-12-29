@@ -539,6 +539,25 @@ fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
 }
 
 #[test]
+fn remove_says_that_a_program_uses_the_build() {
+    let fixture = Fixture::new();
+    let store = open_store(&fixture.store()).unwrap();
+    let name = BuildName::parse("cedar").unwrap();
+    store.install_named(&fixture.bundle(), &name).unwrap();
+    let lease = store.lease_named(&name).unwrap();
+
+    let refused = fixture.json(&["remove", "cedar"], false);
+    drop(lease);
+
+    assert_eq!(refused["error"]["code"], "build_in_use");
+    assert_eq!(
+        refused["error"]["message"],
+        "This PHP build is in use. Try again when the programs that use it have ended."
+    );
+    fixture.json(&["remove", "cedar"], true);
+}
+
+#[test]
 fn builds_verify_reports_that_php_build_files_have_changed() {
     let fixture = Fixture::new();
     let id = install_unselected_build(&fixture.store(), |tree| {

@@ -812,6 +812,12 @@ impl Problem {
                 format!("PHP build '{name}' is not installed."),
             )
             .next_build(["ripht", "builds"]),
+            BuildStoreError::LeaseContended => {
+                return Self::reported(
+                    CliProblemCode::BuildInUse,
+                    "This PHP build is in use. Try again when the programs that use it have ended.",
+                );
+            }
             BuildStoreError::NoCurrentBuild
             | BuildStoreError::CurrentUnusable { .. }
             | BuildStoreError::BuildMissing { .. } => problem.next_build(["ripht", "builds"]),
