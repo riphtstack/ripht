@@ -1013,7 +1013,7 @@ async fn open_files_for_connections() {
         .expect("server");
 
     // On Linux, reading process information raises it further.
-    assert!(open_file_limit() >= 2 * 100 + 256);
+    assert!(open_file_limit() >= 3 * 100 + 256);
     assert!(events.logged("connection.limit_lowered").is_empty());
     stop(roomy).await;
 
