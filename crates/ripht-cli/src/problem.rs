@@ -750,6 +750,9 @@ impl Problem {
             BuildStoreError::BuildChanged { name } => {
                 problem.next_build(["ripht", "use", name.as_str()])
             }
+            BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. }) => {
+                return problem;
+            }
             BuildStoreError::Storage(BuildPublicationStoreError::TransactionRetained {
                 path,
                 reason,
@@ -1078,6 +1081,7 @@ mod tests {
             problem.message(),
             "Another Ripht command is changing your PHP builds. Try again when it finishes."
         );
+        assert_eq!(problem.debug_detail, None);
     }
 
     #[test]
