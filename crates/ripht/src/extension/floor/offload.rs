@@ -413,7 +413,7 @@ mod tests {
             assert!(Instant::now() < deadline, "the reply never ended");
             reactor.poll(Some(Duration::from_millis(50))).expect("poll");
 
-            match reactor.read(handle, 64) {
+            match reactor.read(handle, 64, None) {
                 Ok(bytes) if bytes.is_empty() => break,
                 Ok(bytes) => reply.extend_from_slice(&bytes),
                 Err(_) => {}

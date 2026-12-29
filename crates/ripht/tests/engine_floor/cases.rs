@@ -235,8 +235,8 @@ const CASES: &[Case] = &[
         children_start_in_the_directory_php_started_in,
     ),
     (
-        "a_poll_ends_at_the_execution_time_limit",
-        a_poll_ends_at_the_execution_time_limit,
+        "a_wait_ends_at_the_execution_time_limit",
+        a_wait_ends_at_the_execution_time_limit,
     ),
     (
         "a_poll_ends_at_the_hosts_deadline",
@@ -1874,32 +1874,41 @@ fn children_start_in_the_directory_php_started_in(process: EngineProcess) -> Cas
     Ok(())
 }
 
-/// A poll without a timeout returns once `max_execution_time` ran out. PHP then raises
-/// its own error where its timer counts the wait, instead of being ended by its hard
-/// timeout.
-fn a_poll_ends_at_the_execution_time_limit(process: EngineProcess) -> CaseResult {
+/// A poll without a timeout returns once `max_execution_time` ran out, and so does a
+/// read on a blocking handle on macOS. PHP then raises its own error where its timer
+/// counts the wait, instead of being ended by its hard timeout.
+fn a_wait_ends_at_the_execution_time_limit(process: EngineProcess) -> CaseResult {
     process.start(cli_config().ini_entry("html_errors", "0"))?;
 
-    let started = Instant::now();
-    let result = Engine::execute_cli(CliRequest::new().build_inline(
-        "ripht_fd_open(); ripht_fd_arm(ripht_fd_socketpair()['read'], true, false); set_time_limit(1); ripht_fd_poll(null); echo 'went on';",
-    ))?;
-    let output = result.text();
     let counts_waits = cfg!(any(
         windows,
         all(target_os = "macos", target_arch = "aarch64")
     ));
 
-    ensure(started.elapsed() < Duration::from_secs(5), || {
-        format!("the poll returned after {:?}", started.elapsed())
-    })?;
-    ensure(output.contains("went on") != counts_waits, || {
-        format!("the script wrote {output:?}")
-    })?;
-    ensure(
-        output.contains("Maximum execution time of 1 second exceeded") == counts_waits,
-        || format!("the script wrote {output:?}"),
-    )
+    for wait in [
+        "ripht_fd_arm($handle, true, false); set_time_limit(1); ripht_fd_poll(null);",
+        #[cfg(target_os = "macos")]
+        "set_time_limit(1); ripht_fd_read($handle, 1);",
+    ] {
+        let started = Instant::now();
+        let result = Engine::execute_cli(CliRequest::new().build_inline(format!(
+            "ripht_fd_open(); $handle = ripht_fd_socketpair()['read']; {wait} echo 'went on';"
+        )))?;
+        let output = result.text();
+
+        ensure(started.elapsed() < Duration::from_secs(5), || {
+            format!("{wait} returned after {:?}", started.elapsed())
+        })?;
+        ensure(output.contains("went on") != counts_waits, || {
+            format!("{wait} wrote {output:?}")
+        })?;
+        ensure(
+            output.contains("Maximum execution time of 1 second exceeded") == counts_waits,
+            || format!("{wait} wrote {output:?}"),
+        )?;
+    }
+
+    Ok(())
 }
 
 /// A poll without a timeout returns at the deadline the host set for the request.

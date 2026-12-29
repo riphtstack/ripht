@@ -845,8 +845,9 @@ fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 
 /// `ripht_fd_read(int $handle, int $max): array` → `{ok, data}`
 ///
-/// A child's handle blocks until its data arrives, and no time limit ends that wait,
-/// so PHP reads after `ripht_fd_poll` reported the handle readable.
+/// A child's handle blocks until its data arrives, and only on macOS does the run's
+/// time limit end that wait, so PHP reads after `ripht_fd_poll` reported the handle
+/// readable.
 fn fd_read(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let handle = handle_arg(call, 1)?;
     let max = call.arg_value(2)?.int()?;
@@ -858,7 +859,7 @@ fn fd_read(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
         return Ok(protocol::refused_value("bad_max"));
     };
 
-    Ok(match reactor.read(id, max) {
+    Ok(match reactor.read(id, max, time_remaining(call)) {
         Ok(bytes) => protocol::ok_value([("data", PhpValue::string(bytes))]),
         Err(reason) => protocol::refused_value(&reason),
     })
