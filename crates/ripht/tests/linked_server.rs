@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             $visits->add();
             $reported = $visits->label();
         }
-        echo implode(':', [getmypid(), $reported, $_ENV['APP_ENV'] ?? '',
+        echo implode(':', [getmypid(), PHP_SAPI, $reported, $_ENV['APP_ENV'] ?? '',
             $_SERVER['APP_ENV'] ?? '', getenv('CALLER_ONLY') === false ? 'missing' : 'present',
             file_exists('index.php') ? getcwd() : 'index.php not found in ' . getcwd()]);"#,
     )?;
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let directory = root.join("public").canonicalize()?;
     let directory = directory.to_str().unwrap().trim_start_matches(r"\\?\");
-    let expected = format!(":{reported}:production:production:missing:{directory}");
+    let expected = format!(":embed:{reported}:production:production:missing:{directory}");
     let expected = expected.as_str();
     // A Windows server drains on a console event instead, which
     // `app_server_windows` covers.

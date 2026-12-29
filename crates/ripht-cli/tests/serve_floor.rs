@@ -2106,6 +2106,18 @@ fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
     server.stop();
 }
 
+/// php-src gives `cli` other standard streams and another OPcache switch.
+#[test]
+fn serve_runs_php_as_the_embed_sapi() {
+    let fixture = Fixture::new();
+    fs::write(fixture.app.join("public/index.php"), "<?php echo PHP_SAPI;")
+        .expect("write index.php");
+
+    let server = Server::start(&fixture);
+    assert_eq!(server.get("/"), (200, b"embed".to_vec()));
+    server.stop();
+}
+
 /// PHP reads `extension` and `zend_extension` as it starts and registers neither
 /// as a setting.
 #[test]
