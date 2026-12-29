@@ -193,14 +193,28 @@ fn lint_each(
     ))
 }
 
-/// php's exit status when nobody reads what it prints as script output.
-const UNREAD: u8 = 255;
+/// php's exit status when nobody reads a text it prints before it runs a script.
+/// On Linux it keeps the status it had.
+const UNREAD: Option<u8> = if cfg!(target_os = "macos") {
+    Some(255)
+} else {
+    None
+};
 
 /// Writes `text` to stdout.
 fn show(text: impl Display) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     write!(stdout, "{text}")?;
     stdout.flush()
+}
+
+/// Prints why php refuses its options.
+fn refuse_options(message: impl Display) -> ExitCode {
+    let status = match show(format_args!("{message}\n")) {
+        Ok(()) => 1,
+        Err(_) => UNREAD.unwrap_or(1),
+    };
+    ExitCode::from(status)
 }
 
 /// Writes `line` to stderr. php goes on when nobody reads it.
@@ -270,10 +284,7 @@ pub(super) fn execute_arguments(
             let _ = show(command::usage(&program));
             return Ok(ExitCode::from(1));
         }
-        Err(CommandParseError::Parameter(message)) => {
-            let shown = show(format_args!("{message}\n"));
-            return Ok(ExitCode::from(shown.map_or(UNREAD, |()| 1)));
-        }
+        Err(CommandParseError::Parameter(message)) => return Ok(refuse_options(message)),
         Err(error) => return Err(error.into()),
     };
     if command.action == CommandAction::Help {
@@ -355,11 +366,14 @@ pub(super) fn execute_arguments(
     // announces the shell before it opens any script.
     if interactive {
         if !Engine::has_interactive_shell() {
-            let _ = show("Interactive shell (-a) requires the readline extension.\n");
-            return Ok(ExitCode::from(1));
+            return Ok(refuse_options(
+                "Interactive shell (-a) requires the readline extension.",
+            ));
         }
-        if show("Interactive shell\n\n").is_err() {
-            return Ok(ExitCode::from(UNREAD));
+        if show("Interactive shell\n\n").is_err()
+            && let Some(status) = UNREAD
+        {
+            return Ok(ExitCode::from(status));
         }
     }
     if let Some(path) = &checked_script
