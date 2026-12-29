@@ -307,8 +307,8 @@ mod terminal {
 
     const LIMIT: Duration = Duration::from_secs(30);
 
-    /// A shell that runs `ripht composer` in a terminal of its own. What is left of them is
-    /// killed when the test ends.
+    /// A shell that runs `ripht composer` in a terminal of its own. The end of the test kills
+    /// what is left.
     struct Shell {
         child: Child,
         window: Option<File>,
