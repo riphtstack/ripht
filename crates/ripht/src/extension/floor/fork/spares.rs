@@ -43,7 +43,7 @@ struct State {
     ready: VecDeque<Child>,
     refilling: bool,
     starting: Option<u32>,
-    /// The last child failed to start, so a task doesn't wait for the next.
+    /// The last child failed to start, so a task does not wait for the next.
     failing: bool,
     stopped: bool,
 }
@@ -147,7 +147,7 @@ fn log(line: &str) {
 
 fn not_started(reason: &str) -> String {
     format!(
-        "a ready PHP child did not start: {reason}. Ripht tries again after a pause, and starts a new child for each ripht_process_run() meanwhile"
+        "a ready PHP child failed to start: {reason}. Ripht will retry after a pause and start a new child for each ripht_process_run() meanwhile."
     )
 }
 
@@ -169,8 +169,9 @@ fn refill(
             Step::Done => return,
             Step::Started if failures == 0 => {}
             Step::Started => {
+                let plural = if failures == 1 { "" } else { "s" };
                 log(&format!(
-                    "a ready PHP child started after {failures} failed"
+                    "a ready PHP child started after {failures} failure{plural}"
                 ));
                 failures = 0;
                 pause = FIRST_PAUSE;
@@ -254,15 +255,12 @@ impl NotReady {
         let ended = discard(pid);
 
         match self {
-            Self::Late => format!(
-                "it was not ready within {} seconds",
-                PREAMBLE_TIMEOUT.as_secs()
-            ),
-            Self::Wrote => "its bootstrap file wrote to RIPHT_CHILD_HANDLE".to_owned(),
+            Self::Late => format!("not ready within {} seconds", PREAMBLE_TIMEOUT.as_secs()),
+            Self::Wrote => "bootstrap file wrote to RIPHT_CHILD_HANDLE".to_owned(),
             Self::Ending => match ended {
-                Some(Exit::Exited(status)) => format!("it exited with status {status}"),
-                Some(Exit::Signaled(signal)) => format!("signal {signal} ended it"),
-                Some(Exit::TimedOut | Exit::Unobserved) | None => "it ended".to_owned(),
+                Some(Exit::Exited(status)) => format!("exited with status {status}"),
+                Some(Exit::Signaled(signal)) => format!("killed by signal {signal}"),
+                Some(Exit::TimedOut | Exit::Unobserved) | None => "exited unexpectedly".to_owned(),
             },
         }
     }
@@ -358,7 +356,7 @@ mod tests {
             [
                 not_started("no processes left"),
                 not_started("no memory left"),
-                "a ready PHP child started after 3 failed".to_owned(),
+                "a ready PHP child started after 3 failures".to_owned(),
             ]
         );
         let child = pool.take(None).expect("the ready child");

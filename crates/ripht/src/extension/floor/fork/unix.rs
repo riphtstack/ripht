@@ -474,7 +474,7 @@ pub(super) fn inherited_socket(named: Option<&OsStr>) -> Result<OwnedFd, ChildBo
     }
 
     // SAFETY: `raw` is an open socket (checked above) and is the one descriptor the
-    // parent passed this process; nothing else in this freshly exec'd process has
+    // parent passed this process; nothing else in this new process has
     // claimed it, so this is its only owner.
     let socket = unsafe { OwnedFd::from_raw_fd(raw) };
     set_cloexec(&socket).map_err(ChildBootError::Descriptor)?;

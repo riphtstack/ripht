@@ -13,5 +13,5 @@ final class Entry
     }
 }
 
-// The return value of an autoload file isn't used.
+// The return value of an autoload file is not used.
 return false;

@@ -136,7 +136,7 @@ const FLAG_CLI_FUNCTIONS: u8 = 4;
 /// Flag bit: the host leaves `fastcgi_finish_request()` out.
 const FLAG_NO_FASTCGI_FINISH_REQUEST: u8 = 8;
 
-/// Flag bit: the host starts PHP even if it can't read an INI entry.
+/// Flag bit: the host starts PHP even if it cannot read an INI entry.
 const FLAG_IGNORE_INI_ERRORS: u8 = 16;
 
 /// Every flag bit this build defines.
@@ -267,7 +267,7 @@ impl ChildRefusal {
         }
     }
 
-    /// What the program's author can do about it, where the reason doesn't say.
+    /// What the program's author can do about it, where the reason does not say.
     pub(crate) fn message(&self) -> Option<&'static str> {
         match self {
             Self::BootUnavailable => Some(
@@ -513,7 +513,7 @@ fn launch(
 /// A child is a new process, so nothing of the parent's engine reaches it unless it
 /// is sent. Inherited: every entry of `SapiConfig::ini_entries` and
 /// `SapiConfig::ini_defaults` (the defaults and the host's, in order); the three settings that choose which `php.ini` files load
-/// (`ignore_php_ini`, `ignore_cwd_ini`, `ini_path`); whether an entry PHP can't read
+/// (`ignore_php_ini`, `ignore_cwd_ini`, `ini_path`); whether an entry PHP cannot read
 /// stops it (`ignore_ini_errors`); and the three identity strings
 /// `executable_location` (`PHP_BINARY`), `pretty_name` (`phpinfo()`'s Server API) and
 /// `server_software` (`SERVER_SOFTWARE`); and which compatibility functions it
@@ -1008,10 +1008,7 @@ pub(crate) fn run_child(
     let status = match booted {
         Ok(status) => status,
         Err(error) => {
-            let _ = writeln!(
-                io::stderr(),
-                "ripht: the PHP child refused to boot: {error}"
-            );
+            let _ = writeln!(io::stderr(), "ripht: PHP child refused to boot: {error}");
 
             BOOT_REFUSED
         }
@@ -1108,10 +1105,7 @@ fn run_boot_php(program: &Program, handle: u64, spare: bool) -> i32 {
         if let Err(error) = written {
             stdout = None;
             if error.kind() != io::ErrorKind::BrokenPipe {
-                let _ = writeln!(
-                    io::stderr(),
-                    "ripht: the rest of a PHP child's output is lost: {error}"
-                );
+                let _ = writeln!(io::stderr(), "ripht: PHP child output truncated: {error}");
             }
         }
     });
@@ -1119,10 +1113,7 @@ fn run_boot_php(program: &Program, handle: u64, spare: bool) -> i32 {
     match executed {
         Ok(result) => i32::from(crate::command::exit_code(&result)),
         Err(error) => {
-            let _ = writeln!(
-                io::stderr(),
-                "ripht: the PHP child could not run PHP: {error}"
-            );
+            let _ = writeln!(io::stderr(), "ripht: PHP child failed to execute: {error}");
 
             EXECUTION_FAILED
         }
@@ -1161,7 +1152,7 @@ fn boot_code(program: &Program, spare: bool) -> Vec<u8> {
     push_refusal(
         &mut code,
         entry,
-        &format!("its autoload file {autoload} does not exist"),
+        &format!("autoload file {autoload} does not exist"),
     );
     code.extend_from_slice(b"include_once ");
     push_php_literal(&mut code, &program.autoload);
@@ -1181,14 +1172,12 @@ fn boot_code(program: &Program, spare: bool) -> Vec<u8> {
     push_refusal(
         &mut code,
         entry,
-        &format!("class {class} is not found; the autoload file is {autoload}"),
+        &format!("class {class} not found (autoload file: {autoload})"),
     );
     push_refusal(
         &mut code,
         entry,
-        &format!(
-            "class {class} has no public static method {method}; the autoload file is {autoload}"
-        ),
+        &format!("class {class} has no public static method {method} (autoload file: {autoload})"),
     );
     code.extend_from_slice(b"} ");
     if spare {
@@ -1203,7 +1192,7 @@ fn boot_code(program: &Program, spare: bool) -> Vec<u8> {
     code
 }
 
-/// A PHP block that writes why `entry` can't run to stderr and exits
+/// A PHP block that writes why `entry` cannot run to stderr and exits
 /// [`BOOT_REFUSED`].
 fn push_refusal(code: &mut Vec<u8>, entry: &str, missing: &str) {
     code.extend_from_slice(b"{ file_put_contents('php://stderr', ");

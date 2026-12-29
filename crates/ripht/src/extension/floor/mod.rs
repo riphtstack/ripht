@@ -185,7 +185,7 @@ impl Floor {
 
     /// The serve worker's after-request hook. It ends the request's PHP children and
     /// closes the handles the request opened, those a PHP fatal error abandoned
-    /// included, so the next request can't name them. Then it starts new ready
+    /// included, so the next request cannot name them. Then it starts new ready
     /// children for the ones the request used.
     #[cfg(feature = "serve")]
     pub(crate) fn request_reset(&self) -> impl Fn() + Send + Sync + 'static {

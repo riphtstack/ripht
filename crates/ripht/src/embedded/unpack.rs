@@ -175,7 +175,7 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Embedded`](crate::Error::Embedded) when the files can't
+    /// Returns [`Error::Embedded`](crate::Error::Embedded) when the files cannot
     /// be unpacked, and when `composer.json` or the entrypoint is gone from the
     /// files unpacked earlier or they fail [`EmbeddedApp::verify_on_start`].
     pub fn embedded(app: EmbeddedApp) -> crate::Result<Self> {

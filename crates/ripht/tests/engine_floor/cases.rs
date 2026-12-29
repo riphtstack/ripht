@@ -1381,18 +1381,18 @@ fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResul
     })
 }
 
-/// A child that can't call its entry ends with the boot-refused status before the
+/// A child that cannot call its entry ends with the boot-refused status before the
 /// bootstrap or the entry runs, and its stderr names the entry, the autoload file
 /// and what is missing.
 fn a_child_without_its_entry_says_what_is_missing(_process: EngineProcess) -> CaseResult {
     const NO_METHOD: &str =
-        "class TestChild\\Entry has no public static method main; the autoload file is FILE";
+        "class TestChild\\Entry has no public static method main (autoload file: FILE)";
 
     for (autoload, missing) in [
-        ("missing.php", "its autoload file FILE does not exist"),
+        ("missing.php", "autoload file FILE does not exist"),
         (
             "no_class.php",
-            "class TestChild\\Entry is not found; the autoload file is FILE",
+            "class TestChild\\Entry not found (autoload file: FILE)",
         ),
         ("no_method.php", NO_METHOD),
         ("interface.php", NO_METHOD),
@@ -1458,7 +1458,7 @@ fn a_child_exits_with_what_its_entry_returns(_process: EngineProcess) -> CaseRes
     Ok(())
 }
 
-/// A process that an `opcache.preload` script leaves running doesn't hold the child's
+/// A process that an `opcache.preload` script leaves running does not hold the child's
 /// socket, so the parent reads end-of-file once the child has ended.
 #[cfg(unix)]
 fn a_process_a_preload_script_starts_holds_no_socket(_process: EngineProcess) -> CaseResult {

@@ -308,7 +308,7 @@ impl PhpBuildServer {
     ///
     /// The worker program reads it with [`take_worker_child_entry`] and passes it
     /// to `EngineProcess::child_boot` (feature `native`).
-    /// A worker program that doesn't starts no children. When omitted, workers get
+    /// A worker program that does not pass it on starts no children. When omitted, workers get
     /// no entry, whatever `RIPHT_WORKER_CHILD_ENTRY` this process has.
     #[must_use]
     pub fn child_entry(mut self, entry: impl Into<String>) -> Self {
@@ -741,7 +741,7 @@ impl DevelopmentServer {
     ///
     /// The worker program reads it with [`take_worker_child_entry`] and passes it
     /// to `EngineProcess::child_boot` (feature `native`).
-    /// A worker program that doesn't starts no children.
+    /// A worker program that does not pass it on starts no children.
     #[must_use]
     pub fn child_entry(mut self, entry: impl Into<String>) -> Self {
         self.child_entry = Some(entry.into());
@@ -903,7 +903,7 @@ pub fn run_development_worker_in(
         let config = init
             .startup
             .sapi_config_from(base, &init.php_binary)?
-            // php -S starts even if PHP can't read an entry.
+            // php -S starts even if PHP cannot read an entry.
             .ignore_ini_errors(false)
             .pretty_name("Built-in HTTP server")
             .phpinfo_as_text(false)

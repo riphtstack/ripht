@@ -149,7 +149,7 @@ impl Task {
     }
 }
 
-/// How many tracked children still run. One that ended doesn't count, even
+/// How many tracked children still run. One that ended does not count, even
 /// before PHP reaps it.
 pub(super) fn active() -> usize {
     let table = table();

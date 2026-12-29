@@ -579,7 +579,7 @@ impl ChildBoot {
             Ok(entry) => entry.to_owned(),
             Err(problem) => {
                 return Err(invalid(&format!(
-                    "the entry `{}` can't run: {problem}. Name a public static method as Class::method or Namespace\\Class::method",
+                    "entry `{}` cannot run: {problem}. Pass a public static method as Class::method or Namespace\\Class::method",
                     self.entry
                 )));
             }
