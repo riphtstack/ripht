@@ -1898,16 +1898,16 @@ mod tests {
         wire
     }
 
-    fn crossed<T: Serialize + DeserializeOwned + FrameBytes>(frame: &T) -> serde_json::Value {
+    fn crossed<T: std::fmt::Debug + Serialize + DeserializeOwned + FrameBytes>(
+        frame: &T,
+    ) -> serde_json::Value {
         let decoded: T = read_frame(&mut written(frame).as_slice())
             .expect("read frame")
             .expect("frame");
-        let json = serde_json::to_value(&decoded).expect("encode the decoded frame");
 
-        assert_eq!(json, serde_json::to_value(frame).expect("encode frame"));
-        assert_eq!(decoded.bytes(), frame.bytes(), "{json}");
+        assert_eq!(format!("{decoded:?}"), format!("{frame:?}"));
 
-        json
+        serde_json::to_value(&decoded).expect("encode the decoded frame")
     }
 
     #[test]
@@ -1989,13 +1989,20 @@ mod tests {
                 request_id,
                 identity,
                 report: WorkerExecutionReport {
-                    abort_reason: Some(WorkerAbortReason::DeadlineExceeded),
+                    status_code: 503,
+                    exit_status: 17,
+                    succeeded: true,
+                    finalized_early: true,
+                    aborted: true,
+                    client_closed: true,
+                    timed_out: true,
                     post_finish_duration_ns: Some(42),
+                    abort_reason: Some(WorkerAbortReason::DeadlineExceeded),
                     messages: vec![WorkerExecutionMessage {
                         level: WorkerMessageLevel::Warning,
                         message: "deadline reached".to_string(),
                     }],
-                    ..WorkerExecutionReport::success(503)
+                    messages_left_out: 2,
                 },
             },
             WorkerResponseFrame::ChildrenReady { identity, count: 3 },
