@@ -315,9 +315,7 @@ fn stream_file<W: Write>(
 
     let mut file = parents
         .of(&entry.path)
-        .and_then(|(parent, name)| {
-            crate::windows_file::retry_while_held(|| parent.open_with(name, &options))
-        })
+        .and_then(|(parent, name)| crate::windows_file::open_file(parent, name, &options))
         .map_err(|source| TreeIdentityError::io("open", &entry.path, source))?;
     let metadata = file
         .metadata()

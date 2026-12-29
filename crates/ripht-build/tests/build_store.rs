@@ -90,6 +90,17 @@ fn id(text: &str) -> BuildId {
     BuildId::parse(text.to_owned()).unwrap()
 }
 
+/// What the listing says about build `id`.
+fn entry(store: &Store, id: &BuildId, verification: BuildVerificationMode) -> BuildEntry {
+    store
+        .list(verification)
+        .unwrap()
+        .builds
+        .into_iter()
+        .find(|entry| &entry.id == id)
+        .unwrap()
+}
+
 fn install_current(store: &Store, source: &Path) -> BuildId {
     store
         .install_and_activate(source, BuildActivationMode::ReplaceCurrent)
@@ -267,7 +278,8 @@ fn replacing_a_name_moves_it_and_the_default_that_selected_it() {
     ));
     let staged_names = store.root().join(".names.toml.tmp");
     fs::create_dir(&staged_names).unwrap();
-    assert!(store.replace_name(&stable, &older, &newer).is_err());
+    let error = store.replace_name(&stable, &older, &newer).unwrap_err();
+    assert!(error.to_string().contains(".names.toml.tmp"), "{error}");
     assert_eq!(store.named_builds().unwrap().get(&stable), Some(&older));
     assert_eq!(
         store.default_build().unwrap(),
@@ -338,26 +350,12 @@ fn removing_a_name_and_collecting_respect_live_leases_and_the_default() {
 }
 
 #[test]
-fn naming_selection_and_collection_use_the_publication_lock() {
-    let fixture = TestDirectory::new("named-build-publication-lock");
+fn selecting_the_default_again_leaves_its_record_alone() {
+    let fixture = TestDirectory::new("selected-again");
     let store = store(&fixture.path().join("builds"));
     let id = install_unselected(&store, &source(&fixture, "stable"));
     let name = BuildName::parse("stable").unwrap();
-    let lock = File::open(store.root().join(".publication.lock")).unwrap();
-    lock.try_lock().unwrap();
 
-    let busy = |error| {
-        matches!(
-            error,
-            StoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. })
-        )
-    };
-    assert!(busy(store.name_build(&name, &id).unwrap_err()));
-    assert!(busy(store.select_named(&name, &id).unwrap_err()));
-    assert!(busy(store.remove_name(&name).unwrap_err()));
-    assert!(busy(store.clean(BuildCleanMode::default()).unwrap_err()));
-
-    drop(lock);
     store.name_build(&name, &id).unwrap();
     store.select_named(&name, &id).unwrap();
     let selection_file = store.root().join("selection.toml");
@@ -375,7 +373,8 @@ fn a_damaged_name_registry_prevents_collection() {
 
     let result = store.clean(BuildCleanMode::default());
 
-    assert!(result.is_err());
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("names.toml"), "{error}");
     assert!(
         store
             .root()
@@ -529,19 +528,6 @@ fn hold_publication_lock(root: &Path) -> File {
     lock
 }
 
-fn retry_busy<T>(mut operation: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
-    for _ in 0..5000 {
-        match operation() {
-            Err(BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. })) => {
-                thread::sleep(Duration::from_millis(1))
-            }
-            other => return other,
-        }
-    }
-
-    panic!("the publisher lock stayed busy");
-}
-
 #[test]
 fn the_store_computes_the_canonical_digest_and_uses_it_as_the_generation_id() {
     let scratch = TestDirectory::new("digest");
@@ -570,6 +556,45 @@ fn the_store_computes_the_canonical_digest_and_uses_it_as_the_generation_id() {
         0o555
     );
     assert_eq!(fs::read_to_string(executable).unwrap(), "worker-one");
+}
+
+#[test]
+fn installing_a_build_again_makes_its_writable_directory_read_only() {
+    let scratch = TestDirectory::new("writable");
+    let store = store(&scratch.path().join("store"));
+    let build = source(&scratch, "cedar");
+    let id = install_unselected(&store, &build);
+    let state = || {
+        store
+            .list(BuildVerificationMode::Full)
+            .unwrap()
+            .builds
+            .remove(0)
+            .state
+    };
+    make_tree_writable(&store.build_path(&id)).unwrap();
+    assert_eq!(state(), BuildState::Publishing);
+
+    let outcome = store.install(&build).unwrap();
+
+    assert_eq!(outcome.disposition, BuildPublicationDisposition::Reused);
+    assert_eq!(state(), BuildState::Ready);
+}
+
+#[test]
+fn a_writable_directory_with_other_content_is_not_reused() {
+    let scratch = TestDirectory::new("writable-tampered");
+    let store = store(&scratch.path().join("store"));
+    let build = source(&scratch, "cedar");
+    let path = store.build_path(&install_unselected(&store, &build));
+    make_tree_writable(&path).unwrap();
+    fs::write(path.join("prefix/lib/libphp.a"), "tampered").unwrap();
+
+    assert!(matches!(
+        store.install(&build).unwrap_err(),
+        BuildStoreError::Storage(BuildPublicationStoreError::UnsafePath { path: refused, reason })
+            if refused.ends_with(path.file_name().unwrap()) && reason.contains("content")
+    ));
 }
 
 #[test]
@@ -649,14 +674,77 @@ fn install_without_activation_leaves_current_alone_until_select() {
     );
 }
 
+/// A lookup in another process refuses a build whose files change while it reads.
 #[test]
-fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
+fn activating_a_finished_build_changes_none_of_its_files() {
+    let scratch = TestDirectory::new("activate-finished");
+    let store = store(&scratch.path().join("store"));
+    let installed = install_unselected(&store, &source(&scratch, "cedar"));
+    let build = store.build_path(&installed);
+    let changed = || {
+        ["", "worker", "prefix", "prefix/lib", "prefix/lib/libphp.a"].map(|path| {
+            let metadata = fs::symlink_metadata(build.join(path)).unwrap();
+
+            (path, metadata.ctime(), metadata.ctime_nsec())
+        })
+    };
+    let finished = changed();
+
+    store.select(&selector(&installed)).unwrap();
+
+    assert_eq!(changed(), finished);
+}
+
+#[test]
+fn a_stray_file_that_appears_during_an_activation_is_ignored() {
+    let scratch = TestDirectory::new("stray-during-activation");
+    let root = scratch.path().join("store");
+    let current = install_current(&store(&root), &source(&scratch, "cedar"));
+    let store = BuildStore::open(&root, |path: &Path| {
+        if path.ends_with(current.as_str()) {
+            fs::write(root.join("generations/.DS_Store"), "stray")?;
+        }
+        ensure_valid_build(path)
+    })
+    .unwrap();
+
+    let replaced = store
+        .install_and_activate(
+            &source(&scratch, "pine"),
+            BuildActivationMode::ReplaceCurrent,
+        )
+        .unwrap();
+
+    assert_eq!(replaced.previous.as_ref(), Some(&current));
+}
+
+#[test]
+fn a_names_file_that_links_to_another_file_in_the_store_is_refused() {
+    let scratch = TestDirectory::new("linked-names");
+    let root = scratch.path().join("store");
+    let store = store(&root);
+    store
+        .install_named(
+            &source(&scratch, "cedar"),
+            &BuildName::parse("custom-cedar").unwrap(),
+        )
+        .unwrap();
+    fs::rename(root.join("names.toml"), root.join("other.toml")).unwrap();
+    std::os::unix::fs::symlink("other.toml", root.join("names.toml")).unwrap();
+
+    let error = store.named_builds().unwrap_err();
+
+    assert_eq!(error.code(), "store_failed");
+}
+
+#[test]
+fn listing_and_leasing_work_while_a_publisher_holds_the_lock() {
     let scratch = TestDirectory::new("read-while-locked");
     let root = scratch.path().join("store");
     let store = store(&root);
     let current = install_current(&store, &source(&scratch, "held"));
     let other = install_unselected(&store, &source(&scratch, "other"));
-    let lock = hold_publication_lock(&root);
+    let _lock = hold_publication_lock(&root);
 
     let listing = store.list(BuildVerificationMode::Full).unwrap();
 
@@ -669,34 +757,11 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
     );
     assert_eq!(listing.current, CurrentBuild::Selected(current.clone()));
 
-    let shown = store
-        .show(&selector(&other), BuildVerificationMode::Structural)
-        .unwrap();
-
-    assert_eq!(shown.id, other);
-    assert!(!shown.selected);
     assert_eq!(store.lease_current().unwrap().build_id(), &current);
 
     let dry_run = store.clean(BuildCleanMode::DryRun).unwrap();
 
     assert_eq!(dry_run.removed, [other]);
-
-    for error in [
-        store.install(&source(&scratch, "blocked")).unwrap_err(),
-        store.select(&selector(&current)).unwrap_err(),
-        store.clean(BuildCleanMode::default()).unwrap_err(),
-    ] {
-        assert!(
-            matches!(
-                error,
-                BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. })
-            ),
-            "{error:?}"
-        );
-    }
-
-    drop(lock);
-    store.select(&selector(&current)).unwrap();
 }
 
 #[test]
@@ -710,19 +775,14 @@ fn reading_never_creates_recovers_or_deletes_anything() {
     assert_eq!(listing.current, CurrentBuild::Absent);
     assert!(!root.exists());
     assert!(matches!(
-        store
-            .show(
-                &BuildSelector::parse("a".repeat(12)).unwrap(),
-                BuildVerificationMode::Structural,
-            )
-            .unwrap_err(),
-        BuildStoreError::NotFound { .. }
-    ));
-    assert!(matches!(
         store.select(&BuildSelector::parse("a".repeat(12)).unwrap()),
         Err(BuildStoreError::NotFound { .. })
     ));
-    assert!(store.lease_current().is_err());
+    let error = store.lease_current().unwrap_err();
+    assert!(
+        error.to_string().contains("no current generation"),
+        "{error}"
+    );
     assert!(
         store
             .clean(BuildCleanMode::default())
@@ -771,14 +831,14 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
         fabricate(&root, name, label);
     }
 
-    let show = |text: &str| {
-        store.show(
-            &BuildSelector::parse(text).unwrap(),
-            BuildVerificationMode::Structural,
-        )
+    // The fabricated names are not digests, so the refusal names the build that was found.
+    let find = |text: &str| match store.select(&BuildSelector::parse(text).unwrap()) {
+        Err(BuildStoreError::IdentityMismatch { build_id, .. }) => Ok(build_id),
+        Err(error) => Err(error),
+        Ok(outcome) => panic!("{outcome:?}"),
     };
 
-    let ambiguous = show("aaaaaaaaaaaa").unwrap_err();
+    let ambiguous = find("aaaaaaaaaaaa").unwrap_err();
 
     assert_eq!(
         ambiguous.to_string(),
@@ -796,11 +856,11 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
         other => panic!("{other:?}"),
     }
 
-    assert_eq!(show("aaaaaaaaaaaa0").unwrap().id.as_str(), first);
-    assert_eq!(show("bbbbbbbbbbbb").unwrap().id.as_str(), third);
-    assert_eq!(show(&second).unwrap().id.as_str(), second);
+    assert_eq!(find("aaaaaaaaaaaa0").unwrap().as_str(), first);
+    assert_eq!(find("bbbbbbbbbbbb").unwrap().as_str(), third);
+    assert_eq!(find(&second).unwrap().as_str(), second);
     assert!(matches!(
-        show("cccccccccccc").unwrap_err(),
+        find("cccccccccccc").unwrap_err(),
         BuildStoreError::NotFound { .. }
     ));
 }
@@ -823,7 +883,6 @@ fn malformed_selectors_are_typed_errors() {
         BuildSelector::parse("ghijklmnopqr").unwrap_err(),
         BuildSelectorError::NotLowercaseHex { .. }
     ));
-    assert_eq!(BuildSelector::MINIMUM_LENGTH, 12);
     assert!(BuildSelector::parse("a".repeat(12)).is_ok());
     assert!(BuildSelector::parse("a".repeat(64)).is_ok());
 }
@@ -896,10 +955,7 @@ fn a_non_activating_transaction_publishes_without_touching_current() {
     );
     assert!(listing_ids(&store).contains(&interrupted.as_str().to_owned()));
     assert_eq!(
-        store
-            .show(&selector(&interrupted), BuildVerificationMode::Full)
-            .unwrap()
-            .verification,
+        entry(&store, &interrupted, BuildVerificationMode::Full).verification,
         Some(BuildVerification::Verified)
     );
 }
@@ -942,11 +998,13 @@ fn a_non_activating_transaction_that_declares_a_switch_is_retained() {
 
 #[test]
 fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
-    // The writer creates `transactions/.txn-*`, then `intent.json`, then writes
-    // it. A kill between those steps leaves an empty directory or an empty file.
-    for (label, intent) in [
+    // The writer creates `transactions/.txn-*`, writes `.intent.json.tmp` and
+    // renames it to `intent.json`. A kill or a power loss before the rename
+    // leaves an empty directory or a temporary file with any part of the text.
+    for (label, staged_intent) in [
         ("empty-directory", None),
-        ("empty-intent", Some(Vec::new())),
+        ("empty-staged-intent", Some("")),
+        ("torn-staged-intent", Some("{\"schema_ver")),
     ] {
         let scratch = TestDirectory::new(label);
         let root = scratch.path().join("store");
@@ -957,8 +1015,8 @@ fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
 
             fs::create_dir(&transaction).unwrap();
 
-            if let Some(bytes) = &intent {
-                fs::write(transaction.join("intent.json"), bytes).unwrap();
+            if let Some(text) = staged_intent {
+                fs::write(transaction.join(".intent.json.tmp"), text).unwrap();
             }
 
             transaction
@@ -1009,10 +1067,69 @@ fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
 }
 
 #[test]
+fn an_entry_the_store_did_not_create_is_skipped_and_named() {
+    let scratch = TestDirectory::new("strays");
+    let root = scratch.path().join("store");
+    let store = store(&root);
+    let current = install_current(&store, &source(&scratch, "current"));
+    let mut strays = Vec::new();
+    for (directory, prefix) in [
+        ("generations", ".retired-"),
+        ("staging", ".stage-"),
+        ("transactions", ".txn-"),
+    ] {
+        let path = root.join(directory);
+        let file = format!("{prefix}file");
+        let link = format!("{prefix}link");
+        fs::write(path.join(".DS_Store"), b"finder").unwrap();
+        fs::write(path.join(&file), b"file").unwrap();
+        fs::create_dir(path.join("notes")).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), path.join(&link)).unwrap();
+        strays
+            .extend([".DS_Store", &file, &link, "notes"].map(|name| format!("{directory}/{name}")));
+    }
+
+    install_unselected(&store, &source(&scratch, "second"));
+    store.select(&selector(&current)).unwrap();
+    store.clean(BuildCleanMode::default()).unwrap();
+
+    let listing = store.list(BuildVerificationMode::Structural).unwrap();
+    assert_eq!(listing.unrecognized, strays);
+    assert_eq!(listing.pending_transactions, 0);
+    for stray in strays {
+        assert!(root.join(&stray).symlink_metadata().is_ok(), "{stray}");
+    }
+}
+
+#[test]
+fn collection_keeps_a_generation_name_that_is_not_a_directory_and_says_what_it_is() {
+    let scratch = TestDirectory::new("not-a-directory");
+    let store = store(&scratch.path().join("store"));
+    install_current(&store, &source(&scratch, "current"));
+    let file = id(&"1".repeat(64));
+    let link = id(&"2".repeat(64));
+    fs::write(store.build_path(&file), b"file").unwrap();
+    std::os::unix::fs::symlink(scratch.path(), store.build_path(&link)).unwrap();
+
+    let kept = store.clean(BuildCleanMode::default()).unwrap().kept;
+
+    for (build, reason) in [
+        (file, "is not a directory"),
+        (link, "is a symbolic link, not a directory"),
+    ] {
+        assert!(
+            kept.iter()
+                .any(|kept| kept.build_id == build && kept.reason.reason() == Some(reason)),
+            "{kept:?}"
+        );
+    }
+}
+
+#[test]
 fn a_transaction_with_a_torn_intent_or_extra_content_is_still_retained() {
     for (label, intent, extra) in [
         ("torn-intent", Some(&b"{\"schema_ver"[..]), None),
-        ("one-byte-intent", Some(&b"{"[..]), None),
+        ("empty-intent", Some(&b""[..]), None),
         ("empty-intent-with-stage", Some(&b""[..]), Some("stage")),
         ("stage-without-intent", None, Some("stage")),
     ] {
@@ -1119,18 +1236,12 @@ fn a_tampered_generation_is_reported_and_refused() {
         "swapped bytes",
     );
 
-    let cheap = store
-        .show(&selector(&bad), BuildVerificationMode::Structural)
-        .unwrap();
+    let cheap = entry(&store, &bad, BuildVerificationMode::Structural);
 
     assert_eq!(cheap.state, BuildState::Ready);
     assert_eq!(cheap.verification, None);
 
-    match store
-        .show(&selector(&bad), BuildVerificationMode::Full)
-        .unwrap()
-        .verification
-    {
+    match entry(&store, &bad, BuildVerificationMode::Full).verification {
         Some(BuildVerification::IdentityMismatch { actual }) => {
             assert_eq!(
                 actual.as_str(),
@@ -1161,12 +1272,8 @@ fn a_generation_whose_name_is_not_its_digest_is_never_selectable() {
 
     fabricate(&root, &foreign, "foreign");
 
-    let shown = store
-        .show(&selector(&id(&foreign)), BuildVerificationMode::Full)
-        .unwrap();
-
     assert!(matches!(
-        shown.verification,
+        entry(&store, &id(&foreign), BuildVerificationMode::Full).verification,
         Some(BuildVerification::IdentityMismatch { .. })
     ));
     assert!(matches!(
@@ -1188,11 +1295,7 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
     fs::write(path.join("prefix/other"), b"no archive").unwrap();
     make_tree_read_only(&path).unwrap();
 
-    match store
-        .show(&selector(&id(&name)), BuildVerificationMode::Full)
-        .unwrap()
-        .verification
-    {
+    match entry(&store, &id(&name), BuildVerificationMode::Full).verification {
         Some(BuildVerification::Invalid { reason }) => {
             assert!(reason.contains("libphp.a"), "{reason}");
         }
@@ -1216,6 +1319,26 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
         BuildStoreError::Validation { .. }
     ));
     assert!(listing_ids(&store).iter().all(|listed| listed == &name));
+}
+
+#[test]
+fn a_generation_whose_name_already_exists_is_never_overwritten() {
+    let scratch = TestDirectory::new("no-replace");
+    let source = source(&scratch, "spruce");
+    let probe = store(&scratch.path().join("probe"));
+    let id = probe.install(&source).unwrap().build_id;
+    let store = store(&scratch.path().join("builds"));
+    let occupied = store.build_path(&id);
+    fs::create_dir_all(&occupied).unwrap();
+    fs::write(occupied.join("squatter.txt"), "squatter").unwrap();
+
+    let error = store.install(&source).unwrap_err();
+
+    assert_eq!(error.code(), "store_failed", "{error}");
+    let message = error.to_string();
+    assert!(message.contains(occupied.to_str().unwrap()), "{message}");
+    assert!(message.contains("libphp.a"), "{message}");
+    assert_eq!(directory_names(&occupied), ["squatter.txt"]);
 }
 
 #[test]
@@ -1293,7 +1416,7 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
         Some(BuildState::Damaged { .. })
     ));
     assert_eq!(state_of(&ready), Some(BuildState::Ready));
-    assert_eq!(listing.unrecognized, ["not-an-id"]);
+    assert_eq!(listing.unrecognized, ["generations/not-an-id"]);
     assert_eq!(listing.builds.len(), 3);
 
     for name in [&publishing, &damaged] {
@@ -1304,16 +1427,6 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
             "{error:?}"
         );
     }
-
-    assert!(matches!(
-        store
-            .show(
-                &BuildSelector::parse("ffff".repeat(3)).unwrap(),
-                BuildVerificationMode::Structural
-            )
-            .unwrap_err(),
-        BuildStoreError::NotFound { .. }
-    ));
 }
 
 #[test]
@@ -1641,6 +1754,74 @@ fn store_with_one_stale_build(label: &str) -> (TestDirectory, PathBuf, Store, Bu
 }
 
 #[test]
+fn collection_removes_the_php_link_with_its_build() {
+    let (scratch, root, store, stale, current) = store_with_one_stale_build("php-links");
+    let leased = install_unselected(&store, &source(&scratch, "leased"));
+    let lease = store.lease_build_worker(&leased).unwrap();
+    let link = |id: &BuildId| store.lease_build_worker(id).unwrap().php_entry().unwrap();
+    let links = [&stale, &current, &leased].map(link);
+    fs::write(root.join("php").join(stale.as_str()).join(".DS_Store"), "").unwrap();
+    let stray = "0".repeat(64);
+    fs::write(root.join("php").join(&stray), "kept").unwrap();
+
+    store.clean(BuildCleanMode::DryRun).unwrap();
+    assert!(links.iter().all(|link| link.exists()));
+
+    store.clean(BuildCleanMode::default()).unwrap();
+    let mut kept = vec![current.as_str(), leased.as_str(), stray.as_str()];
+    kept.sort_unstable();
+    assert_eq!(directory_names(&root.join("php")), kept);
+    assert!(links[1].exists() && links[2].exists());
+    drop(lease);
+}
+
+#[test]
+fn collection_records_a_php_link_it_cannot_remove_and_goes_on() {
+    let (_scratch, root, store, stale, current) = store_with_one_stale_build("locked-php-link");
+    for id in [&stale, &current] {
+        store.lease_build_worker(id).unwrap().php_entry().unwrap();
+    }
+    let link = root.join("php").join(stale.as_str());
+    fs::set_permissions(&link, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let report = store.clean(BuildCleanMode::Apply).unwrap();
+    let again = store.clean(BuildCleanMode::Apply).unwrap();
+
+    assert_eq!(report.removed, std::slice::from_ref(&stale));
+    assert_eq!(report.leftovers.len(), 1);
+    assert_eq!(report.leftovers[0].name, format!("php/{stale}"));
+    assert!(matches!(
+        &report.leftovers[0].outcome,
+        CleanLeftoverOutcome::NotRemoved { reason } if reason.contains("Permission denied")
+    ));
+    assert_eq!(again.leftovers, report.leftovers);
+
+    fs::set_permissions(&link, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        store
+            .clean(BuildCleanMode::Apply)
+            .unwrap()
+            .leftovers
+            .is_empty()
+    );
+    assert_eq!(directory_names(&root.join("php")), [current.as_str()]);
+}
+
+#[test]
+fn a_php_directory_that_cannot_be_read_stops_a_collection_before_it_removes_builds() {
+    let (_scratch, root, store, stale, _) = store_with_one_stale_build("php-is-a-file");
+    fs::write(root.join("php"), "stray").unwrap();
+
+    let refused = store.clean(BuildCleanMode::Apply).unwrap_err();
+
+    assert!(
+        refused.to_string().contains("is not a directory"),
+        "{refused}"
+    );
+    assert!(store.build_path(&stale).is_dir());
+}
+
+#[test]
 fn an_interrupted_retirement_is_finished_by_the_next_collection() {
     for state in ["renamed", "thawed", "partly-deleted"] {
         let (scratch, root, store, stale, current) = store_with_one_stale_build(state);
@@ -1667,7 +1848,7 @@ fn an_interrupted_retirement_is_finished_by_the_next_collection() {
                 .is_empty()
         );
         assert!(matches!(
-            store.show(&selector(&stale), BuildVerificationMode::Structural),
+            store.select(&selector(&stale)),
             Err(BuildStoreError::NotFound { .. })
         ));
 
@@ -1744,10 +1925,7 @@ fn reinstalling_a_collected_generation_publishes_it_again() {
     assert_eq!(outcome.build_id, stale);
     assert_eq!(outcome.disposition, BuildPublicationDisposition::Published);
     assert_eq!(
-        store
-            .show(&selector(&stale), BuildVerificationMode::Full)
-            .unwrap()
-            .verification,
+        entry(&store, &stale, BuildVerificationMode::Full).verification,
         Some(BuildVerification::Verified)
     );
 }
@@ -1839,13 +2017,9 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
         scope.spawn(|| {
             for round in 0..20 {
                 let tree = if round % 2 == 0 { &second } else { &first };
-                let installed = retry_busy(|| {
-                    store.install_and_activate(tree, BuildActivationMode::ReplaceCurrent)
-                })
-                .unwrap()
-                .build_id;
+                let installed = install_current(&store, tree);
 
-                match retry_busy(|| store.select(&selector(&installed))) {
+                match store.select(&selector(&installed)) {
                     Ok(_)
                     | Err(BuildStoreError::NotFound { .. })
                     | Err(BuildStoreError::BuildMissing { .. }) => {}
@@ -1854,8 +2028,16 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
             }
         });
         scope.spawn(|| {
-            for _ in 0..30 {
-                match retry_busy(|| store.clean(BuildCleanMode::default())) {
+            let mut collections = 0;
+
+            while collections < 30 {
+                match store.clean(BuildCleanMode::default()) {
+                    Err(BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy {
+                        ..
+                    })) => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
                     Ok(report) => assert!(
                         report
                             .kept
@@ -1865,6 +2047,7 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
                     ),
                     Err(other) => panic!("gc: {other:?}"),
                 }
+                collections += 1;
             }
         });
         scope.spawn(|| {
@@ -1898,53 +2081,4 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
             .all(|name| !name.starts_with(".retired-"))
     );
     assert!(directory_names(&root.join("staging")).is_empty());
-}
-
-/// Two installers of the same content converge on one winner instead of a
-/// loser failing at once.
-///
-/// `hold_publication_lock` takes the store-wide lock before either installer starts,
-/// so both `install` calls are guaranteed to find it contended: the bounded
-/// backoff `install` retries with is what lets them wait it out instead of
-/// racing a lock that might already be free by the time they try it.
-#[test]
-fn two_installers_of_the_same_generation_both_succeed() {
-    let scratch = TestDirectory::new("install-race");
-    let root = scratch.path().join("store");
-    let store = store(&root);
-    let tree = source(&scratch, "race");
-    let held = hold_publication_lock(&root);
-
-    let outcomes = thread::scope(|scope| {
-        let first = scope.spawn(|| store.install(&tree));
-        let second = scope.spawn(|| store.install(&tree));
-
-        thread::sleep(Duration::from_millis(20));
-        drop(held);
-
-        [first.join().unwrap(), second.join().unwrap()]
-    });
-
-    let dispositions = outcomes.map(|outcome| {
-        outcome
-            .unwrap_or_else(|error| panic!("install: {error:?}"))
-            .disposition
-    });
-
-    assert_eq!(
-        dispositions
-            .iter()
-            .filter(|disposition| **disposition == BuildPublicationDisposition::Published)
-            .count(),
-        1,
-        "{dispositions:?}"
-    );
-    assert_eq!(
-        dispositions
-            .iter()
-            .filter(|disposition| **disposition == BuildPublicationDisposition::Reused)
-            .count(),
-        1,
-        "{dispositions:?}"
-    );
 }

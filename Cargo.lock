@@ -2058,7 +2058,8 @@ name = "ripht-php-ast"
 version = "0.4.0-beta.13"
 dependencies = [
  "blake3",
- "libc",
+ "cap-fs-ext",
+ "cap-std",
  "mago-allocator",
  "mago-database",
  "mago-span",

@@ -27,8 +27,8 @@ use cap_std::fs::Dir;
 /// the loser deletes its temporary stage and reuses the winner's directory.
 ///
 /// If a process is killed mid-extraction, only a `.stage-*` directory is left
-/// behind; the next extraction or [`Self::remove_orphaned_stages`] cleans up
-/// any stage whose lock is no longer held.
+/// behind; the next extraction cleans up any stage whose lock is no longer
+/// held.
 ///
 /// # Private root requirement
 ///
@@ -328,28 +328,6 @@ impl ApplicationCache {
         {
             let _ = (id, manifest);
 
-            Err(ApplicationBundleError::UnsupportedPlatform)
-        }
-    }
-
-    /// Removes the stages of extractors that no longer exist and returns how
-    /// many were removed.
-    ///
-    /// Every extraction does this on a best-effort basis. A stage whose lock is
-    /// held by a running extractor is never touched.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApplicationBundleError::Io`] when the cache root cannot be
-    /// read or a dead stage cannot be removed.
-    pub fn remove_orphaned_stages(&self) -> Result<u64, ApplicationBundleError> {
-        #[cfg(unix)]
-        {
-            super::stage::remove_orphans(&self.root)
-        }
-
-        #[cfg(not(unix))]
-        {
             Err(ApplicationBundleError::UnsupportedPlatform)
         }
     }

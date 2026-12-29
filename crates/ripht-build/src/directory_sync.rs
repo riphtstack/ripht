@@ -24,10 +24,12 @@ use cap_std::ambient_authority;
 use cap_std::fs::MetadataExt as _;
 #[cfg(unix)]
 use cap_std::fs::OpenOptionsExt as _;
-use cap_std::fs::{Dir, Metadata, OpenOptions};
+use cap_std::fs::{Dir, OpenOptions};
 #[cfg(unix)]
 use cap_std::fs::{DirBuilder, DirBuilderExt};
 use thiserror::Error;
+
+use crate::file_snapshot::{FileSnapshot, cap_snapshot, std_snapshot};
 
 const MAX_TREE_DEPTH: usize = 256;
 const MAX_TREE_ENTRIES: usize = 250_000;
@@ -44,19 +46,6 @@ pub(crate) enum DirectorySyncError {
         #[source]
         source: io::Error,
     },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Snapshot {
-    device: u64,
-    inode: u64,
-    length: u64,
-    links: u64,
-    mode: u32,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
 }
 
 /// A read-only descriptor of `directory` itself. Linux opens a cap-std
@@ -125,7 +114,7 @@ pub(crate) fn open_syncable_directory(path: &Path) -> io::Result<File> {
 
 #[cfg(not(windows))]
 pub(crate) fn sync_directory(directory: &Dir, path: &Path) -> Result<(), DirectorySyncError> {
-    let expected = snapshot(
+    let expected = cap_snapshot(
         &directory
             .dir_metadata()
             .map_err(|source| io_error("inspect opened directory", path, source))?,
@@ -145,7 +134,7 @@ pub(crate) fn sync_directory(directory: &Dir, path: &Path) -> Result<(), Directo
     let opened = syncable
         .metadata()
         .map_err(|source| io_error("inspect syncable directory", path, source))?;
-    if !opened.is_dir() || snapshot_std(&opened) != expected {
+    if !opened.is_dir() || std_snapshot(&opened) != expected {
         return Err(unsafe_entry(
             path,
             "directory changed while opening it for synchronization",
@@ -157,7 +146,7 @@ pub(crate) fn sync_directory(directory: &Dir, path: &Path) -> Result<(), Directo
     let synchronized = syncable
         .metadata()
         .map_err(|source| io_error("reinspect synchronized directory", path, source))?;
-    if !synchronized.is_dir() || snapshot_std(&synchronized) != expected {
+    if !synchronized.is_dir() || std_snapshot(&synchronized) != expected {
         return Err(unsafe_entry(path, "directory changed while synchronizing"));
     }
     verify_directory(&parent, name, path, expected)
@@ -211,7 +200,7 @@ fn walk_tree_with_limits(
 
     let directory = Dir::open_ambient_dir(path, ambient_authority())
         .map_err(|source| io_error("open directory", path, source))?;
-    let expected = snapshot(
+    let expected = cap_snapshot(
         &directory
             .dir_metadata()
             .map_err(|source| io_error("inspect opened directory", path, source))?,
@@ -224,8 +213,8 @@ fn walk_tree_with_limits(
         .map_err(|source| io_error("reinspect directory", path, source))?;
     if after.file_type().is_symlink()
         || !after.is_dir()
-        || snapshot_std(&before) != expected
-        || snapshot_std(&after) != expected
+        || std_snapshot(&before) != expected
+        || std_snapshot(&after) != expected
     {
         return Err(unsafe_entry(path, "root changed while opening"));
     }
@@ -251,7 +240,7 @@ fn walk_tree_with_limits(
 
     let current = fs::symlink_metadata(path)
         .map_err(|source| io_error("reinspect directory", path, source))?;
-    if current.file_type().is_symlink() || snapshot_std(&current) != expected {
+    if current.file_type().is_symlink() || std_snapshot(&current) != expected {
         return Err(unsafe_entry(path, "root changed while synchronizing"));
     }
     #[cfg(windows)]
@@ -310,7 +299,7 @@ fn walk_open_tree(
             let child = directory
                 .open_dir_nofollow(&name)
                 .map_err(|source| io_error("open directory", &child_path, source))?;
-            let expected = snapshot(
+            let expected = cap_snapshot(
                 &child
                     .dir_metadata()
                     .map_err(|source| io_error("inspect opened directory", &child_path, source))?,
@@ -326,7 +315,7 @@ fn walk_open_tree(
             )?;
             verify_directory(directory, &name, &child_path, expected)?;
         } else if before.is_file() && before.nlink() == 1 {
-            let expected = snapshot(&before);
+            let expected = cap_snapshot(&before);
             let mut options = OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No);
             #[cfg(unix)]
@@ -401,7 +390,7 @@ fn walk_open_tree(
             let child = directory
                 .open_dir_nofollow(&name)
                 .map_err(|source| io_error("open directory", &child_path, source))?;
-            let expected = snapshot(
+            let expected = cap_snapshot(
                 &child
                     .dir_metadata()
                     .map_err(|source| io_error("inspect opened directory", &child_path, source))?,
@@ -422,16 +411,15 @@ fn walk_open_tree(
             if require_read_only && !before.permissions().readonly() {
                 return Err(unsafe_entry(&child_path, "entry must be read-only"));
             }
-            let expected = snapshot(&before);
+            let expected = cap_snapshot(&before);
             let mut options = OpenOptions::new();
             options
                 .read(true)
                 .write(synchronize)
                 .follow(FollowSymlinks::No);
-            let file =
-                crate::windows_file::retry_while_held(|| directory.open_with(&name, &options))
-                    .map(cap_std::fs::File::into_std)
-                    .map_err(|source| io_error("open file", &child_path, source))?;
+            let file = crate::windows_file::open_file(directory, &name, &options)
+                .map(cap_std::fs::File::into_std)
+                .map_err(|source| io_error("open file", &child_path, source))?;
             verify_file(directory, &name, &child_path, &file, expected)?;
             if synchronize {
                 file.sync_all()
@@ -466,7 +454,7 @@ fn verify_directory_id(
 }
 
 #[cfg(windows)]
-fn is_reparse_point(metadata: &Metadata) -> bool {
+fn is_reparse_point(metadata: &cap_std::fs::Metadata) -> bool {
     use cap_std::fs::MetadataExt as _;
 
     metadata.file_attributes()
@@ -499,12 +487,12 @@ fn verify_directory(
     parent: &Dir,
     name: &OsStr,
     path: &Path,
-    expected: Snapshot,
+    expected: FileSnapshot,
 ) -> Result<(), DirectorySyncError> {
     let current = parent
         .symlink_metadata(name)
         .map_err(|source| io_error("reinspect directory", path, source))?;
-    if current.file_type().is_symlink() || !current.is_dir() || snapshot(&current) != expected {
+    if current.file_type().is_symlink() || !current.is_dir() || cap_snapshot(&current) != expected {
         return Err(unsafe_entry(path, "directory changed while synchronizing"));
     }
 
@@ -517,7 +505,7 @@ fn verify_file(
     name: &OsStr,
     path: &Path,
     file: &File,
-    expected: Snapshot,
+    expected: FileSnapshot,
 ) -> Result<(), DirectorySyncError> {
     let opened = file
         .metadata()
@@ -529,8 +517,8 @@ fn verify_file(
         || current.file_type().is_symlink()
         || !current.is_file()
         || current.nlink() != 1
-        || snapshot_std(&opened) != expected
-        || snapshot(&current) != expected
+        || std_snapshot(&opened) != expected
+        || cap_snapshot(&current) != expected
     {
         return Err(unsafe_entry(path, "file changed while synchronizing"));
     }
@@ -542,106 +530,6 @@ fn verify_file(
     }
 
     Ok(())
-}
-
-#[cfg(unix)]
-fn snapshot(metadata: &Metadata) -> Snapshot {
-    Snapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        mode: metadata.mode(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-        changed_seconds: metadata.ctime(),
-        changed_nanoseconds: metadata.ctime_nsec(),
-    }
-}
-
-#[cfg(unix)]
-fn snapshot_std(metadata: &fs::Metadata) -> Snapshot {
-    Snapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        mode: metadata.mode(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-        changed_seconds: metadata.ctime(),
-        changed_nanoseconds: metadata.ctime_nsec(),
-    }
-}
-
-/// std exposes no file id on Windows, so the identity fields stay zero and each
-/// identity check compares the volume serial number and file id of two handles.
-/// The attributes stand in for the mode.
-#[cfg(windows)]
-fn snapshot(metadata: &Metadata) -> Snapshot {
-    use cap_std::fs::MetadataExt as _;
-
-    windows_snapshot(
-        metadata.len(),
-        metadata.file_attributes(),
-        metadata.last_write_time(),
-    )
-}
-
-#[cfg(windows)]
-fn snapshot_std(metadata: &fs::Metadata) -> Snapshot {
-    use std::os::windows::fs::MetadataExt as _;
-
-    windows_snapshot(
-        metadata.len(),
-        metadata.file_attributes(),
-        metadata.last_write_time(),
-    )
-}
-
-#[cfg(windows)]
-fn windows_snapshot(length: u64, attributes: u32, written: u64) -> Snapshot {
-    Snapshot {
-        device: 0,
-        inode: 0,
-        length,
-        links: 0,
-        mode: attributes,
-        modified_seconds: written as i64,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn snapshot(metadata: &Metadata) -> Snapshot {
-    Snapshot {
-        device: 0,
-        inode: 0,
-        length: metadata.len(),
-        links: 1,
-        mode: 0,
-        modified_seconds: 0,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn snapshot_std(metadata: &fs::Metadata) -> Snapshot {
-    Snapshot {
-        device: 0,
-        inode: 0,
-        length: metadata.len(),
-        links: 1,
-        mode: 0,
-        modified_seconds: 0,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
 }
 
 fn unsafe_entry(path: &Path, reason: &'static str) -> DirectorySyncError {

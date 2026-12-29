@@ -20,7 +20,7 @@ use ripht::PhpBuildError;
 #[cfg(unix)]
 use ripht::advanced::build::BuildTreeError;
 use ripht::advanced::build::{BuildPublicationStoreError, BuildStoreError, PhpRelease};
-use ripht::config::{ConfigError, ConfigKey};
+use ripht::config::ConfigError;
 
 use crate::Cli;
 
@@ -81,7 +81,9 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "build_not_ready" => "This PHP build is still being prepared or is incomplete.",
         "selector_ambiguous" => "More than one PHP build matches that value.",
         "selector_invalid" => "Enter a PHP version or a valid build name.",
-        "store_busy" => "This PHP build is in use. Try again after it has been released.",
+        "store_busy" => {
+            "Another Ripht command is changing your PHP builds. Try again when it finishes."
+        }
         "store_failed" => "Ripht couldn't read or save your PHP builds.",
         "recipe_invalid" => "The PHP build settings are invalid.",
         "build_failed" => "Ripht couldn't finish building PHP.",
@@ -135,6 +137,14 @@ pub(crate) enum Source {
         reason = "Cargo diagnostic source in the CLI response contract"
     )]
     Cargo,
+    #[cfg_attr(
+        windows,
+        expect(
+            dead_code,
+            reason = "only `ripht build` runs Git, and it isn't available on Windows"
+        )
+    )]
+    Git,
 }
 
 impl Source {
@@ -146,6 +156,7 @@ impl Source {
             Self::Spc => "spc",
             Self::Composer => "composer",
             Self::Cargo => "cargo",
+            Self::Git => "git",
         }
     }
 }
@@ -333,7 +344,6 @@ pub(crate) enum CliProblemCode {
     PreflightFailed,
     ProbePathInvalid,
     SelectorInvalid,
-    ServeAddressInvalid,
     ServeApplicationInvalid,
     ServeBuildMismatch,
     ServeExtensionsInvalid,
@@ -422,7 +432,6 @@ impl CliProblemCode {
             Self::PreflightFailed => "preflight_failed",
             Self::ProbePathInvalid => "probe_path_invalid",
             Self::SelectorInvalid => "selector_invalid",
-            Self::ServeAddressInvalid => "serve_address_invalid",
             Self::ServeApplicationInvalid => "serve_application_invalid",
             Self::ServeBuildMismatch => "serve_build_mismatch",
             Self::ServeExtensionsInvalid => "serve_extensions_invalid",
@@ -511,7 +520,6 @@ impl CliProblemCode {
         Self::PreflightFailed,
         Self::ProbePathInvalid,
         Self::SelectorInvalid,
-        Self::ServeAddressInvalid,
         Self::ServeApplicationInvalid,
         Self::ServeBuildMismatch,
         Self::ServeExtensionsInvalid,
@@ -710,6 +718,10 @@ impl Problem {
         if let Some(error) = error.downcast_ref::<BuildStoreError<PhpBuildError>>() {
             problem = Self::store(error);
         }
+        #[cfg(unix)]
+        if let Some(BuildTreeError::Licenses(source)) = error.downcast_ref::<BuildTreeError>() {
+            problem = problem.external(Source::Ripht, source);
+        }
         if let Some(bundle) = error.downcast_ref::<PhpBuildError>() {
             match bundle {
                 PhpBuildError::Io { path, source } => {
@@ -828,6 +840,15 @@ impl Problem {
             BuildStoreError::BuildIsDefault { .. } => {
                 problem.next_build(["ripht", "use", "<name>", "--global"])
             }
+            BuildStoreError::Storage(BuildPublicationStoreError::TransactionRetained {
+                path,
+                reason,
+            }) => Self::reported(
+                ProblemCode::Library(code),
+                "Ripht can't finish an interrupted change to your PHP builds.",
+            )
+            .external(Source::Ripht, reason)
+            .next(["rm", "-r", &path.to_string_lossy()]),
             BuildStoreError::Storage(BuildPublicationStoreError::Io { source, .. }) => {
                 problem.external(Source::Os, source)
             }
@@ -942,61 +963,18 @@ impl fmt::Display for Problem {
 impl Error for Problem {}
 
 fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
-    use ConfigError::{
-        InvalidSection, InvalidValue, MalformedFile, PhpIniNotString, ReadFile, UnknownKey,
-    };
-    match error {
-        ReadFile { file, reason } => {
-            problem.what = format!("Ripht couldn't read '{}'.", file.display()).into();
-            problem.source = Source::Os;
-            problem.detail = Some(reason.to_string());
-        }
-        PhpIniNotString {
-            file,
-            location,
-            quoted,
-            ..
-        } => {
-            problem.what = format!("Write the [php.ini] value as a string: {quoted}").into();
-            problem.why = Some(location.map_or_else(
-                || format!("Check '{}'.", file.display()),
-                |position| format!("Check '{}' at line {}.", file.display(), position.line),
-            ));
-        }
-        MalformedFile { file, location }
-        | UnknownKey { file, location }
-        | InvalidSection { file, location } => {
-            problem.why = Some(location.map_or_else(
-                || format!("Check '{}'.", file.display()),
-                |position| {
-                    format!(
-                        "Check '{}' at line {}, column {}.",
-                        file.display(),
-                        position.line,
-                        position.column
-                    )
-                },
-            ));
-        }
-        InvalidValue { key, site } => {
-            let setting = match key {
-                ConfigKey::PublicRoot => "the public directory",
-                ConfigKey::FrontController => "the PHP entry script",
-                ConfigKey::PhpBuild => "the PHP build name",
-                ConfigKey::BuildStore => "the directory for PHP builds",
-                ConfigKey::Address => "the listening address",
-                ConfigKey::Workers => "the number of PHP workers",
-                ConfigKey::TraceInclude | ConfigKey::TraceExclude => "the trace patterns",
-                ConfigKey::WriteTimeout => "the write timeout, a whole number of ms, s, m or h",
-                _ => "the setting",
-            };
-            problem.what = format!("Check {setting}.").into();
-            if let Some(file) = &site.file {
-                problem.why = Some(format!("See '{}'.", file.display()));
-            }
-        }
-        _ => {}
+    if let ConfigError::ReadFile { file, reason } = error {
+        problem.what = format!("Ripht couldn't read '{}'.", file.display()).into();
+        problem.source = Source::Os;
+        problem.detail = Some(reason.to_string());
+        return problem;
     }
+
+    let mut what = format!("{error}.");
+    if let Some(first) = what.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    problem.what = what.into();
     problem
 }
 
@@ -1057,12 +1035,13 @@ mod tests {
 
         let error = ConfigError::DuplicateEnvironment {
             key: ripht::config::ConfigKey::Workers,
+            variable: "RIPHT_SERVE_WORKERS".into(),
         };
         let classified = Problem::from_library(&error).unwrap();
         assert_eq!(classified.code, error.code());
         assert_eq!(
             classified.message(),
-            "An environment setting was supplied twice."
+            "The environment variable RIPHT_SERVE_WORKERS is set more than once."
         );
     }
 
@@ -1124,6 +1103,55 @@ mod tests {
             assert_eq!(problem.message(), "PHP build '8.5' is not installed.");
             assert_eq!(problem.next.unwrap().0, ["ripht", "builds"]);
         }
+    }
+
+    #[test]
+    fn an_unfinished_change_names_its_folder_and_the_command_that_removes_it() {
+        let error = BuildStoreError::<PhpBuildError>::Storage(
+            BuildPublicationStoreError::TransactionRetained {
+                path: "/store/transactions/.txn-1-1".into(),
+                reason: "unsupported publication intent schema".to_owned(),
+            },
+        );
+        let mut output = Vec::new();
+
+        Problem::store(&error).write_to(&mut output, false).unwrap();
+
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "error: Ripht can't finish an interrupted change to your PHP builds.\n  \
+             unsupported publication intent schema\n  \
+             next: rm -r /store/transactions/.txn-1-1\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_library_without_a_license_is_named() {
+        let error =
+            BuildTreeError::Licenses(ripht_build::static_php_cli::LicenseError::MissingArtifact {
+                artifact: "libuv".to_owned(),
+            });
+        let problem = Problem::from_library(&error).unwrap();
+
+        assert_eq!(problem.code(), "license_invalid");
+        assert!(problem.log_message().contains("\"libuv\""), "{problem:?}");
+    }
+
+    #[test]
+    fn a_running_install_is_named_as_another_command() {
+        let error =
+            BuildStoreError::<PhpBuildError>::Storage(BuildPublicationStoreError::PublisherBusy {
+                root: "builds".into(),
+            });
+
+        let problem = Problem::store(&error);
+
+        assert_eq!(problem.code, "store_busy");
+        assert_eq!(
+            problem.message(),
+            "Another Ripht command is changing your PHP builds. Try again when it finishes."
+        );
     }
 
     #[test]

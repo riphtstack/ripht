@@ -19,8 +19,9 @@ const PUBLIC_ROOT_CANDIDATES: &[&str] = &["public", "web", "htdocs", "www"];
 /// - Public web roots (containing `index.php`): `public`, `web`, `htdocs`, `www`
 ///
 /// The first matching entry in each list wins. A candidate console file matches
-/// if it ends in `.php`, begins with `<?php`, or starts with a `#!` shebang
-/// containing `php`. Symlinks that resolve outside the project root are ignored.
+/// if it ends in `.php` in any letter case, begins with `<?php`, or starts with
+/// a `#!` shebang containing `php`. Symlinks that resolve outside the project
+/// root are ignored.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EntrypointPolicy {
     console_candidates: Vec<PathBuf>,
@@ -224,8 +225,7 @@ fn web_entrypoint(root: &Path, relative: &Path) -> Option<WebEntrypoint> {
 fn is_php_script(declared_path: &Path, resolved_path: &Path) -> bool {
     if declared_path
         .extension()
-        .and_then(|extension| extension.to_str())
-        == Some("php")
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("php"))
     {
         return true;
     }
@@ -233,16 +233,12 @@ fn is_php_script(declared_path: &Path, resolved_path: &Path) -> bool {
     let Ok(head) = read_head(resolved_path) else {
         return false;
     };
-    let Ok(head) = std::str::from_utf8(&head) else {
-        return false;
-    };
-    let head = head.trim_start();
+    let head = head.trim_ascii_start();
+    let first_line = head.split(|byte| *byte == b'\n').next().unwrap_or(head);
 
-    head.starts_with("<?php")
-        || head
-            .lines()
-            .next()
-            .is_some_and(|line| line.starts_with("#!") && line.contains("php"))
+    head.get(..5)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(b"<?php"))
+        || (first_line.starts_with(b"#!") && first_line.windows(3).any(|word| word == b"php"))
 }
 
 fn read_head(path: &Path) -> IoResult<Vec<u8>> {

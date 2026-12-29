@@ -14,7 +14,9 @@ use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
+use processkit::{
+    Command, JobRunner, OutputBufferPolicy, OverflowMode, ProcessResult, ProcessRunner,
+};
 use ripht_runtime_manifest::{LicenseManifestError, ProviderPin};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -24,6 +26,7 @@ use crate::static_php_cli::{HostTargetError, execution_target};
 use crate::tree_identity::{TreeIdentityError, TreeLimits, copy_tree};
 
 const SOURCE_SHA256: &str = "18c953328f77e63813ac02147f851057079fa54febb0bdfcb65e4c136da6b3c1";
+const GIT_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const VENDOR_LIMITS: TreeLimits = TreeLimits {
     max_entries: 50_000,
@@ -78,11 +81,13 @@ impl StaticPhpCliSource {
         if !checkout.join(".git").exists() {
             return Err(StaticPhpCliSourceError::Checkout(checkout.to_path_buf()));
         }
-        let commit =
-            git_output(checkout, &["rev-parse", "--verify", "HEAD^{commit}"], 1024).await?;
+        let commit = git_output(checkout, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
         let found = String::from_utf8_lossy(&commit);
         if found.trim() != static_php_cli_source_commit() {
-            return Err(StaticPhpCliSourceError::Commit(found.trim().to_owned()));
+            return Err(StaticPhpCliSourceError::Commit {
+                checkout: checkout.to_path_buf(),
+                found: found.trim().to_owned(),
+            });
         }
         let archive = git_output(
             checkout,
@@ -93,11 +98,14 @@ impl StaticPhpCliSource {
                 "--format=tar",
                 static_php_cli_source_commit(),
             ],
-            16 * 1024 * 1024,
         )
         .await?;
-        if hex_digest(&archive) != SOURCE_SHA256 {
-            return Err(StaticPhpCliSourceError::Digest);
+        let found = hex_digest(&archive);
+        if found != SOURCE_SHA256 {
+            return Err(StaticPhpCliSourceError::Digest {
+                checkout: checkout.to_path_buf(),
+                found,
+            });
         }
 
         let directory = workspace.canonicalize()?.join("spc-source");
@@ -140,23 +148,46 @@ impl StaticPhpCliSource {
     }
 }
 
+/// Runs Git on the repository in `checkout` itself, never on one around it.
 async fn git_output(
     checkout: &Path,
     arguments: &[&str],
-    limit: usize,
 ) -> Result<Vec<u8>, StaticPhpCliSourceError> {
     let command = Command::new("git")
         .current_dir(checkout)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            checkout.parent().unwrap_or(checkout),
+        )
+        .env("LC_ALL", "C")
         .args(arguments)
         .timeout(Duration::from_secs(3))
-        .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(limit));
-    let result = JobRunner::new().output_bytes(&command).await?;
-    if result.outcome() != Outcome::Exited(0) || result.truncated() {
-        return Err(StaticPhpCliSourceError::Checkout(checkout.to_path_buf()));
+        .output_buffer(
+            OutputBufferPolicy::unbounded()
+                .with_max_bytes(GIT_OUTPUT_LIMIT)
+                .with_overflow(OverflowMode::Error),
+        );
+    let output = JobRunner::new()
+        .output_bytes(&command)
+        .await
+        .and_then(ProcessResult::ensure_success);
+
+    match output {
+        Ok(output) => Ok(output.into_stdout()),
+        Err(error)
+            if error
+                .stderr()
+                .is_some_and(|text| text.contains("not a git repository")) =>
+        {
+            Err(StaticPhpCliSourceError::Checkout(checkout.to_path_buf()))
+        }
+        Err(source) => Err(StaticPhpCliSourceError::Git {
+            checkout: checkout.to_path_buf(),
+            source,
+        }),
     }
-    Ok(result.stdout().clone())
 }
 
 fn ensure_vendor(
@@ -230,11 +261,28 @@ pub enum StaticPhpCliSourceError {
     #[error("'{}' is not a static-php-cli source checkout.", .0.display())]
     Checkout(PathBuf),
     /// The checkout is at a different commit.
-    #[error("The static-php-cli checkout is at commit {0}.")]
-    Commit(String),
+    #[error(
+        "The static-php-cli checkout at '{}' is at commit {found}. Ripht builds PHP with commit {}.",
+        .checkout.display(),
+        static_php_cli_source_commit()
+    )]
+    Commit {
+        /// The checkout's root directory.
+        checkout: PathBuf,
+        /// The commit the checkout is at.
+        found: String,
+    },
     /// The checkout export does not match the pinned Git archive.
-    #[error("The static-php-cli source archive differs from the one used by Ripht.")]
-    Digest,
+    #[error(
+        "Git exports other files from the static-php-cli checkout at '{}' than Ripht uses: SHA-256 {found} instead of {SOURCE_SHA256}. Clone static-php-cli into a new directory.",
+        .checkout.display()
+    )]
+    Digest {
+        /// The checkout's root directory.
+        checkout: PathBuf,
+        /// The SHA-256 of the archive Git exported.
+        found: String,
+    },
     /// The checkout's Composer dependencies do not match its lock file.
     #[error("The installed dependencies at '{}' do not match composer.lock.", .0.display())]
     Vendor(PathBuf),
@@ -244,9 +292,14 @@ pub enum StaticPhpCliSourceError {
     /// The checkout could not be read or copied.
     #[error(transparent)]
     Io(#[from] io::Error),
-    /// Running Git failed.
-    #[error(transparent)]
-    Git(#[from] processkit::Error),
+    /// Git could not read the checkout.
+    #[error("Git couldn't read the static-php-cli checkout at '{}'.", .checkout.display())]
+    Git {
+        /// The checkout's root directory.
+        checkout: PathBuf,
+        /// How the Git command ended, with what it wrote to stderr.
+        source: processkit::Error,
+    },
     /// The Composer vendor tree cannot be snapshotted.
     #[error(transparent)]
     Copy(#[from] TreeIdentityError),
@@ -260,7 +313,28 @@ pub enum StaticPhpCliSourceError {
 
 impl StaticPhpCliSourceError {
     /// Returns a recovery command as argv for a checkout or Composer mismatch.
-    pub fn next_command(&self, repository: &str, craft: &str) -> Option<Vec<String>> {
+    ///
+    /// A command that prepares a checkout ends with `ripht build --spc <checkout>`
+    /// and `build_arguments`.
+    pub fn next_command(
+        &self,
+        repository: &str,
+        build_arguments: &[String],
+    ) -> Option<Vec<String>> {
+        let prepare = |obtain: &str, checkout: &str| {
+            let script = format!(
+                "{obtain} && git -C \"$0\" checkout \"$2\" && \
+                 composer --working-dir \"$0\" install --no-dev && \
+                 shift 2 && ripht build --spc \"$0\" \"$@\""
+            );
+            let mut command = vec!["sh".to_owned(), "-c".to_owned(), script];
+            command
+                .extend([checkout, repository, static_php_cli_source_commit()].map(str::to_owned));
+            command.extend_from_slice(build_arguments);
+
+            command
+        };
+
         match self {
             Self::Vendor(checkout) => Some(vec![
                 "composer".to_owned(),
@@ -269,21 +343,11 @@ impl StaticPhpCliSourceError {
                 "install".to_owned(),
                 "--no-dev".to_owned(),
             ]),
-            Self::Checkout(_) | Self::Commit(_) | Self::Digest => Some(vec![
-                "sh".to_owned(),
-                "-c".to_owned(),
-                concat!(
-                    "git clone -- \"$1\" static-php-cli && ",
-                    "git -C static-php-cli checkout \"$2\" && ",
-                    "composer --working-dir static-php-cli install --no-dev && ",
-                    "ripht build --spc static-php-cli -- \"$3\""
-                )
-                .to_owned(),
-                "ripht-spc-setup".to_owned(),
-                repository.to_owned(),
-                static_php_cli_source_commit().to_owned(),
-                craft.to_owned(),
-            ]),
+            Self::Checkout(_) => Some(prepare("git clone -- \"$1\" \"$0\"", "static-php-cli")),
+            Self::Commit { checkout, .. } => Some(prepare(
+                "git -C \"$0\" fetch -- \"$1\" \"$2\"",
+                &checkout.to_string_lossy(),
+            )),
             _ => None,
         }
     }
@@ -315,7 +379,7 @@ mod tests {
             fs::write(&installed, mismatch).unwrap();
             let error = ensure_vendor(LOCK, &vendor, directory.path()).unwrap_err();
             let recovery = error
-                .next_command("https://example.com/spc", "craft.yml")
+                .next_command("https://example.com/spc", &["craft.yml".to_owned()])
                 .unwrap();
             assert_eq!(recovery[0], "composer");
             assert_eq!(recovery[1], "--working-dir");

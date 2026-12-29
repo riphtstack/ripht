@@ -10,6 +10,10 @@ use ripht_runtime_manifest::{
 };
 use sha2::{Digest, Sha256};
 
+mod support;
+
+use support::with_source;
+
 fn extension_name(name: &str) -> PhpExtensionName {
     PhpExtensionName::new(name).unwrap()
 }
@@ -75,17 +79,22 @@ fn artifact(name: &str, kind: ResolvedArtifactKind, byte: char) -> ResolvedArtif
 }
 
 fn recipe_with_override(policy: PackageSourcePolicy) -> RuntimeRecipe {
-    RuntimeRecipe::builder(
+    let recipe = RuntimeRecipe::builder(
         "8.5.14",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
     .sapi(BuildSapi::Embed)
     .package_source_policy(policy)
-    .source_override("php", "https://example.com/php.tar.gz", "1".repeat(64))
-    .unwrap()
     .build()
-    .unwrap()
+    .unwrap();
+
+    with_source(
+        &recipe,
+        "php",
+        "https://example.com/php.tar.gz",
+        &"1".repeat(64),
+    )
 }
 
 fn profile(
@@ -294,25 +303,42 @@ fn lock_rejects_empty_duplicate_or_noncanonical_artifacts() {
         RuntimeBuildLockCreateError::Lock(RuntimeBuildLockError::DuplicateArtifact { .. })
     ));
 
-    for (name, location, digest) in [
-        ("PHP", "https://example.com/php.tar.gz", "1".repeat(64)),
-        ("php", " https://example.com/php.tar.gz", "1".repeat(64)),
-        ("php", "https://example.com/php.tar.gz", "A".repeat(64)),
+    for (name, location, digest, refusal) in [
+        (
+            "PHP",
+            "https://example.com/php.tar.gz",
+            "1".repeat(64),
+            "invalid resolved artifact name \"PHP\"",
+        ),
+        (
+            "php",
+            " https://example.com/php.tar.gz",
+            "1".repeat(64),
+            "location must be nonempty",
+        ),
+        (
+            "php",
+            "https://example.com/php.tar.gz",
+            "A".repeat(64),
+            "artifacts[].sha256",
+        ),
     ] {
-        assert!(
-            ResolvedArtifact::new(name, ResolvedArtifactKind::Source, location, digest).is_err()
-        );
+        let error = ResolvedArtifact::new(name, ResolvedArtifactKind::Source, location, digest)
+            .unwrap_err();
+        assert!(error.to_string().contains(refusal), "{refusal}: {error}");
     }
 
+    let error = ResolvedArtifact::new_directory(
+        "ext-zstd",
+        ResolvedArtifactKind::Source,
+        "https://github.com/kjdev/php-ext-zstd",
+        "1".repeat(64),
+        "invalid",
+    )
+    .unwrap_err();
     assert!(
-        ResolvedArtifact::new_directory(
-            "ext-zstd",
-            ResolvedArtifactKind::Source,
-            "https://github.com/kjdev/php-ext-zstd",
-            "1".repeat(64),
-            "invalid",
-        )
-        .is_err()
+        error.to_string().contains("artifacts[].replay_sha256"),
+        "{error}"
     );
 }
 

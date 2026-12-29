@@ -4,8 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::collections::BTreeMap;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::num::NonZeroUsize;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -14,6 +12,8 @@ use super::ProjectIndex;
 use super::ProjectSourcePolicy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::project::ProjectIndexCache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::query::TypesByName;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::records::{
     DeclarationQueryPayload, NodeQueryPayload, ProjectIndexPayload, ReferenceQueryPayload,
@@ -42,7 +42,7 @@ use super::{SourceError, SourceFactPolicy};
 /// ```rust
 /// use ripht_php_ast::SourceEngine;
 ///
-/// let engine = SourceEngine::builder().build()?;
+/// let engine = SourceEngine::builder().build();
 /// let parsed = engine.parse(
 ///     b"<?php\nfunction sum(int $a, int $b): int { return $a + $b; }\n",
 ///     Some("math.php"),
@@ -51,7 +51,6 @@ use super::{SourceError, SourceFactPolicy};
 /// assert!(!parsed.has_errors);
 /// assert_eq!(parsed.declarations.len(), 1);
 /// assert_eq!(parsed.declarations[0].name, "sum");
-/// # Ok::<(), ripht_php_ast::SourceError>(())
 /// ```
 ///
 /// # Forked worker processes
@@ -73,8 +72,9 @@ pub struct SourceEngine {
 impl SourceEngine {
     /// Starts building a [`SourceEngine`] with default settings.
     ///
-    /// Defaults skip common non-source directories (`vendor/`, `.git/`, `node_modules/`, caches,
-    /// and hidden paths), enable no custom [`SourceFactPolicy`] conventions, retain up to 8
+    /// Defaults skip the directories [`ProjectSourcePolicy::common`](crate::ProjectSourcePolicy::common) lists (`vendor/`,
+    /// `node_modules/`, hidden ones, and `build/`, `cache/`, `storage/` and similar ones below the
+    /// root), enable no custom [`SourceFactPolicy`] conventions, retain up to 8
     /// cached project snapshots, and size the worker pool to available CPU parallelism.
     pub fn builder() -> SourceEngineBuilder {
         SourceEngineBuilder::default()
@@ -91,21 +91,30 @@ impl SourceEngine {
     /// Parses PHP source bytes without PHP installed and returns declarations, types,
     /// references, tokens, syntax nodes, source facts, and any parse errors.
     ///
-    /// If `source` does not start with a PHP opening tag (`<?php`, `<?=`, or `<? `), the engine
-    /// prepends `<?php\n` internally before parsing, sets
+    /// `source` can be a whole file or PHP code without an opening tag. It is read as a whole file
+    /// when it starts with an opening tag or other markup, after an optional byte order mark and
+    /// `#!` line. Otherwise the engine prepends `<?php\n` internally before parsing, sets
     /// [`SourceFileRecord::wrapped`](crate::SourceFileRecord::wrapped) to `true`, and maps every
-    /// byte offset and line/column span back to the original bytes in `source`.
+    /// byte offset and line/column span back to the original bytes in `source`. A template that
+    /// starts with plain text looks like code; read it with [`parse_file`](Self::parse_file).
     ///
     /// When `name` is `None` or blank, the engine uses the configured
     /// [`default_source_name`](SourceEngineBuilder::default_source_name)
     /// (`"ripht://source.php"` by default).
+    ///
+    /// # Stack size
+    ///
+    /// The source is parsed on the calling thread. One expression of more than about 10,000
+    /// operators, such as `1 . 1 . 1`, needs more than the 2 MiB of stack a Rust thread gets by
+    /// default, and a stack overflow ends the process. Parse source you don't trust on a thread
+    /// with a larger stack. Project indexing uses its own threads of 16 MiB.
     ///
     /// # Example
     ///
     /// ```rust
     /// use ripht_php_ast::{ReferenceKind, SourceEngine};
     ///
-    /// let engine = SourceEngine::builder().build()?;
+    /// let engine = SourceEngine::builder().build();
     ///
     /// // Snippets without `<?php` are accepted and spans map back to your input.
     /// let parsed = engine.parse(b"$total = computeTotal($items);", Some("snippet.php"));
@@ -115,7 +124,6 @@ impl SourceEngine {
     /// assert!(parsed.references.iter().any(|reference| {
     ///     reference.kind == ReferenceKind::Function && reference.name == "computeTotal"
     /// }));
-    /// # Ok::<(), ripht_php_ast::SourceError>(())
     /// ```
     pub fn parse(&self, source: &[u8], name: Option<&str>) -> ParsePayload {
         let name = name
@@ -129,7 +137,8 @@ impl SourceEngine {
     /// directories.
     ///
     /// Unlike [`parse`](Self::parse), file contents are parsed as-is without adding an opening
-    /// `<?php` tag.
+    /// `<?php` tag. The file is parsed on the calling thread too, so its stack limits how long an
+    /// expression can be.
     ///
     /// # Errors
     ///
@@ -141,7 +150,7 @@ impl SourceEngine {
 
     /// Indexes all PHP files under `root`, or returns a cached [`ProjectIndex`] when unchanged.
     ///
-    /// Set `include_vendor` to `false` to skip the `vendor/` directory (useful when inspecting a
+    /// Pass [`VendorScope::Exclude`] to skip the `vendor/` directory (useful when inspecting a
     /// project before running `composer install`, or to focus only on application code). Files
     /// are filtered by the engine's [`ProjectSourcePolicy`].
     ///
@@ -152,8 +161,10 @@ impl SourceEngine {
     /// # Errors
     ///
     /// Returns [`SourceError::ForeignProcess`] if called after `fork` on an inherited engine,
-    /// [`SourceError::InvalidRoot`] if `root` cannot be resolved to a directory, or
-    /// [`SourceError::Io`] / [`SourceError::NonUtf8Path`] if directory traversal fails.
+    /// [`SourceError::InvalidRoot`] if `root` cannot be resolved to a directory,
+    /// [`SourceError::Io`] if it cannot be read, or [`SourceError::NonUtf8Path`] if its path is not
+    /// UTF-8. A directory or file below `root` that cannot be read is listed in
+    /// [`ProjectIndex::errors`], and the rest of the project is indexed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn index(
         &self,
@@ -268,9 +279,8 @@ impl SourceEngine {
         descriptor_fingerprint: Option<&str>,
         query: &TokenQuery,
     ) -> Result<TokenQueryPayload, SourceError> {
-        Ok(self
-            .index(root, vendor_scope, descriptor_fingerprint)?
-            .query_tokens(query))
+        self.index(root, vendor_scope, descriptor_fingerprint)?
+            .query_tokens(query)
     }
 
     /// Indexes `root` (reusing the cache when unchanged) and returns syntax nodes matching `query`.
@@ -349,7 +359,7 @@ impl SourceEngine {
 
                 Ok(super::encode_json(&self.parse(&source, name.as_deref())))
             }
-            SourceRequest::ParseFile { path, .. } => self
+            SourceRequest::ParseFile { path } => self
                 .parse_file(Path::new(&path))
                 .map(|value| super::encode_json(&value)),
             SourceRequest::IndexProject {
@@ -456,7 +466,7 @@ impl SourceEngine {
 
                 Ok(super::encode_json(&self.parse(&source, name.as_deref())))
             }
-            SourceRequest::ParseFile { path, .. } => self
+            SourceRequest::ParseFile { path } => self
                 .parse_file(Path::new(&path))
                 .map(|value| super::encode_json(&value)),
             SourceRequest::IndexProject { .. }
@@ -492,23 +502,12 @@ impl ProjectIndex {
             file_count: self.files().len(),
             declaration_count: self.declarations().len(),
             type_count: self.types().len(),
-            token_count: self.tokens().len(),
             node_count: self.nodes().len(),
             reference_count: self.references().len(),
             source_fact_count: self.source_facts().len(),
             files: self.files().to_vec(),
             errors: self.errors().to_vec(),
         }
-    }
-
-    /// Iterates over borrowed declarations matching `query` without cloning records.
-    pub fn declarations_matching<'a>(
-        &'a self,
-        query: &'a DeclarationQuery,
-    ) -> impl Iterator<Item = &'a super::records::DeclarationRecord> + 'a {
-        self.declarations()
-            .iter()
-            .filter(|declaration| query.matches(declaration))
     }
 
     /// Returns a serializable [`DeclarationQueryPayload`] containing all declarations matching
@@ -518,7 +517,12 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            declarations: self.declarations_matching(query).cloned().collect(),
+            declarations: self
+                .declarations()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
     }
@@ -527,18 +531,22 @@ impl ProjectIndex {
     ///
     /// When no types match and a relationship filter (`extends`, `implements`, `trait_name`, or
     /// `attribute`) names a type that is not in this index (for example, an interface inside
-    /// `vendor/` when `include_vendor` is `false`), `warnings` includes a
+    /// `vendor/` with [`VendorScope::Exclude`]), `warnings` includes a
     /// [`TypeQueryWarningRecord`] explaining which target was missing.
     pub fn query_types(&self, query: &TypeQuery) -> TypeQueryPayload {
-        let types_by_fqn = self.types_by_fqn();
+        let types_by_name = self
+            .types()
+            .iter()
+            .map(|record| (record.fqn.to_ascii_lowercase(), record))
+            .collect::<TypesByName<'_>>();
         let types = self
             .types()
             .iter()
-            .filter(|record| query.matches(record, &types_by_fqn))
+            .filter(|record| query.matches(record, &types_by_name))
             .cloned()
             .collect::<Vec<_>>();
         let warnings = if types.is_empty() {
-            type_query_warnings(query, &types_by_fqn)
+            type_query_warnings(query, &types_by_name)
         } else {
             Vec::new()
         };
@@ -553,31 +561,27 @@ impl ProjectIndex {
         }
     }
 
-    /// Iterates over borrowed lexer tokens matching `query` without cloning records.
-    pub fn tokens_matching<'a>(
-        &'a self,
-        query: &'a TokenQuery,
-    ) -> impl Iterator<Item = &'a super::records::TokenRecord> + 'a {
-        self.tokens().iter().filter(|token| query.matches(token))
-    }
+    /// Reads the indexed files again and returns a serializable [`TokenQueryPayload`] with all lexer
+    /// tokens matching `query`. The index itself keeps no tokens, because they take several times
+    /// the memory of everything else in it.
+    ///
+    /// A file that changed after it was indexed, or can't be read any more, is listed in
+    /// [`TokenQueryPayload::errors`] and contributes no tokens. [`TokenQuery::file`] limits the
+    /// reading to one file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::Io`] if the project root can't be opened.
+    pub fn query_tokens(&self, query: &TokenQuery) -> Result<TokenQueryPayload, SourceError> {
+        let (tokens, unread) = self.read_tokens(query)?;
 
-    /// Returns a serializable [`TokenQueryPayload`] containing all lexer tokens matching `query`.
-    pub fn query_tokens(&self, query: &TokenQuery) -> TokenQueryPayload {
-        TokenQueryPayload {
+        Ok(TokenQueryPayload {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            tokens: self.tokens_matching(query).cloned().collect(),
-            errors: self.errors().to_vec(),
-        }
-    }
-
-    /// Iterates over borrowed syntax nodes matching `query` without cloning records.
-    pub fn nodes_matching<'a>(
-        &'a self,
-        query: &'a NodeQuery,
-    ) -> impl Iterator<Item = &'a super::records::CodeNodeRecord> + 'a {
-        self.nodes().iter().filter(|node| query.matches(node))
+            tokens,
+            errors: self.errors().iter().cloned().chain(unread).collect(),
+        })
     }
 
     /// Returns a serializable [`NodeQueryPayload`] containing all syntax nodes matching `query`.
@@ -586,20 +590,14 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            nodes: self.nodes_matching(query).cloned().collect(),
+            nodes: self
+                .nodes()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
-    }
-
-    /// Iterates over borrowed syntactic symbol references matching `query` without cloning
-    /// records.
-    pub fn references_matching<'a>(
-        &'a self,
-        query: &'a ReferenceQuery,
-    ) -> impl Iterator<Item = &'a super::records::ReferenceRecord> + 'a {
-        self.references()
-            .iter()
-            .filter(|reference| query.matches(reference))
     }
 
     /// Returns a serializable [`ReferenceQueryPayload`] containing all syntactic symbol
@@ -609,19 +607,14 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            references: self.references_matching(query).cloned().collect(),
+            references: self
+                .references()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
-    }
-
-    /// Iterates over borrowed structural source facts matching `query` without cloning records.
-    pub fn source_facts_matching<'a>(
-        &'a self,
-        query: &'a SourceFactQuery,
-    ) -> impl Iterator<Item = &'a super::records::SourceFactRecord> + 'a {
-        self.source_facts()
-            .iter()
-            .filter(|fact| query.matches(fact))
     }
 
     /// Returns a serializable [`SourceFactQueryPayload`] containing all structural source facts
@@ -631,20 +624,18 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            source_facts: self.source_facts_matching(query).cloned().collect(),
+            source_facts: self
+                .source_facts()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
     }
 
     fn metadata(&self) -> SourceMetadata {
         SourceMetadata::project(self.revision(), self.fingerprint().to_string())
-    }
-
-    fn types_by_fqn(&self) -> BTreeMap<&str, &super::records::TypeRecord> {
-        self.types()
-            .iter()
-            .map(|record| (record.fqn.as_str(), record))
-            .collect()
     }
 }
 
@@ -698,11 +689,12 @@ pub struct SourceEngineBuilder {
 }
 
 impl SourceEngineBuilder {
-    /// Sets the maximum number of full [`ProjectIndex`] snapshots kept in memory at once.
+    /// Sets how many projects keep their latest [`ProjectIndex`] in memory. The least recently
+    /// used one is dropped first.
     ///
-    /// Defaults to `8`. Lightweight generation records are tracked in a separate bounded table so
-    /// evicting a full snapshot does not immediately reset an unchanged project's
-    /// [`revision`](ProjectIndex::revision).
+    /// Defaults to `8`. A project indexed with and without `vendor/` counts twice. An unchanged
+    /// project whose index was dropped usually gets the same
+    /// [`revision`](ProjectIndex::revision) when it is indexed again.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn cache_limit(mut self, limit: NonZeroUsize) -> Self {
         self.cache_limit = limit.get();
@@ -713,7 +705,7 @@ impl SourceEngineBuilder {
     /// indexing.
     ///
     /// Defaults to `std::thread::available_parallelism()`. If the OS refuses to spawn the thread
-    /// pool, the engine still builds and parses project files serially.
+    /// pool, the engine still builds and parses project files serially on the calling thread.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn worker_count(mut self, count: NonZeroUsize) -> Self {
         self.worker_count = count;
@@ -754,7 +746,7 @@ impl SourceEngineBuilder {
     /// On macOS and Linux this allocates the engine's project cache and bounded Rayon worker
     /// pool. In a process created with `fork`, call this inside the child process rather than
     /// reusing a parent engine.
-    pub fn build(self) -> Result<SourceEngine, SourceError> {
+    pub fn build(self) -> SourceEngine {
         let fact_policy = Arc::new(self.fact_policy);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let project_cache = ProjectIndexCache::new(
@@ -764,13 +756,13 @@ impl SourceEngineBuilder {
             Arc::clone(&fact_policy),
         );
 
-        Ok(SourceEngine {
+        SourceEngine {
             process_id: std::process::id(),
             default_source_name: self.default_source_name,
             fact_policy,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             project_cache,
-        })
+        }
     }
 }
 
@@ -805,7 +797,7 @@ pub(crate) fn error_json(message: impl Into<String>) -> String {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn type_query_warnings(
     query: &TypeQuery,
-    types_by_fqn: &BTreeMap<&str, &super::records::TypeRecord>,
+    types_by_name: &TypesByName<'_>,
 ) -> Vec<TypeQueryWarningRecord> {
     [
         (TypeQueryFilter::Extends, query.extends.as_deref()),
@@ -817,7 +809,7 @@ fn type_query_warnings(
     .filter_map(|(filter, target)| {
         let target = target?;
 
-        if target.is_empty() || types_by_fqn.contains_key(target) {
+        if target.is_empty() || types_by_name.contains_key(&target.to_ascii_lowercase()) {
             return None;
         }
 
@@ -856,9 +848,7 @@ mod tests {
 
     #[test]
     fn inherited_engine_rejects_indexing_before_project_cache_access() {
-        let mut engine = SourceEngine::builder()
-            .build()
-            .expect("build source engine");
+        let mut engine = SourceEngine::builder().build();
         engine.process_id = engine.process_id.wrapping_add(1);
 
         let error = engine

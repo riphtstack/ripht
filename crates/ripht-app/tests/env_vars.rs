@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::time::{Duration, Instant};
 
-use ripht_app::{DotenvFile, EnvVarInputError, EnvVarSource, EnvVarValue, EnvVars, Redactor};
+use ripht_app::{
+    DotenvFile, EnvVarInputError, EnvVarSource, EnvVarValue, EnvVars, EnvVarsBuildError, Redactor,
+};
 use static_assertions::assert_impl_all;
 
 assert_impl_all!(EnvVars: Send, Sync);
@@ -43,39 +47,212 @@ fn composed_env_vars_keep_their_sources_and_values() {
     assert_eq!(value(&combined, "PORT"), OsStr::new("8080"));
 }
 
-#[test]
-fn dotenv_keeps_the_last_valid_assignment_of_each_name() {
+fn read_dotenv(contents: impl AsRef<[u8]>) -> Result<EnvVars, EnvVarsBuildError> {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join(".env");
-    std::fs::write(
-        &path,
-        "# NOTE=skipped\r\nFLAG=true\r\n  FLAG = no\nFLAG=\"false\" \nBAD LINE\n1BAD=skipped\n\u{2003}MODE='it''s'\u{2003}\nQUOTE=\"\nEMPTY=\n",
-    )
-    .expect("dotenv");
-    let env_vars = EnvVars::builder()
+    std::fs::write(&path, contents).expect("dotenv");
+
+    EnvVars::builder()
+        .values("before", [("OUTER", "before")])
         .dotenv_file(DotenvFile::required(EnvVarSource::named("fixture"), &path))
         .build()
-        .expect("env vars");
-    let entries = env_vars
-        .entries()
-        .map(|entry| {
-            (
-                entry.key().as_os_str().to_str().unwrap(),
-                entry.value().as_os_str().to_str().unwrap(),
-                entry.line(),
-            )
-        })
-        .collect::<Vec<_>>();
+}
 
-    assert_eq!(
-        entries,
-        [
-            ("EMPTY", "", Some(9)),
-            ("FLAG", "false", Some(4)),
-            ("MODE", "it''s", Some(7)),
-            ("QUOTE", "\"", Some(8)),
-        ]
-    );
+#[test]
+fn dotenv_reads_each_form_as_php_does() {
+    let files: [(&str, &[(&str, &str)]); 20] = [
+        (
+            "\u{FEFF}FIRST=1\nSECOND=2\n",
+            &[("FIRST", "1"), ("SECOND", "2")],
+        ),
+        (
+            "A=value # note\nB=value#note\nC=\"abc\" # note\nD='abc' # note\nE=# note\nF=\"a # b\"\nG=\"a\"# note\n",
+            &[
+                ("A", "value"),
+                ("B", "value"),
+                ("C", "abc"),
+                ("D", "abc"),
+                ("E", ""),
+                ("F", "a # b"),
+                ("G", "a"),
+            ],
+        ),
+        (
+            "export A=value\nexport\tB=2\nexported=3\nexport=4\n",
+            &[
+                ("A", "value"),
+                ("B", "2"),
+                ("export", "4"),
+                ("exported", "3"),
+            ],
+        ),
+        (
+            "A = value\n  B= two\nC =\"three\"  \n",
+            &[("A", "value"), ("B", "two"), ("C", "three")],
+        ),
+        (
+            r#"A="a\nb"
+B='a\nb'
+C=a\nb
+D="q\" s\\ d\$ t\t.""#,
+            &[
+                ("A", "a\nb"),
+                ("B", r"a\nb"),
+                ("C", r"a\nb"),
+                ("D", "q\" s\\ d$ t\t."),
+            ],
+        ),
+        (
+            "A=\"one\ntwo # not a comment\nB=three\"\nC=4\n",
+            &[("A", "one\ntwo # not a comment\nB=three"), ("C", "4")],
+        ),
+        (
+            "A=\"one\r\ntwo\"\r\nB=2\r\n",
+            &[("A", "one\ntwo"), ("B", "2")],
+        ),
+        (
+            "HOST=db\nA=${HOST}:1\nB=\"${HOST}:2\"\nC='${HOST}'\nD=${NOPE}\nE=$HOST\nF=\"\\${HOST}\"\nG=${LATER}\nLATER=x\nH=${OUTER}\nI=\"${ HOST }\"\nJ=a${HOST}b${HOST}\n",
+            &[
+                ("A", "db:1"),
+                ("B", "db:2"),
+                ("C", "${HOST}"),
+                ("D", "${NOPE}"),
+                ("E", "$HOST"),
+                ("F", "${HOST}"),
+                ("G", "${LATER}"),
+                ("H", "before"),
+                ("HOST", "db"),
+                ("I", "${ HOST }"),
+                ("J", "adbbdb"),
+                ("LATER", "x"),
+            ],
+        ),
+        (
+            "HOST=db\nA=${HOST\nB=${}\nC=${HOST}${HOST\nD=$\nE=\"x${HOST\"\n",
+            &[
+                ("A", "${HOST"),
+                ("B", "${}"),
+                ("C", "db${HOST"),
+                ("D", "$"),
+                ("E", "x${HOST"),
+                ("HOST", "db"),
+            ],
+        ),
+        (
+            "K=ST\nHOST=db\nA=${HO${K}}\nT='${HOST}'\nB=${T}\n",
+            &[
+                ("A", "db"),
+                ("B", "${HOST}"),
+                ("HOST", "db"),
+                ("K", "ST"),
+                ("T", "${HOST}"),
+            ],
+        ),
+        (
+            "a.b=1\n1A=2\n\"Q\"=3\n'R'=4\nÉ=5\n",
+            &[
+                ("1A", "2"),
+                ("Q", "3"),
+                ("R", "4"),
+                ("a.b", "1"),
+                ("É", "5"),
+            ],
+        ),
+        (
+            "A=it's\nB=a\"b\"c\nC=\nD=\"\"\nE=''\n",
+            &[
+                ("A", "it's"),
+                ("B", "a\"b\"c"),
+                ("C", ""),
+                ("D", ""),
+                ("E", ""),
+            ],
+        ),
+        ("A=1\rB=2\r", &[("A", "1"), ("B", "2")]),
+        ("A=1\nA=2\n", &[("A", "2")]),
+        ("A=1\nB=2\nA\nC\n", &[("B", "2")]),
+        ("# A=1\n   # B=2\n\n#C=\"x\nD=1\n", &[("D", "1")]),
+        ("A=C:\\temp\\new\n", &[("A", "C:\\temp\\new")]),
+        (
+            "A=größe\nB=\"${A} – ok\"\n",
+            &[("A", "größe"), ("B", "größe – ok")],
+        ),
+        ("A=x\u{c}\nB=\"y\"\u{b}\n", &[("A", "x"), ("B", "y")]),
+        ("", &[]),
+    ];
+
+    for (contents, expected) in files {
+        let env_vars = read_dotenv(contents).expect(contents);
+        let read = env_vars
+            .entries()
+            .filter(|entry| entry.source().name() == "fixture")
+            .map(|entry| {
+                (
+                    entry.key().as_os_str().to_str().expect("name"),
+                    entry.value().as_os_str().to_str().expect("value"),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(read, expected.iter().copied().collect(), "{contents}");
+    }
+}
+
+#[test]
+fn dotenv_refuses_what_php_refuses_and_names_the_line() {
+    let invalid_name = "expected NAME=value, where NAME uses only letters, digits, '_', and '.'";
+    let files = [
+        ("hunter2=b c\n", "the value has a space and needs quotes"),
+        ("A=b hunter2\n", "the value has a space and needs quotes"),
+        (
+            "A=\"abc\"hunter2\n",
+            "the value has text after its closing quote",
+        ),
+        (
+            "A='hunter2''s'\n",
+            "the value has text after its closing quote",
+        ),
+        ("A=\"hunter2\n", "the value has no closing quote"),
+        ("A='hunter2\n", "the value has no closing quote"),
+        (
+            "A=\"C:\\Users\\hunter2\"\n",
+            "the value has an unknown escape sequence in double quotes; write \\\\, or use single quotes",
+        ),
+        ("A=hunter2\0\n", "the value has a NUL byte"),
+        ("hunter2 LINE\n", invalid_name),
+        ("hunter2 NAME=1\n", invalid_name),
+        ("A-hunter2=1\n", invalid_name),
+        ("=hunter2\n", invalid_name),
+        ("export A hunter2=1\n", invalid_name),
+    ];
+
+    for (line, problem) in files {
+        let error = read_dotenv(format!("FIRST=\"1\n2\"\n{line}LAST=1\n")).expect_err(line);
+        let path = error.site().path().expect("path").display().to_string();
+
+        assert_eq!(error.to_string(), format!("{path} (line 3): {problem}"));
+        assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
+    }
+}
+
+#[test]
+fn a_long_line_of_unclosed_references_is_read_quickly() {
+    let value = "${".repeat(200_000);
+    let started = Instant::now();
+
+    let env_vars = read_dotenv(format!("A=1\nB={value}\nC={value}A}}\n")).expect("env vars");
+
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(env_vars.var("B").expect("B"), value);
+    assert_eq!(env_vars.var("C").expect("C"), format!("{}1", &value[2..]));
+}
+
+#[test]
+fn dotenv_entries_know_the_line_they_start_on() {
+    let env_vars = read_dotenv("# note\r\nA=\"1\r\n2\"\r\n\r\nB=3\r\n").expect("env vars");
+
+    assert_eq!(env_vars.get("A").expect("A").line(), Some(2));
+    assert_eq!(env_vars.get("B").expect("B").line(), Some(5));
 }
 
 #[test]
@@ -205,6 +382,7 @@ fn sensitive_keys_contain_a_secret_word() {
         "DB_PASSWD",
         "SSH_PASSPHRASE",
         "DB_PWD",
+        "mysqli.default_pw",
         "SENTRY_DSN",
         "credential",
         "credentials",
@@ -514,6 +692,46 @@ fn redaction_hides_secrets_and_keeps_the_rest_of_the_line() {
         .collect::<Vec<_>>();
 
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn redaction_hides_a_signed_in_users_whole_name_password_and_digest() {
+    let redactor = Redactor::default();
+    let digest = r#"username="ana", realm="r", response="hunter2""#;
+    let lines = [
+        ("PHP_AUTH_USER=Ana Ames".to_string(), "PHP_AUTH_USER="),
+        ("PHP_AUTH_PW=two hunter2".to_string(), "PHP_AUTH_PW="),
+        (format!("PHP_AUTH_DIGEST={digest}"), "PHP_AUTH_DIGEST="),
+        (
+            format!("[PHP_AUTH_DIGEST] => {digest}"),
+            "[PHP_AUTH_DIGEST] => ",
+        ),
+        (
+            "$_SERVER['PHP_AUTH_PW'] => a, b; c & hunter2".to_string(),
+            "$_SERVER['PHP_AUTH_PW'] => ",
+        ),
+        (
+            "REDIRECT_PHP_AUTH_PW: two hunter2".to_string(),
+            "REDIRECT_PHP_AUTH_PW: ",
+        ),
+        (
+            "DB_PASSWORD= PHP_AUTH_PW=two hunter2".to_string(),
+            "DB_PASSWORD= ",
+        ),
+    ];
+
+    assert_eq!(
+        lines.each_ref().map(|(line, _)| redactor.redact(line)),
+        lines
+            .each_ref()
+            .map(|(_, shown)| format!("{shown}<redacted>"))
+    );
+    assert_eq!(
+        redactor.redact(&format!(
+            r#"{{"PHP_AUTH_DIGEST":{digest:?},"PHP_SELF":"/index.php"}}"#
+        )),
+        r#"{"PHP_AUTH_DIGEST":"<redacted>","PHP_SELF":"/index.php"}"#
+    );
 }
 
 #[test]

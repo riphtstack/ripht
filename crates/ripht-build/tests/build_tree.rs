@@ -6,7 +6,7 @@
 #![cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -19,11 +19,10 @@ use ripht_runtime_manifest::{
     ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeProfile, RuntimeTargetTriple,
 };
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 mod support;
 
-use support::TestDirectory;
+use support::{TestDirectory, sha256, write_archive};
 
 const PHP_VERSION: &str = "8.5.14";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
@@ -593,37 +592,6 @@ fn platform_inputs(root: &Path) -> static_php_cli::PlatformInputs {
 fn write_executable(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-fn write_archive(path: &Path, members: &[&str]) {
-    let mut archive = fs::File::create(path).unwrap();
-
-    archive.write_all(b"!<arch>\n").unwrap();
-
-    for member in members {
-        let body = b"fixture";
-        let header = format!(
-            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            format!("{member}/"),
-            "0",
-            "0",
-            "0",
-            "100644",
-            body.len(),
-        );
-
-        assert_eq!(header.len(), 60);
-        archive.write_all(header.as_bytes()).unwrap();
-        archive.write_all(body).unwrap();
-
-        if !body.len().is_multiple_of(2) {
-            archive.write_all(b"\n").unwrap();
-        }
-    }
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn runtime_target() -> &'static str {
