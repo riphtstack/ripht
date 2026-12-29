@@ -122,9 +122,9 @@ impl Drop for ListenerCompletion {
     }
 }
 
-fn spawn_listener<F>(future: F) -> (JoinHandle<Result<(), RuntimeError>>, ListenerAuthority)
+fn spawn_listener<F>(future: F) -> (JoinHandle<()>, ListenerAuthority)
 where
-    F: Future<Output = Result<(), RuntimeError>> + Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
 {
     let (finished, finished_receiver) = watch::channel(false);
     let task = tokio::spawn(async move {
@@ -433,8 +433,6 @@ where
             };
 
             serve_connections(listener, router, acceptor, limits, shutdown).await;
-
-            Ok(())
         });
         let drop_cleanup = drop_shutdown(
             &control,
@@ -776,12 +774,11 @@ impl Drop for RunningServer {
 }
 
 async fn finish_listener(
-    listener: Result<Result<(), RuntimeError>, JoinError>,
+    listener: Result<(), JoinError>,
     control: &HostControl,
 ) -> Result<ShutdownOutcome, ServeError> {
     let operation = match listener {
-        Ok(Ok(())) => ServeError::ListenerStopped,
-        Ok(Err(error)) => ServeError::Listener(error),
+        Ok(()) => ServeError::ListenerStopped,
         Err(error) => ServeError::ListenerTask(error),
     };
     let cleanup = control
@@ -803,7 +800,7 @@ async fn finish_listener(
 /// completes.
 async fn finish_stopped_host(
     stopped: Result<ShutdownOutcome, RuntimeError>,
-    mut listener: JoinHandle<Result<(), RuntimeError>>,
+    mut listener: JoinHandle<()>,
     deadline: impl Future<Output = ()>,
 ) -> Result<ShutdownOutcome, ServeError> {
     let finished = tokio::select! {
@@ -815,8 +812,7 @@ async fn finish_stopped_host(
         }
     };
     let listener = match finished {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) => Some(ServeError::Listener(error)),
+        Ok(()) => None,
         Err(error) if error.is_cancelled() => None,
         Err(error) => Some(ServeError::ListenerTask(error)),
     };
@@ -854,8 +850,6 @@ pub enum ServeError {
     ProvidedListener(std::io::Error),
     /// Worker startup, control, or shutdown failed.
     Runtime(RuntimeError),
-    /// The HTTP listener failed.
-    Listener(RuntimeError),
     /// The operation and its required cleanup both failed.
     Cleanup {
         /// Original operation failure.
@@ -885,7 +879,6 @@ impl fmt::Display for ServeError {
             }
             Self::ProvidedListener(error) => write!(formatter, "adopting caller listener: {error}"),
             Self::Runtime(error) => write!(formatter, "PHP host runtime failed: {error}"),
-            Self::Listener(error) => write!(formatter, "HTTP listener failed: {error}"),
             Self::Cleanup { operation, cleanup } => {
                 write!(formatter, "{operation}; host cleanup failed: {cleanup}")
             }
@@ -908,7 +901,7 @@ impl Error for ServeError {
         match self {
             Self::RouteMount(error) => Some(error),
             Self::Bind { source, .. } | Self::ProvidedListener(source) => Some(source),
-            Self::Runtime(error) | Self::Listener(error) => Some(error),
+            Self::Runtime(error) => Some(error),
             Self::Cleanup { operation, .. } => Some(operation),
             Self::ListenerTask(error) => Some(error),
             Self::RouterTransform { .. }
@@ -940,7 +933,7 @@ mod tests {
 
     #[tokio::test]
     async fn completed_listener_failure_is_paired_with_cleanup_failure() {
-        let (listener, _) = spawn_listener(async { Err(RuntimeError::RequestTimeout) });
+        let (listener, _) = spawn_listener(async { panic!("a connection's task") });
 
         let failure = finish_stopped_host(Err(RuntimeError::SupervisorClosed), listener, pending())
             .await
@@ -951,7 +944,7 @@ mod tests {
             ServeError::Cleanup {
                 operation,
                 cleanup: RuntimeError::SupervisorClosed,
-            } if matches!(*operation, ServeError::Listener(RuntimeError::RequestTimeout))
+            } if matches!(*operation, ServeError::ListenerTask(_))
         ));
     }
 
@@ -964,8 +957,6 @@ mod tests {
         let (listener, _) = spawn_listener(async move {
             tokio::time::sleep(answers).await;
             let _ = ended.send(());
-
-            Ok(())
         });
         let started = Instant::now();
         let stopped = Err(RuntimeError::SupervisorClosed);

@@ -7,15 +7,11 @@ use super::*;
 /// A client connection without an open request is closed after 75 seconds, and
 /// one whose client stops reading its answers after 60 seconds. Up to 1,024 are
 /// open at once; the one idle longest makes room for the next.
-///
-/// # Errors
-///
-/// Returns [`RuntimeError::Serve`] if the underlying axum HTTP server fails.
 pub async fn serve_router(
     listener: TcpListener,
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<(), RuntimeError> {
+) {
     serve_connections(
         listener,
         router,
@@ -24,6 +20,4 @@ pub async fn serve_router(
         shutdown,
     )
     .await;
-
-    Ok(())
 }

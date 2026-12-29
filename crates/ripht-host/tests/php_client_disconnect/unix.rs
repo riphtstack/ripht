@@ -324,7 +324,7 @@ async fn prove_disconnect_stops_the_stream() -> TestResult {
     assert_eq!(count(&marker, "client_closed"), told + 1);
 
     let _ = shutdown.send(());
-    server.await??;
+    server.await?;
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await?;
@@ -512,7 +512,7 @@ async fn server(
 ) -> TestResult<(
     std::net::SocketAddr,
     oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    tokio::task::JoinHandle<()>,
 )> {
     let router = host_router(
         runtime,

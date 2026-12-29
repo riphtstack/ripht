@@ -686,7 +686,7 @@ echo json_encode([
     assert_eq!(mapped["cookies"]["city"], "Orléans");
 
     shutdown.send(()).map_err(|_| "server already stopped")?;
-    server.await??;
+    server.await?;
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await?;

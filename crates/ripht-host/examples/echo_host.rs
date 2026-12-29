@@ -138,7 +138,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .expect("shutdown host");
     })
-    .await?;
+    .await;
 
     Ok(())
 }

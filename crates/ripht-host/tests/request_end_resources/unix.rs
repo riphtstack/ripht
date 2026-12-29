@@ -84,7 +84,7 @@ struct Served {
     address: std::net::SocketAddr,
     control: ControlSlot,
     shutdown: oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    server: tokio::task::JoinHandle<()>,
 }
 
 impl Served {
@@ -193,7 +193,7 @@ impl Served {
 
     async fn stop(self) -> Outcome {
         let _ = self.shutdown.send(());
-        self.server.await??;
+        self.server.await?;
         self.runtime
             .shutdown(ShutdownRequest::forced(Some("test complete".to_string())))
             .await?;

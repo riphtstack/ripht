@@ -306,7 +306,7 @@ async fn server(
     (
         std::net::SocketAddr,
         oneshot::Sender<()>,
-        tokio::task::JoinHandle<Result<(), RuntimeError>>,
+        tokio::task::JoinHandle<()>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -331,10 +331,10 @@ async fn server(
 async fn stop_server(
     runtime: Arc<HostRuntime<TestInit, PhpRequestPayload>>,
     shutdown: oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    server: tokio::task::JoinHandle<()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = shutdown.send(());
-    server.await??;
+    server.await?;
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await?;
