@@ -15,7 +15,7 @@
 mod support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
@@ -35,8 +35,8 @@ use ripht_php_protocol::{
 use serde_json::Value;
 
 use support::{
-    TempDirectory, exit_within, finish_within, install_current_build, json_report, output_within,
-    tempdir,
+    TempDirectory, exit_within, finish_within, install_current_build, json_report, lines,
+    listening_address, output_within, tempdir,
 };
 
 /// How long `ripht serve` may take to report its listener, worker start included.
@@ -255,27 +255,8 @@ impl Server {
     /// Starts `ripht serve` with `flags` after the log and address flags.
     fn start_with(fixture: &Fixture, flags: &[&str]) -> Self {
         let mut server = Self::spawn(fixture, flags);
-        let deadline = Instant::now() + READY_BOUND;
-        let mut seen = Vec::new();
-
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let Ok(line) = server.stderr.recv_timeout(remaining) else {
-                panic!(
-                    "ripht serve reported no listener; stderr:\n{}",
-                    seen.join("\n")
-                );
-            };
-            let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
-            seen.push(line);
-
-            if event["event"] == "server.ready"
-                && let Some(address) = event["address"].as_str()
-            {
-                server.address = address.to_owned();
-                return server;
-            }
-        }
+        server.address = listening_address(&server.stderr);
+        server
     }
 
     fn spawn(fixture: &Fixture, flags: &[&str]) -> Self {
@@ -287,16 +268,7 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("ripht serve starts");
-        let (lines, stderr) = mpsc::channel();
-        let reader = BufReader::new(child.stderr.take().expect("stderr pipe"));
-
-        thread::spawn(move || {
-            for line in reader.lines().map_while(Result::ok) {
-                if lines.send(line).is_err() {
-                    return;
-                }
-            }
-        });
+        let stderr = lines(child.stderr.take().expect("stderr pipe"));
 
         Self {
             child,
@@ -1299,37 +1271,11 @@ fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().expect("ripht serve starts");
-    let stderr = child.stderr.take().expect("stderr pipe");
-    let (etx, erx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if etx.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    let deadline = Instant::now() + READY_BOUND;
-    let mut seen = Vec::new();
-    let address = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Ok(line) = erx.recv_timeout(remaining) else {
-            panic!(
-                "ripht serve reported no listener; stderr:\n{}",
-                seen.join("\n")
-            );
-        };
-        let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
-        seen.push(line);
-        if event["event"] == "server.ready"
-            && let Some(addr) = event["address"].as_str()
-        {
-            break addr.to_owned();
-        }
-    };
+    let stderr = lines(child.stderr.take().expect("stderr pipe"));
     let server = Server {
         child,
-        address,
-        stderr: erx,
+        address: listening_address(&stderr),
+        stderr,
     };
 
     let report = server.get_json("/?case=child");

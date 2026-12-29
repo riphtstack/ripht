@@ -10,11 +10,12 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -222,6 +223,42 @@ pub fn json_output(output: &Output) -> serde_json::Value {
             String::from_utf8_lossy(&output.stdout)
         )
     })
+}
+
+/// `source`'s lines, read on their own thread, so its writer never waits on a full
+/// pipe.
+pub fn lines(source: impl Read + Send + 'static) -> Receiver<String> {
+    let (sender, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(source).lines().map_while(Result::ok) {
+            // Nobody may be reading any more, and the writer still needs a reader.
+            let _ = sender.send(line);
+        }
+    });
+    lines
+}
+
+/// The address `ripht serve` listens on, read from its JSON `log`.
+///
+/// # Panics
+///
+/// When it does not listen within 60 seconds, its workers started included.
+pub fn listening_address(log: &Receiver<String>) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(line) = log.recv_timeout(remaining) else {
+            panic!("ripht serve does not listen: {}", seen.join("\n"));
+        };
+        let event = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+        seen.push(line);
+        if event["event"] == "server.ready"
+            && let Some(address) = event["address"].as_str()
+        {
+            return address.to_owned();
+        }
+    }
 }
 
 /// Reads `source` on its own thread, so its writer never waits on a full pipe.

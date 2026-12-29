@@ -1,10 +1,9 @@
 use std::fs;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
-use std::sync::mpsc;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -994,25 +993,8 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
         .spawn()
         .unwrap();
     let mut child = ChildGuard::new(child);
-    let stderr = child.child_mut().stderr.take().unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if event["event"] == "server.ready"
-                && let Some(address) = event["address"].as_str()
-            {
-                let _ = ready_tx.send(address.to_string());
-                return;
-            }
-        }
-    });
-
-    let address = ready_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("serve did not become ready");
+    let log = support::lines(child.child_mut().stderr.take().unwrap());
+    let address = support::listening_address(&log);
     let mut request = std::net::TcpStream::connect(address).unwrap();
     request
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1076,22 +1058,8 @@ fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown()
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if line.contains("ripht listening on") {
-                let _ = ready_tx.send(());
-                return;
-            }
-        }
-    });
-
-    if ready_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("serve did not become ready");
-    }
+    let log = support::lines(child.stderr.take().unwrap());
+    support::listening_address(&log);
 
     let pid = child.id().to_string();
     let signal = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
@@ -1128,25 +1096,8 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if event["event"] == "server.ready"
-                && let Some(address) = event["address"].as_str()
-            {
-                let _ = ready_tx.send(address.to_string());
-                return;
-            }
-        }
-    });
-
-    let address = ready_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("serve did not become ready");
+    let log = support::lines(child.stderr.take().unwrap());
+    let address = support::listening_address(&log);
     let mut request = std::net::TcpStream::connect(address).unwrap();
     request
         .write_all(b"GET /hang HTTP/1.1\r\nHost: localhost\r\n\r\n")
