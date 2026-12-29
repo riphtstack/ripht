@@ -85,7 +85,8 @@ pub(crate) fn run(args: ExtArgs, config_file: Option<&Path>) -> Result<(), Box<d
             })?;
             let bundle =
                 load_configured_build(&config, !args.json).map_err(|error| report(None, *error))?;
-            let report = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
+            let report =
+                composer::check_blocking(&app, &bundle, args.composer.as_deref(), args.dev);
             render_composer_check(&report, &app, args.json)
         }
     }

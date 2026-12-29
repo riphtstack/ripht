@@ -106,7 +106,7 @@ impl fmt::Display for ProcessTopologyError {
                 )
             }
             Self::MemberMissing(pid) => {
-                write!(formatter, "advertised process {pid} is not running")
+                write!(formatter, "reported process {pid} is not running")
             }
             Self::Identity(error) => error.fmt(formatter),
         }
