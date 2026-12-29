@@ -62,9 +62,9 @@ pub enum ConfigKey {
     /// request traces (default: `[]`, env override:
     /// `RIPHT_SERVE_TRACE_EXCLUDE` as a JSON string array).
     TraceExclude,
-    /// `[serve] request_timeout` — how long a PHP request may take, its wait for a
-    /// worker included, before the server ends it and replaces its worker
-    /// (default: `30s`, env override: `RIPHT_SERVE_REQUEST_TIMEOUT`).
+    /// `[serve] request_timeout` — how long a PHP request may take, including
+    /// time waiting for a worker, before the server ends it and replaces its
+    /// worker (default: `30s`, env override: `RIPHT_SERVE_REQUEST_TIMEOUT`).
     RequestTimeout,
     /// `[serve] connection_idle_timeout` — how long a client connection may go
     /// without an active request before the server closes it (default: `75s`, env
@@ -280,8 +280,8 @@ struct IniValue {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct ServeLimits {
-    /// How long a PHP request may take, its wait for a worker included. `None`:
-    /// 30 seconds.
+    /// How long a PHP request may take, including time waiting for a worker.
+    /// `None`: 30 seconds.
     pub request_timeout: Option<Duration>,
     /// How long a client connection may go without an active request. `None`: 75
     /// seconds.
@@ -785,7 +785,7 @@ pub enum ConfigDirectory {
 /// | `[build] store` | `$RIPHT_HOME/builds` | `RIPHT_BUILD_STORE` | Directory holding the project's PHP builds |
 /// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | IP address and port to listen on; `localhost` is `127.0.0.1` |
 /// | `[serve] workers` | `1` | `RIPHT_SERVE_WORKERS` | Number of PHP workers (must be >= 1) |
-/// | `[serve] request_timeout` | `30s` | `RIPHT_SERVE_REQUEST_TIMEOUT` | Ends a PHP request that takes longer, its wait for a worker included, and replaces its worker |
+/// | `[serve] request_timeout` | `30s` | `RIPHT_SERVE_REQUEST_TIMEOUT` | Ends a PHP request that takes longer, including time waiting for a worker, and replaces its worker |
 /// | `[serve] connection_idle_timeout` | `75s` | `RIPHT_SERVE_CONNECTION_IDLE_TIMEOUT` | Closes a client connection that has no active request for this duration |
 /// | `[serve] write_timeout` | `60s` | `RIPHT_SERVE_WRITE_TIMEOUT` | Closes a client connection that reads no response bytes for this duration |
 /// | `[serve] max_connections` | `1024`, plus one for each held stream the server allows | `RIPHT_SERVE_MAX_CONNECTIONS` | Client connections open at once |

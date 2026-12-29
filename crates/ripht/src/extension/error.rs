@@ -223,7 +223,7 @@ impl fmt::Display for ExtensionError {
 
                 write!(
                     formatter,
-                    "extension {extension} declares the {capability} capability, which needs the Cargo {noun} {} of ripht",
+                    "extension {extension} declares the {capability} capability, which needs the ripht Cargo {noun} {}",
                     features.join(" and ")
                 )
             }
