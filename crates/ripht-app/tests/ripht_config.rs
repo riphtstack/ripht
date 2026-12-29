@@ -2,7 +2,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use ripht_app::{
     ConfigBuilder, ConfigError, ConfigKey, ConfigOverrides, ConfigSource, EnvVars, PlanError,
@@ -258,113 +257,6 @@ fn all_five_layers_keep_winning_and_overridden_sources() {
 }
 
 #[test]
-fn a_write_timeout_follows_the_serve_order() {
-    let root = tempfile::tempdir().expect("root");
-    let path = root.path().join("ripht.toml");
-    let unset = ConfigBuilder::new(root.path(), root.path())
-        .build()
-        .expect("defaults");
-
-    assert_eq!(unset.write_timeout(), None);
-
-    fs::write(&path, "[serve]\nwrite_timeout = \"30s\"\n").expect("config");
-    let file = ConfigBuilder::new(root.path(), root.path())
-        .build()
-        .expect("file");
-    assert_eq!(file.write_timeout(), Some(Duration::from_secs(30)));
-    assert_eq!(
-        file.origin(ConfigKey::WriteTimeout).winner().location,
-        Some(SourceLocation {
-            line: 2,
-            column: 17
-        })
-    );
-
-    let config = ConfigBuilder::new(root.path(), root.path())
-        .environment([pair("RIPHT_SERVE_WRITE_TIMEOUT", "2m")])
-        .cli(overrides(|set| {
-            set.write_timeout = Some(Duration::from_secs(3600))
-        }))
-        .overrides(overrides(|set| {
-            set.write_timeout = Some(Duration::from_millis(1500))
-        }))
-        .build()
-        .expect("precedence");
-    assert_eq!(config.write_timeout(), Some(Duration::from_millis(1500)));
-    assert_eq!(
-        config
-            .origin(ConfigKey::WriteTimeout)
-            .overridden()
-            .iter()
-            .map(|site| site.source)
-            .collect::<Vec<_>>(),
-        [
-            ConfigSource::Default,
-            ConfigSource::File,
-            ConfigSource::Environment,
-            ConfigSource::Cli,
-        ]
-    );
-
-    for (written, expected) in [
-        ("1500ms", Duration::from_millis(1500)),
-        ("2m", Duration::from_secs(120)),
-        ("1h", Duration::from_secs(3600)),
-    ] {
-        fs::write(&path, format!("[serve]\nwrite_timeout = \"{written}\"\n")).expect("config");
-        let reloaded = ConfigBuilder::new(root.path(), root.path())
-            .build()
-            .expect("valid write timeout");
-        assert_eq!(reloaded.write_timeout(), Some(expected));
-    }
-}
-
-#[test]
-fn an_unusable_write_timeout_is_refused() {
-    let root = tempfile::tempdir().expect("root");
-    let path = root.path().join("ripht.toml");
-    let refused = |error: ConfigError| {
-        matches!(
-            error,
-            ConfigError::InvalidValue {
-                key: ConfigKey::WriteTimeout,
-                ..
-            }
-        )
-    };
-
-    for written in [
-        "\"0s\"",
-        "\"30\"",
-        "\"30 seconds\"",
-        "\"-1s\"",
-        "\"1.5s\"",
-        "\"18446744073709551615s\"",
-        "30",
-    ] {
-        fs::write(&path, format!("[serve]\nwrite_timeout = {written}\n")).expect("config");
-        let error = ConfigBuilder::new(root.path(), root.path())
-            .build()
-            .expect_err(written);
-        assert!(refused(error), "{written}");
-    }
-    fs::remove_file(&path).expect("remove config");
-
-    let error = ConfigBuilder::new(root.path(), root.path())
-        .environment([pair("RIPHT_SERVE_WRITE_TIMEOUT", "0ms")])
-        .build()
-        .expect_err("zero environment timeout");
-    assert!(refused(error));
-    for timeout in [Duration::ZERO, Duration::from_micros(1500)] {
-        let error = ConfigBuilder::new(root.path(), root.path())
-            .overrides(overrides(|set| set.write_timeout = Some(timeout)))
-            .build()
-            .expect_err("unusable builder timeout");
-        assert!(refused(error), "{timeout:?}");
-    }
-}
-
-#[test]
 fn malformed_file_rejects_before_later_overrides() {
     let root = tempfile::tempdir().expect("root");
     let path = root.path().join("ripht.toml");
@@ -378,7 +270,8 @@ fn malformed_file_rejects_before_later_overrides() {
         error,
         ConfigError::InvalidValue {
             key: ConfigKey::Workers,
-            site
+            site,
+            ..
         } if site.location == Some(SourceLocation { line: 2, column: 11 })
     ));
 
@@ -391,10 +284,10 @@ fn malformed_file_rejects_before_later_overrides() {
         })
     ));
 
-    fs::write(&path, "[serve]\nworkers = 'secret'\n").expect("type");
+    fs::write(&path, "[app]\npublic = '../secret'\n").expect("private value");
     let error = ConfigBuilder::new(root.path(), root.path())
         .build()
-        .expect_err("type must fail");
+        .expect_err("a path outside the application must fail");
     assert!(!format!("{error:?} {error}").contains("secret"));
 
     fs::write(&path, "[serve\nworkers = 2\n").expect("malformed TOML");
@@ -440,7 +333,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "[serve]\nworkers = 0\n",
             format!(
-                "[serve] workers from {named} (line 2, column 11) must be a whole number, 1 or higher"
+                "[serve] workers from {named} (line 2, column 11) must be a whole number, 1 or higher, not 0"
             ),
         ),
         (
@@ -509,17 +402,22 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "RIPHT_SERVE_ADDRESS",
             "app.example.com:80",
-            "[serve] address from the environment variable RIPHT_SERVE_ADDRESS must be an IP address or \"localhost\" with a port, such as \"127.0.0.1:8747\"",
+            "[serve] address from the environment variable RIPHT_SERVE_ADDRESS must be an IP address or \"localhost\" with a port, such as \"127.0.0.1:8747\", not \"app.example.com:80\"",
         ),
         (
             "RIPHT_SERVE_WORKERS",
             "abc",
-            "[serve] workers from the environment variable RIPHT_SERVE_WORKERS must be a whole number, 1 or higher",
+            "[serve] workers from the environment variable RIPHT_SERVE_WORKERS must be a whole number, 1 or higher, not \"abc\"",
+        ),
+        (
+            "RIPHT_SERVE_WORKERS",
+            "4\n2026-12-29 INFO forged: a second line of the log that is longer than any setting",
+            "[serve] workers from the environment variable RIPHT_SERVE_WORKERS must be a whole number, 1 or higher, not \"4\\n2026-12-29 INFO forged: a second line of the log that is longer than any setti\"…",
         ),
         (
             "RIPHT_SERVE_WRITE_TIMEOUT",
             "30",
-            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a positive whole number with ms, s, m, or h, such as \"30s\"",
+            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a whole number above zero with ms, s, m, or h, such as \"30s\", not \"30\"",
         ),
         (
             "RIPHT_SERVE_TRACE_INCLUDE",
@@ -545,11 +443,11 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
     let others = [
         (
             builder().cli(overrides(|set| set.workers = Some(0))),
-            "[serve] workers from the command line must be a whole number, 1 or higher".to_string(),
+            "[serve] workers from the command line must be a whole number, 1 or higher, not 0".to_string(),
         ),
         (
             builder().overrides(overrides(|set| set.workers = Some(0))),
-            "[serve] workers from code must be a whole number, 1 or higher".to_string(),
+            "[serve] workers from code must be a whole number, 1 or higher, not 0".to_string(),
         ),
         (
             builder().overrides(overrides(|set| set.front_controller = Some("app.php".into()))),

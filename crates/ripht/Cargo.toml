@@ -78,6 +78,7 @@ windows-sys = { workspace = true, optional = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
@@ -344,6 +345,12 @@ required-features = ["serve"]
 [[test]]
 name = "app_acceptor"
 path = "tests/app_acceptor.rs"
+harness = false
+required-features = ["serve"]
+
+[[test]]
+name = "app_serve_limits"
+path = "tests/app_serve_limits.rs"
 harness = false
 required-features = ["serve"]
 

@@ -32,7 +32,7 @@ const GOODBYE: Duration = Duration::from_secs(1);
 
 /// How long the end of an answer may take to reach an HTTP/2 client that opens
 /// its window no further, once the connection is closing.
-const LAST_BYTES: Duration = Duration::from_secs(5);
+pub(super) const LAST_BYTES: Duration = Duration::from_secs(5);
 
 /// Shared by a connection's task, its transport and its requests.
 pub(super) struct Activity {
@@ -135,6 +135,13 @@ impl Activity {
     /// The server ends the connection whether or not requests are open on it.
     pub(super) fn cut_off(&self) {
         self.closed_by_server.set();
+    }
+
+    /// When the last request of an HTTP/2 connection moved on or ended.
+    pub(super) fn http2_answered_at(&self) -> Option<Instant> {
+        let state = self.lock();
+
+        (state.version == Some(Version::HTTP_2)).then_some(state.active_at)
     }
 
     /// Completes when another task calls [`Self::close`].
@@ -353,7 +360,15 @@ impl HttpBody for AnswerBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        let rest = self.rest.len() as u64;
+        let mut hint = self.body.size_hint();
+
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper.saturating_add(rest));
+        }
+        hint.set_lower(hint.lower().saturating_add(rest));
+
+        hint
     }
 }
 
@@ -662,12 +677,17 @@ mod tests {
             let activity = Arc::new(Activity::new());
             let open = OpenRequest::begin(&activity, version);
             let mut answer = AnswerBody::new(Body::from(vec![0; 2 * PIECE + 1]), open);
+            let mut left = 2 * PIECE + 1;
             let mut taken = Vec::new();
 
             while !answer.is_end_stream() {
-                let frame = answer.frame().await.expect("a frame").expect("data");
+                assert_eq!(answer.size_hint().exact(), Some(left as u64));
 
-                taken.push(frame.into_data().expect("data").len());
+                let frame = answer.frame().await.expect("a frame").expect("data");
+                let size = frame.into_data().expect("data").len();
+
+                left -= size;
+                taken.push(size);
             }
 
             assert_eq!(taken, sizes, "{version:?}");

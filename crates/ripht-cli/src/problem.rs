@@ -49,6 +49,9 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "config_front_controller_outside_public" => {
             "The front-controller script (relative to the application root, such as public/index.php) must be inside the public directory."
         }
+        "config_trusted_proxies_incomplete" => {
+            "Trusted proxies need both their networks and their headers."
+        }
         "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
         "build_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
         "build_manifest_invalid" => "The PHP build information is missing or invalid.",

@@ -1,0 +1,206 @@
+//! The limits and trusted proxies of `[serve]` in `ripht.toml` and of the
+//! `AppServer` methods, with workers linked into this program and with those of
+//! a separate PHP build. This program is the worker of both.
+
+use std::error::Error;
+use std::fs;
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use ripht::{App, AppServer, HeldStreams, PhpBuild, ServeErrorKind, TrustedProxies};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+mod support;
+
+use support::serve_fixture::{stop, write_php_build};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const SETTINGS: &str = r#"
+[serve]
+connection_idle_timeout = "1s"
+max_connections = 2
+request_body_limit = "1K"
+response_buffer_limit = "64K"
+
+[serve.trusted_proxies]
+networks = ["127.0.0.0/8"]
+headers = ["X-Forwarded-For", "X-Forwarded-Proto"]
+"#;
+
+const FRONT_CONTROLLER: &str = r"<?php
+if (isset($_GET['bytes'])) {
+    echo str_repeat('x', (int) $_GET['bytes']);
+    return;
+}
+echo implode(' ', [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTPS'] ?? 'off', strlen(file_get_contents('php://input'))]);
+";
+
+/// How long a client waits to see that it is not answered.
+const UNANSWERED: Duration = Duration::from_millis(500);
+
+fn main() -> TestResult {
+    if ripht::worker::dispatch()? {
+        return Ok(());
+    }
+    if ripht::advanced::serve::worker::is_worker_process() {
+        return Ok(ripht::advanced::serve::run_application_worker()?);
+    }
+
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+
+    fs::create_dir(root.join("public"))?;
+    fs::write(root.join("composer.json"), "{}")?;
+    fs::write(root.join("public/index.php"), FRONT_CONTROLLER)?;
+    fs::write(root.join("ripht.toml"), SETTINGS)?;
+    write_php_build(&root.join("build"), &std::env::current_exe()?)?;
+
+    tokio::runtime::Runtime::new()?.block_on(async {
+        for separate_build in [false, true] {
+            the_configuration_applies(server(root, separate_build)?).await?;
+            a_method_overrides_the_configuration(server(root, separate_build)?).await?;
+            a_timeout_of_zero_is_an_invalid_setting(|| server(root, separate_build)).await?;
+        }
+
+        Ok(())
+    })
+}
+
+/// It allows held streams, for which a default connection limit has room.
+fn server(root: &Path, separate_build: bool) -> TestResult<AppServer> {
+    let server = App::discover(root)?
+        .load_config()?
+        .serve("127.0.0.1:0")
+        .workers(1)
+        .held_streams(HeldStreams::default());
+
+    Ok(match separate_build {
+        true => server.worker_source(PhpBuild::open(root.join("build"))?),
+        false => server,
+    })
+}
+
+async fn the_configuration_applies(server: AppServer) -> TestResult {
+    let server = server.start().await?;
+    let address = server.local_address();
+
+    let answer = post(address, 1024).await?;
+    assert!(answer.ends_with("203.0.113.9 on 1024"), "{answer}");
+    let answer = post(address, 1025).await?;
+    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+    for (bytes, status) in [(65_536, "200"), (65_537, "502")] {
+        let answer = exchange(address, &format!("GET /?bytes={bytes}"), "").await?;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{bytes} bytes: {:?}",
+            answer.lines().next()
+        );
+    }
+
+    let mut idle = TcpStream::connect(address).await?;
+    let connected_at = Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), idle.read(&mut [0])).await??;
+    assert!(connected_at.elapsed() >= Duration::from_millis(900));
+
+    let uploads = [upload(address).await?, upload(address).await?];
+    the_next_client_waits_for(uploads, address).await?;
+
+    let control = server.control();
+    stop(server, control).await
+}
+
+async fn a_method_overrides_the_configuration(server: AppServer) -> TestResult {
+    let server = server
+        .request_body_limit(NonZeroUsize::new(2048).ok_or("zero")?)
+        .trusted_proxies(TrustedProxies::default())
+        .max_connections(NonZeroUsize::MIN)
+        .start()
+        .await?;
+    let address = server.local_address();
+
+    let answer = post(address, 1025).await?;
+    assert!(answer.ends_with("127.0.0.1 off 1025"), "{answer}");
+    the_next_client_waits_for([upload(address).await?], address).await?;
+
+    let control = server.control();
+    stop(server, control).await
+}
+
+async fn a_timeout_of_zero_is_an_invalid_setting(
+    server: impl Fn() -> TestResult<AppServer>,
+) -> TestResult {
+    for refused in [
+        server()?.connection_idle_timeout(Duration::ZERO),
+        server()?.write_timeout(Duration::ZERO),
+        server()?.request_body_timeout(Duration::ZERO),
+    ] {
+        let error = refused.start().await.err().ok_or("a timeout of zero")?;
+
+        assert!(
+            error.to_string().contains("zero")
+                && matches!(error, ripht::Error::Serve(ref error) if error.kind() == ServeErrorKind::Pool),
+            "{error:?}"
+        );
+    }
+
+    Ok(())
+}
+
+/// The open `uploads` take every connection the server allows.
+async fn the_next_client_waits_for<const COUNT: usize>(
+    uploads: [TcpStream; COUNT],
+    address: SocketAddr,
+) -> TestResult {
+    let mut next = std::pin::pin!(post(address, 1));
+
+    assert!(
+        tokio::time::timeout(UNANSWERED, &mut next).await.is_err(),
+        "{COUNT} open connections left room for another"
+    );
+    drop(uploads);
+
+    let answer = tokio::time::timeout(Duration::from_secs(20), next).await??;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    Ok(())
+}
+
+/// A request whose body does not arrive whole.
+async fn upload(address: SocketAddr) -> TestResult<TcpStream> {
+    let mut client = TcpStream::connect(address).await?;
+
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhalf")
+        .await?;
+
+    Ok(client)
+}
+
+/// Posts `length` bytes as a proxy does for a client that uses HTTPS.
+async fn post(address: SocketAddr, length: usize) -> TestResult<String> {
+    exchange(address, "POST /", &"x".repeat(length)).await
+}
+
+async fn exchange(address: SocketAddr, request: &str, body: &str) -> TestResult<String> {
+    let mut client = TcpStream::connect(address).await?;
+    let mut answer = String::new();
+
+    client
+        .write_all(
+            format!(
+                "{request} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    client.read_to_string(&mut answer).await?;
+
+    Ok(answer)
+}

@@ -1,27 +1,30 @@
 use std::ffi::OsString;
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::Router;
 use ripht_host::{
-    Acceptor, HeldStreams, HostRouterConfig, ListenerSource, PhpBuild, PhpPool, ProcessModel,
-    ServeResolver, TraceSample, TransportAcceptor, WorkerCommand,
+    Acceptor, HeldStreams, ListenerSource, PhpBuild, PhpPool, ProcessModel, ServeResolver,
+    TraceSample, TransportAcceptor, TrustedProxies, WorkerCommand,
 };
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
 
 use crate::app::RuntimeIdentity;
 use crate::app::php_ini::{self, PhpIniEntry};
+use crate::config::ServeLimits;
 use crate::{App, EnvVars, Result};
 use crate::{RollRequest, ShutdownRequest};
 
 use super::{
     APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError,
     HELD_STREAMS_WORKER_ENV, LINKED_WORKER_ENV, PoolConfig, RouterTransform, RunningServer,
-    ServeError, ServeErrorKind, StandardPhpAdapter, TracePatterns, WorkerCount, is_reserved_env,
-    observed_protocol_failure, project_resolver_config, take_worker_markers,
+    ServeError, ServeErrorKind, StandardPhpAdapter, TracePatterns, WorkerCount, configured_router,
+    is_reserved_env, limit_bodies, limit_connections, observed_protocol_failure,
+    project_resolver_config, take_worker_markers,
 };
 
 use super::server_signals::{ServerSignal, ServerSignals};
@@ -126,7 +129,23 @@ impl From<PhpBuild> for WorkerSource {
 /// | [`process_model(m)`](Self::process_model) | `Fork` (`Exec` on Windows) | `Fork` forks workers from one template process with shared OPcache; `Exec` starts PHP separately per worker |
 /// | [`traced_workers(n)`](Self::traced_workers) | all workers when tracing | Enables the PHP call tracer on only `n` workers |
 /// | [`trace_sample(s)`](Self::trace_sample) | every request | Chooses which requests traced workers record |
-/// | [`write_timeout(d)`](Self::write_timeout) | `60 s` | Closes a client connection that takes no bytes of its answers for `d` |
+///
+/// # Limits at a glance
+///
+/// | Setting | Default | What happens |
+/// |---|---|---|
+/// | [`connection_idle_timeout(d)`](Self::connection_idle_timeout) | `75 s` | Closes a client connection that has no active request for `d` |
+/// | [`write_timeout(d)`](Self::write_timeout) | `60 s` | Closes a client connection that reads no response bytes for `d` |
+/// | [`max_connections(n)`](Self::max_connections) | `1024`, plus one for each held stream allowed | Closes the longest-idle connection to make room; new clients wait while none is idle |
+/// | [`request_body_limit(n)`](Self::request_body_limit) | 128 MiB | Returns `413` for a larger request body |
+/// | [`request_body_budget(n)`](Self::request_body_budget) | four times the limit | Returns `503` when active request bodies together need more |
+/// | [`request_body_timeout(d)`](Self::request_body_timeout) | `60 s` | Returns `408` when a request body sends nothing for `d` |
+/// | [`response_buffer_limit(n)`](Self::response_buffer_limit) | 128 MiB | Returns `502` when one buffered response is larger |
+/// | [`response_buffer_budget(n)`](Self::response_buffer_budget) | four times the limit | Returns `503` when buffered responses together need more |
+/// | [`trusted_proxies(p)`](Self::trusted_proxies) | none | Shows PHP the client that these reverse proxies name |
+///
+/// After [`App::load_config`], `[serve]` in `ripht.toml` and its `RIPHT_SERVE_*`
+/// variables set each of these too; a method here overrides them.
 ///
 /// Crashed workers (for example from a segfault in a C extension) are replaced
 /// automatically while the remaining workers keep serving.
@@ -181,9 +200,14 @@ impl From<PhpBuild> for WorkerSource {
 /// | `pm.max_requests = 500` | `.max_requests(500)` |
 /// | `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))` |
 /// | `listen.backlog` | `.queue(n)` (full queue returns `503`) |
+/// | `client_max_body_size 128m;`, `client_body_timeout 60s;` | `.request_body_limit(bytes)`, `.request_body_timeout(Duration::from_secs(60))` |
+/// | `keepalive_timeout 75s;`, `client_header_timeout 60s;` | `.connection_idle_timeout(Duration::from_secs(75))` |
+/// | `send_timeout 60s;` | `.write_timeout(Duration::from_secs(60))` |
+/// | `worker_connections 1024;` | `.max_connections(n)` |
+/// | `set_real_ip_from 10.0.0.0/8;`, `real_ip_header X-Forwarded-For;` | [`.trusted_proxies(p)`](Self::trusted_proxies) |
 /// | `php.ini` / `php_admin_value` | `PHPRC` env var / `[php.ini]` in `ripht.toml` or [`App::php_ini`] |
 /// | `systemctl reload php-fpm` | `kill -HUP` (Unix) or [`crate::HostControl::roll_workers`] |
-/// | TLS termination | Reverse proxy (Caddy/nginx/ALB) setting `X-Forwarded-For` and `X-Forwarded-Proto` (configure trusted proxies in your PHP app and restrict direct access to Ripht's port), or terminate TLS directly with [`acceptor`](Self::acceptor) |
+/// | TLS termination | Reverse proxy (Caddy/nginx/ALB) setting `X-Forwarded-For` and `X-Forwarded-Proto`, named in [`trusted_proxies`](Self::trusted_proxies), or terminate TLS directly with [`acceptor`](Self::acceptor) |
 ///
 /// Session cookies, multipart uploads (`$_FILES`), `header()`, and
 /// `fastcgi_finish_request()` work as expected, with four small differences
@@ -209,7 +233,6 @@ pub struct AppServer {
     settings: PoolSettings,
     router_transform: Option<RouterTransform>,
     acceptor: Option<TransportAcceptor>,
-    write_timeout: Option<Duration>,
     #[cfg(feature = "watch")]
     reload_paths: Vec<PathBuf>,
 }
@@ -287,6 +310,8 @@ struct PoolSettings {
     traced_workers: Option<u32>,
     trace_sample: Option<TraceSample>,
     held_streams: Option<HeldStreams>,
+    limits: ServeLimits,
+    trusted_proxies: Option<TrustedProxies>,
 }
 
 impl App {
@@ -305,7 +330,6 @@ impl App {
             settings: PoolSettings::default(),
             router_transform: None,
             acceptor: None,
-            write_timeout: None,
             #[cfg(feature = "watch")]
             reload_paths: Vec::new(),
         }
@@ -457,6 +481,8 @@ impl AppServer {
     ///   PHP that has served a request takes no more functions, and the workers
     ///   run the same `main`.
     /// - See [`HostRouterConfig::held_streams`] for the complete grant rules.
+    ///
+    /// [`HostRouterConfig::held_streams`]: crate::advanced::serve::HostRouterConfig::held_streams
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
         self.settings.held_streams = Some(limits);
         self
@@ -506,10 +532,9 @@ impl AppServer {
         self
     }
 
-    /// Closes a client connection that takes no bytes of its answers for
-    /// `timeout` (default: 60 seconds, or `[serve] write_timeout` in
-    /// `ripht.toml` when loaded with [`App::load_config`]; this method
-    /// overrides the config file).
+    /// Closes a client connection that reads no response bytes for `timeout`
+    /// (default: 60 seconds, or `[serve] write_timeout` in `ripht.toml` when
+    /// loaded with [`App::load_config`]; this method overrides the config file).
     ///
     /// Every completed write starts the time anew, and a request that waits for
     /// PHP, such as a quiet held stream, is never closed. Behind an
@@ -519,7 +544,113 @@ impl AppServer {
     /// reads one stream keeps the others. Startup refuses a zero timeout before
     /// binding.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
-        self.write_timeout = Some(timeout);
+        self.settings.limits.write_timeout = Some(timeout);
+        self
+    }
+
+    /// Closes a client connection that has no active request for `timeout`
+    /// (default: 75 seconds, or `[serve] connection_idle_timeout`).
+    ///
+    /// Covers a client that sends nothing, one that never completes a request's
+    /// headers, and a kept-alive connection between requests. An open request or
+    /// event stream is never idle, however long it takes. Startup refuses a zero
+    /// timeout before binding.
+    pub fn connection_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.limits.connection_idle_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the maximum number of client connections open at once, including TLS
+    /// handshakes, WebSockets and held streams (default: 1,024 plus one for each
+    /// held stream [`held_streams`](Self::held_streams) allows, or `[serve]
+    /// max_connections`).
+    ///
+    /// When all places are taken, the connection idle longest is closed for the
+    /// next client; while none is idle, new clients wait in the operating
+    /// system's queue. A number set here is exact, so leave room in it for the
+    /// held streams.
+    pub fn max_connections(mut self, connections: NonZeroUsize) -> Self {
+        self.settings.limits.max_connections = Some(connections);
+        self
+    }
+
+    /// Sets the largest request body in bytes (default: 128 MiB, or `[serve]
+    /// request_body_limit`). A larger one gets `413`.
+    ///
+    /// PHP's own `post_max_size` and `upload_max_filesize` still apply.
+    pub fn request_body_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.settings.limits.request_body_limit = Some(limit);
+        self
+    }
+
+    /// Sets the bytes all request bodies share while they arrive (default: four
+    /// times the limit, or `[serve] request_body_budget`). See
+    /// [`HostRouterConfig::request_body_budget`].
+    ///
+    /// [`HostRouterConfig::request_body_budget`]: crate::advanced::serve::HostRouterConfig::request_body_budget
+    pub fn request_body_budget(mut self, budget: NonZeroUsize) -> Self {
+        self.settings.limits.request_body_budget = Some(budget);
+        self
+    }
+
+    /// Sets how long the server waits for the next bytes of a request body
+    /// before it answers `408` (default: 60 seconds, or `[serve]
+    /// request_body_timeout`). See [`HostRouterConfig::request_body_timeout`].
+    ///
+    /// [`HostRouterConfig::request_body_timeout`]: crate::advanced::serve::HostRouterConfig::request_body_timeout
+    pub fn request_body_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.limits.request_body_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the largest buffered response in bytes (default: 128 MiB, or
+    /// `[serve] response_buffer_limit`). Event streams are not buffered. See
+    /// [`HostRouterConfig::response_buffer_limit`].
+    ///
+    /// [`HostRouterConfig::response_buffer_limit`]: crate::advanced::serve::HostRouterConfig::response_buffer_limit
+    pub fn response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.settings.limits.response_buffer_limit = Some(limit);
+        self
+    }
+
+    /// Sets the bytes all buffered responses share (default: four times the
+    /// limit, or `[serve] response_buffer_budget`). See
+    /// [`HostRouterConfig::response_buffer_budget`].
+    ///
+    /// [`HostRouterConfig::response_buffer_budget`]: crate::advanced::serve::HostRouterConfig::response_buffer_budget
+    pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
+        self.settings.limits.response_buffer_budget = Some(budget);
+        self
+    }
+
+    /// Sets the reverse proxies whose `X-Forwarded-*` headers are trusted
+    /// (default: none, or `[serve.trusted_proxies]`).
+    ///
+    /// For a request from one of them, PHP sees the client the headers name in
+    /// `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT`. The headers of any
+    /// other client change nothing.
+    ///
+    /// Name only the proxy's own addresses, and only headers it overwrites or
+    /// appends to. A client inside a named network, or one whose header the proxy
+    /// passes on untouched, chooses the address PHP sees.
+    ///
+    /// ```rust,no_run
+    /// use std::error::Error;
+    ///
+    /// use ripht::{App, ForwardedHeader, ProxyNetwork, TrustedProxies};
+    ///
+    /// fn main() -> Result<(), Box<dyn Error>> {
+    ///     let proxy = ProxyNetwork::new([10, 0, 0, 7].into(), 32)?;
+    ///     let headers = [ForwardedHeader::For, ForwardedHeader::Proto];
+    ///     App::discover("hello")?
+    ///         .serve("0.0.0.0:8747")
+    ///         .trusted_proxies(TrustedProxies::new([proxy], headers))
+    ///         .run()?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn trusted_proxies(mut self, proxies: TrustedProxies) -> Self {
+        self.settings.trusted_proxies = Some(proxies);
         self
     }
 
@@ -684,20 +815,15 @@ impl AppServer {
         )?;
         let listener = self.address.0?;
         let trace_patterns = trace_patterns(&self.app)?;
-        let write_timeout = self.write_timeout.or_else(|| {
-            self.app
-                .config
-                .as_ref()
-                .and_then(ripht_app::Config::write_timeout)
-        });
 
         match self.source {
             WorkerSource::Linked => {
                 let mut server = linked_builder(&self.app, pool, trace_patterns, &self.settings)?
                     .listener(listener);
-                if let Some(timeout) = write_timeout {
-                    server = server.write_timeout(timeout);
+                if let Some(config) = &self.app.config {
+                    server = limit_connections(server, config.limits());
                 }
+                server = limit_connections(server, &self.settings.limits);
                 if let Some(transform) = self.router_transform {
                     server = server.router_transform(transform);
                 }
@@ -740,10 +866,10 @@ impl AppServer {
                 if let Some(limits) = self.settings.held_streams {
                     server = server.held_streams(limits);
                 }
-                if let Some(timeout) = write_timeout {
-                    server = server.write_timeout(timeout);
+                if let Some(proxies) = self.settings.trusted_proxies {
+                    server = server.trusted_proxies(proxies);
                 }
-                let server = server.start().await?;
+                let server = server.set_limits(&self.settings.limits).start().await?;
                 #[cfg(feature = "watch")]
                 reload.roll_on_change(server.control());
                 Ok(server)
@@ -973,11 +1099,12 @@ fn linked_builder(
             .collect(),
         None => commands,
     };
-    let mut router = HostRouterConfig::new(
-        super::NonZeroUsize::new(super::DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
-    );
+    let mut router = limit_bodies(configured_router(app.config.as_ref()), &settings.limits);
     if let Some(limits) = settings.held_streams {
         router = router.held_streams(limits);
+    }
+    if let Some(proxies) = settings.trusted_proxies.clone() {
+        router = router.trusted_proxies(proxies);
     }
     let mut server: LinkedBuilder = ripht_host::ServerBuilder::unbound(
         pool,

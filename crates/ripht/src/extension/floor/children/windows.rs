@@ -5,6 +5,7 @@
 //! parent  lock_spawns()
 //!         -> mark socket, NUL stdin, stdout, stderr inheritable
 //!         -> CreateProcessW with PROC_THREAD_ATTRIBUTE_HANDLE_LIST = [those 4]
+//!            and PROC_THREAD_ATTRIBUTE_JOB_LIST = [the children's job]
 //!         -> clear inheritable flag on all 4 handles
 //!         -> return (pid, OwnedHandle)
 //! child   verify SO_TYPE == SOCK_STREAM and loopback peer
@@ -27,6 +28,7 @@ use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
 };
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use socket2::{SockRef, Type};
@@ -41,11 +43,17 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+use windows_sys::Win32::System::JobObjects::{
+    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute,
 };
 
 use super::{
@@ -59,11 +67,12 @@ use super::{
 /// The child inherits exactly four handles: stdin on `NUL`, duplicates of the
 /// parent's stdout and stderr (`NUL` for a stream the parent does not have), and
 /// `child_end`, which keeps its value in the child. Every listed handle is
-/// non-inheritable again in this process when this returns.
+/// non-inheritable again in this process when this returns. The child is in
+/// [`children_job`] from its first instruction, so it never outlives this process.
 ///
 /// # Errors
 ///
-/// Returns the error a handle or spawn call reported, or `InvalidInput` for an
+/// Returns the error a handle, job or spawn call reported, or `InvalidInput` for an
 /// argument holding a quote; nothing was started then.
 pub(super) fn spawn(
     program: &Path,
@@ -90,7 +99,9 @@ pub(super) fn spawn(
         stderr.as_raw_handle(),
     ];
 
-    let mut attributes = AttributeList::with_handles(&inherited)?;
+    let jobs = [children_job()?];
+
+    let mut attributes = AttributeList::new(&inherited, &jobs)?;
     // SAFETY: an all-zero `STARTUPINFOEXW` is a valid value; every field the call
     // reads is set below.
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -117,7 +128,7 @@ pub(super) fn spawn(
         // SAFETY: every pointer is valid for the call: `application`, `directory`
         // and `environment` are NUL-terminated and outlive it, `command_line` is a
         // writable NUL-terminated buffer, `startup` names an initialized attribute
-        // list whose handle array (`inherited`) outlives the call, and
+        // list whose arrays (`inherited`, `jobs`) outlive the call, and
         // `information` is a valid out pointer.
         let created = unsafe {
             CreateProcessW(
@@ -159,6 +170,60 @@ pub(super) fn spawn(
     Ok((information.dwProcessId, process))
 }
 
+/// The job every child of this process is in. It mirrors the operating system's one
+/// handle table per process: Windows closes this handle, the job's only one, when the
+/// process ends for any reason, and that ends the children.
+static CHILDREN_JOB: OnceLock<OwnedHandle> = OnceLock::new();
+
+/// Returns [`CHILDREN_JOB`], created on the first call.
+fn children_job() -> io::Result<HANDLE> {
+    if let Some(job) = CHILDREN_JOB.get() {
+        return Ok(job.as_raw_handle());
+    }
+
+    let job = kill_on_close_job()?;
+
+    Ok(CHILDREN_JOB.get_or_init(|| job).as_raw_handle())
+}
+
+/// A job object whose last handle closing ends every process in it.
+///
+/// What a process in it starts is not in it, so a program a child starts can outlive
+/// the child. A job this process is in keeps that program, unless it allows breakaway
+/// too.
+fn kill_on_close_job() -> io::Result<OwnedHandle> {
+    // SAFETY: null attributes and name create an unnamed, non-inheritable job.
+    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: `CreateJobObjectW` succeeded, so `handle` is open and owned here.
+    let job = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+    // SAFETY: an all-zero limit structure is a valid value.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+
+    // SAFETY: `job` is open and `limits` is the structure this class reads.
+    let set = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast::<c_void>(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(job)
+}
+
 /// Sets `HANDLE_FLAG_INHERIT` on every handle in `handles`, stopping at the first
 /// failure.
 fn set_inheritable(handles: &[HANDLE]) -> io::Result<()> {
@@ -187,20 +252,20 @@ fn clear_inheritable(handles: &[HANDLE]) {
     }
 }
 
-/// A `PROC_THREAD_ATTRIBUTE_LIST` holding one `HANDLE_LIST`, deleted on drop. The
-/// handle array it points at must outlive every use of the list.
+/// A `PROC_THREAD_ATTRIBUTE_LIST` holding a `HANDLE_LIST` and a `JOB_LIST`, deleted on
+/// drop. The arrays it points at must outlive every use of the list.
 struct AttributeList {
     storage: Vec<usize>,
 }
 
 impl AttributeList {
-    fn with_handles(handles: &[HANDLE]) -> io::Result<Self> {
+    fn new(handles: &[HANDLE], jobs: &[HANDLE]) -> io::Result<Self> {
         let mut size = 0_usize;
 
         // SAFETY: a null list with a size out pointer only reports the size needed;
         // the call fails with `ERROR_INSUFFICIENT_BUFFER` by design.
         unsafe {
-            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &raw mut size);
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &raw mut size);
         }
 
         let mut list = Self {
@@ -209,7 +274,7 @@ impl AttributeList {
 
         // SAFETY: `storage` is a writable, pointer-aligned buffer of at least
         // `size` bytes, as the sizing call asked.
-        if unsafe { InitializeProcThreadAttributeList(list.as_mut_ptr(), 1, 0, &raw mut size) } == 0
+        if unsafe { InitializeProcThreadAttributeList(list.as_mut_ptr(), 2, 0, &raw mut size) } == 0
         {
             // Nothing was initialized, so `Drop` must not delete the list.
             list.storage = Vec::new();
@@ -217,16 +282,23 @@ impl AttributeList {
             return Err(io::Error::last_os_error());
         }
 
-        // SAFETY: the list is initialized; `handles` is valid for
-        // `size_of_val(handles)` bytes and the caller keeps it alive while the list
+        list.update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+        list.update(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)?;
+
+        Ok(list)
+    }
+
+    fn update(&mut self, attribute: u32, values: &[HANDLE]) -> io::Result<()> {
+        // SAFETY: the list is initialized; `values` is valid for
+        // `size_of_val(values)` bytes and the caller keeps it alive while the list
         // is used.
         let updated = unsafe {
             UpdateProcThreadAttribute(
-                list.as_mut_ptr(),
+                self.as_mut_ptr(),
                 0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast::<c_void>(),
-                size_of_val(handles),
+                attribute as usize,
+                values.as_ptr().cast::<c_void>(),
+                size_of_val(values),
                 std::ptr::null_mut(),
                 std::ptr::null(),
             )
@@ -236,7 +308,7 @@ impl AttributeList {
             return Err(io::Error::last_os_error());
         }
 
-        Ok(list)
+        Ok(())
     }
 
     fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
@@ -556,8 +628,8 @@ mod tests {
         flags & HANDLE_FLAG_INHERIT != 0
     }
 
-    /// The child runs in the named directory and is reaped through its handle, and
-    /// the socket it was handed is non-inheritable again in the parent.
+    /// The child runs in the named directory and is reaped through its handle. Nothing
+    /// else this process starts inherits the child's socket or the children's job.
     #[test]
     fn a_spawned_child_is_reaped_through_its_handle() {
         let directory = tempfile::tempdir().expect("directory");
@@ -576,6 +648,7 @@ mod tests {
 
         assert_ne!(pid, 0);
         assert!(!inheritable(child_end.as_raw_socket() as usize as HANDLE));
+        assert!(!inheritable(children_job().expect("job")));
 
         // SAFETY: `process` is an open process handle for both calls, and `code` is a
         // valid out pointer.

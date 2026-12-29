@@ -298,8 +298,8 @@ where
         self
     }
 
-    /// Closes a client connection that takes no bytes of its answers for
-    /// `timeout` (default: 60 seconds).
+    /// Closes a client connection that reads no response bytes for `timeout`
+    /// (default: 60 seconds).
     ///
     /// Frees the sockets and [`HeldStreams`](crate::HeldStreams) slots of
     /// clients that stop reading without closing TCP. Every completed write
@@ -575,6 +575,9 @@ where
     A::Response: Send + 'static,
 {
     fn prepare_router(&mut self) -> Result<Option<(Router, LatePhp)>, ServeError> {
+        if self.router.request_body_timeout.is_zero() {
+            return Err(ServeError::RequestBodyTimeout);
+        }
         ensure_valid_mounts(&self.mounts, self.router.status_path())
             .map_err(ServeError::RouteMount)?;
 
@@ -870,6 +873,8 @@ pub enum ServeError {
     WriteTimeout(Duration),
     /// The connection idle timeout is zero or too long for the timer.
     ConnectionIdleTimeout(Duration),
+    /// The request body timeout is zero.
+    RequestBodyTimeout,
 }
 
 impl fmt::Display for ServeError {
@@ -897,6 +902,9 @@ impl fmt::Display for ServeError {
                 formatter,
                 "connection idle timeout {timeout:?} must be greater than zero and short enough for the timer"
             ),
+            Self::RequestBodyTimeout => {
+                formatter.write_str("request body timeout must be greater than zero")
+            }
         }
     }
 }
@@ -912,7 +920,8 @@ impl Error for ServeError {
             Self::RouterTransform { .. }
             | Self::ListenerStopped
             | Self::WriteTimeout(_)
-            | Self::ConnectionIdleTimeout(_) => None,
+            | Self::ConnectionIdleTimeout(_)
+            | Self::RequestBodyTimeout => None,
         }
     }
 }
