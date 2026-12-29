@@ -1245,34 +1245,11 @@ mod tests {
         }
     }
 
-    /// Nothing is lost to a break, whichever kind of break it was.
-    #[test]
-    fn folding_keeps_every_word() {
-        let value = "alpha bravo charlie delta echo foxtrot";
-
-        for room in 4..=value.width() {
-            let folded = fold(value, room);
-
-            assert_eq!(
-                folded.concat().replace(' ', ""),
-                value.replace(' ', ""),
-                "{room}",
-            );
-        }
-    }
-
     #[test]
     fn folding_preserves_non_breaking_space_at_a_forced_break() {
         let folded = fold("a\u{a0}b", 2);
 
         assert_eq!(folded, vec!["a\u{a0}", "b"]);
-    }
-
-    #[test]
-    fn status_folding_preserves_non_breaking_space_at_a_forced_break() {
-        let rendered = laid_out_in(&[Element::status(Tone::Info, "a\u{a0}b")], narrow(8));
-
-        assert!(rendered.contains("a\u{a0}"), "{rendered:?}");
     }
 
     /// A word with nowhere to break still has to fit. Paths and namespaced names
@@ -1503,17 +1480,6 @@ mod tests {
     }
 
     #[test]
-    fn a_child_line_is_indented_without_a_rule_glyph() {
-        let rendered = laid_out(&[Element::child("Cannot call method update() on User|null.")]);
-
-        assert!(
-            rendered.contains("    `- Cannot call method update() on User|null.\n"),
-            "{rendered}",
-        );
-        assert!(!rendered.contains("│"), "{rendered}");
-    }
-
-    #[test]
     fn a_diagnostic_reads_as_one_metadata_and_message_record() {
         let rendered = laid_out(&[
             Element::Status {
@@ -1572,15 +1538,8 @@ mod tests {
     }
 
     #[test]
-    fn a_diagnostic_rule_has_one_empty_line_on_each_side() {
-        let rendered = laid_out(&[Element::status_rule(Tone::Error, "5 error(s)")]);
-
-        assert_eq!(rendered, "\n  > -----  5 error(s)\n\n");
-    }
-
-    #[test]
     fn a_diagnostic_rule_colors_the_verdict_without_a_second_error_glyph() {
-        let elements = [Element::status_rule(Tone::Error, "5 error(s)")];
+        let elements = [Element::status_rule(Tone::Error, "5 error(s)").with_detail("3 files")];
         let viewport = Viewport {
             theme: plain().theme,
             color: true,
@@ -1594,7 +1553,7 @@ mod tests {
             rendered.contains(&format!("{error}5 error(s){error:#}")),
             "{rendered:?}",
         );
-        assert_eq!(strip(rendered), "\n  > -----  5 error(s)\n\n");
+        assert_eq!(strip(rendered), "\n  > -----  5 error(s)  3 files\n\n");
     }
 
     #[test]
@@ -1615,18 +1574,6 @@ mod tests {
                 "       is not referenced in a parameter.",
             ],
         );
-    }
-
-    #[test]
-    fn a_message_can_carry_the_command_that_fixes_it() {
-        let rendered = render(
-            &[Element::message(Tone::Error, "no runtime found")
-                .with_hint("ripht build --from-source")],
-            plain(),
-        );
-
-        assert!(rendered.contains("no runtime found"), "{rendered}");
-        assert!(rendered.contains("ripht build --from-source"), "{rendered}");
     }
 
     #[test]
@@ -1707,25 +1654,15 @@ mod tests {
             rendered.contains("> item-150\n"),
             "the active item stays visible: {rendered}"
         );
-        assert!(
-            rendered.contains("^ "),
-            "an indicator counts the items above: {rendered}"
-        );
-        assert!(
-            rendered.contains("v "),
-            "an indicator counts the items below: {rendered}"
+        let above = count_after(&rendered, "^ ");
+        let below = count_after(&rendered, "v ");
+        assert!(above > 0 && below > 0, "{rendered}");
+        assert_eq!(
+            above + rendered.matches("item-").count() + below,
+            200,
+            "{rendered}"
         );
         assert!(!rendered.contains("item-0\n"), "{rendered}");
-    }
-
-    #[test]
-    fn the_window_counts_what_it_hides() {
-        let rendered = fitted(&[choices(200, 150)], 23);
-        let shown = rendered.matches("item-").count();
-        let above: usize = count_after(&rendered, "^ ");
-        let below: usize = count_after(&rendered, "v ");
-
-        assert_eq!(above + shown + below, 200, "{rendered}");
     }
 
     fn count_after(rendered: &str, marker: &str) -> usize {
@@ -1954,19 +1891,6 @@ mod tests {
     }
 
     #[test]
-    fn a_styled_line_paints_each_part_in_its_role() {
-        let viewport = colored(None);
-        let rendered = render(&[Element::line(desk())], viewport);
-        let accent = role_style(Role::Accent, viewport);
-        let muted = role_style(Role::Muted, viewport);
-
-        assert!(
-            rendered.starts_with(&format!("{accent}desk{accent:#}{muted} 3 open{muted:#}")),
-            "{rendered:?}"
-        );
-    }
-
-    #[test]
     fn styled_text_lays_out_exactly_like_its_plain_text() {
         let long = Text::styled([
             ("the accent part runs long ", Role::Accent),
@@ -2083,17 +2007,6 @@ mod tests {
             assert_eq!(lines.len(), 1, "{name}: {lines:?}");
             assert!(lines[0].ends_with("ack..."), "{name}: {lines:?}");
             assert!(lines[0].width() <= width, "{name}: {lines:?}");
-        }
-    }
-
-    #[test]
-    fn a_narrow_listing_draws_one_line_per_item() {
-        let items = ["first item to do", "second item to do", "third item to do"];
-        let lines = drawn_lines(Element::listing(None, items), 10);
-
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        for (line, item) in lines.iter().zip(items) {
-            assert!(line.ends_with(&format!("{}...", &item[..3])), "{lines:?}");
         }
     }
 

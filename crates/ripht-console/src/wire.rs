@@ -545,15 +545,11 @@ mod tests {
     }
 
     #[test]
-    fn refuses_the_previous_wire_version() {
-        let error = decode_str(r#"{"v":2,"elements":[]}"#).unwrap_err();
-        assert!(error.contains("version 2"), "{error}");
-    }
-
-    #[test]
-    fn refuses_an_unknown_version_without_panicking() {
-        let error = decode_str(r#"{"v":99,"elements":[]}"#).unwrap_err();
-        assert!(error.contains("version 99"), "{error}");
+    fn refuses_every_other_wire_version() {
+        for version in [2, 99] {
+            let error = decode_str(&format!(r#"{{"v":{version},"elements":[]}}"#)).unwrap_err();
+            assert!(error.contains(&format!("version {version}")), "{error}");
+        }
     }
 
     #[test]
@@ -618,7 +614,8 @@ mod tests {
                 {"size":{"fixed":2},"element":{"kind":"layout","direction":"row","gap":0,"children":[
                     {"size":{"grow":1},"element":{"kind":"child","text":{"text":"a","muted":false}}}
                 ]}},
-                {"size":{"grow":3},"element":{"kind":"child","text":{"text":"b","muted":false}}}
+                {"size":{"grow":3},"element":{"kind":"child","text":{"text":"b","muted":false}}},
+                {"size":{"fit":true},"element":{"kind":"child","text":{"text":"c","muted":false}}}
             ]}]}"#,
         )
         .unwrap();
@@ -640,6 +637,7 @@ mod tests {
             }
         ));
         assert_eq!(children[1].0, Size::Grow(3));
+        assert_eq!(children[2].0, Size::Fit);
     }
 
     #[test]
@@ -706,19 +704,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(extra.contains("glyph"), "{extra}");
-    }
-
-    #[test]
-    fn decodes_a_fit_size() {
-        let decoded = decode_str(
-            r#"{"v":3,"elements":[{"kind":"layout","direction":"column","gap":0,"children":[{"size":{"fit":true},"element":{"kind":"child","text":{"text":"x","muted":false}}}]}]}"#,
-        )
-        .unwrap();
-
-        let Element::Layout { children, .. } = &decoded[0] else {
-            panic!("{decoded:?}");
-        };
-        assert_eq!(children[0].0, Size::Fit);
     }
 
     #[test]
