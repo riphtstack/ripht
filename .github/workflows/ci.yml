@@ -202,10 +202,9 @@ jobs:
         shell: pwsh
         run: cargo check --locked -p ripht --features native
 
-      # The project index of ripht-php-ast exists only on Linux and macOS.
       - name: Lint the terminal, console and PHP parser
         shell: pwsh
-        run: cargo clippy --locked -p ripht-terminal -p ripht-console --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht-php-ast --lib --test source_contract -- -D warnings
+        run: cargo clippy --locked -p ripht-terminal -p ripht-console -p ripht-php-ast --all-targets -- -D warnings
 
       - name: Test the terminal
         shell: pwsh
@@ -217,7 +216,7 @@ jobs:
 
       - name: Test the PHP parser
         shell: pwsh
-        run: .github/scripts/windows-test.ps1 '-p ripht-php-ast --lib --test source_contract --no-fail-fast'
+        run: .github/scripts/windows-test.ps1 '-p ripht-php-ast --no-fail-fast'
 
   # The suites that link or start PHP, against the pinned Windows prefixes.
   # RIPHT_REQUIRE_BINDGEN makes bindgen's layout check of ffi.rs a hard gate.
