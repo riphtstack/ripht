@@ -760,6 +760,10 @@ $names = [
     'host' => fn () => ripht_net_connect("\xff", 80, false),
     'waiter' => fn () => ripht_reactor_wait("\xff"),
     'sender' => fn () => ripht_reactor_notify("\xff"),
+    'watched' => fn () => ripht_reactor_watch("\xff", 1),
+    'unwatched' => fn () => ripht_reactor_unwatch("\xff", ''),
+    'worked' => fn () => ripht_reactor_consume_work("\xff", ''),
+    'closed' => fn () => ripht_reactor_close("\xff"),
 ];
 $checked = [
     'watch token' => fn (string $token) => ripht_reactor_unwatch('waiter', $token),
@@ -789,6 +793,10 @@ echo json_encode([
                     "host": "ValueError: ripht_net_connect(): Argument #1 ($host) must be valid UTF-8",
                     "waiter": "ValueError: ripht_reactor_wait(): Argument #1 ($waiter) must be valid UTF-8",
                     "sender": "ValueError: ripht_reactor_notify(): Argument #1 ($sender) must be valid UTF-8",
+                    "watched": "ValueError: ripht_reactor_watch(): Argument #1 ($waiter) must be valid UTF-8",
+                    "unwatched": "ValueError: ripht_reactor_unwatch(): Argument #1 ($waiter) must be valid UTF-8",
+                    "worked": "ValueError: ripht_reactor_consume_work(): Argument #1 ($waiter) must be valid UTF-8",
+                    "closed": "ValueError: ripht_reactor_close(): Argument #1 ($handle) must be valid UTF-8",
                 },
                 "checked": {
                     "watch token": refused(token),

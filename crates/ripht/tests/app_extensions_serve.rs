@@ -888,7 +888,9 @@ if ($path === '/probe') {
 }
 
 if ($path === '/capacity') {
-    foreach ([['timeout_ms' => 0], ['timeout_ms' => 3_600_001], ['unexpected' => 1]] as $options) {
+    $recursive = [];
+    $recursive['timeout_ms'] = &$recursive;
+    foreach ([['timeout_ms' => 0], ['timeout_ms' => 3_600_001], ['unexpected' => 1], $recursive] as $options) {
         if (ripht_process_run($options)['reason'] !== 'invalid_options') {
             exit('invalid child options accepted');
         }
