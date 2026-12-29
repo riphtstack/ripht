@@ -34,6 +34,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("Usage: ripht [OPTIONS] <COMMAND>");
             std::process::exit(2);
         }
+        assert!(
+            !ripht_php_worker::is_trace_observer_requested(),
+            "no app here selects calls to trace"
+        );
         ripht::advanced::serve::run_application_worker()?;
         return Ok(());
     }
@@ -59,6 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("linked-phprc", "64M|1234|0"),
         ("extension", "64M|1000|1"),
         ("bundled", "64M|1000|1"),
+        ("bundled-phprc", "64M|1234|0"),
         ("linked-after-send", "64M|1000|1"),
         ("linked-after-send-phprc", "64M|1234|0"),
         ("linked-after-start", "32M|1234|1"),
@@ -227,7 +232,7 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             )?;
             Ok("planned".to_owned())
         }
-        "bundled" | "bundled-unreadable" | "earlier-bundle" => {
+        "bundled" | "bundled-phprc" | "bundled-unreadable" | "earlier-bundle" => {
             let runtime = Path::new("runtime");
             if !runtime.is_dir() {
                 write_runtime_bundle(runtime, &std::env::current_exe()?)?;

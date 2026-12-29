@@ -287,7 +287,8 @@ impl App {
     ///
     /// Per-request `.env(name, value)` calls on [`AppWebRequest`] or
     /// [`AppCommand`] override matching variables from this set for that
-    /// request only.
+    /// request only. Without this call, served workers get the server's own
+    /// environment.
     #[cfg(feature = "run")]
     pub fn env_vars(mut self, env_vars: EnvVars) -> Self {
         self.env_vars = Some(env_vars);

@@ -716,7 +716,7 @@ impl AppServer {
                 )?;
                 let env_vars = match self.app.env_vars.take() {
                     Some(env_vars) => env_vars,
-                    None => EnvVars::builder().build()?,
+                    None => process_env_vars()?,
                 };
                 let php_ini = php_ini::entries(self.app.config.as_ref(), &self.app.php_ini);
                 self.app.php_ini.clear();
