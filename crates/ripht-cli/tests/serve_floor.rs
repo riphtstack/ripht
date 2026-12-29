@@ -2106,6 +2106,73 @@ fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
     server.stop();
 }
 
+/// PHP reads `extension` and `zend_extension` as it starts and registers neither
+/// as a setting.
+#[test]
+fn serve_loads_the_extensions_its_settings_name() {
+    let fixture = Fixture::new();
+    let shared = support::compile_extension("ripht_dl_probe", fixture.temp.path());
+    let zend = support::compile_extension("ripht_zend_probe", fixture.temp.path());
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        format!("[php.ini]\nextension = \"{}\"\n", shared.display()),
+    )
+    .expect("write ripht.toml");
+    fs::write(
+        fixture.app.join("public/index.php"),
+        "<?php echo json_encode([ripht_dl_probe(), in_array('Ripht Zend Probe', get_loaded_extensions(true), true)]);",
+    )
+    .expect("write index.php");
+
+    let server = Server::start_with(
+        &fixture,
+        &["-d", &format!("zend_extension={}", zend.display())],
+    );
+    assert_eq!(server.get("/"), (200, b"[true,true]".to_vec()));
+    server.stop();
+}
+
+/// An extension PHP cannot load leaves the server running, and PHP's reason is in
+/// the log.
+#[test]
+fn serve_logs_why_php_does_not_load_an_extension() {
+    let fixture = Fixture::new();
+    let missing = fixture.temp.path().join("missing.so");
+    let missing = missing.display();
+    let other = support::compile_extension("ripht_other_php_probe", fixture.temp.path());
+
+    for (define, reason) in [
+        (
+            format!("extension={missing}"),
+            format!("PHP Warning:  PHP Startup: Unable to load dynamic library '{missing}'"),
+        ),
+        (
+            format!("zend_extension={missing}"),
+            format!("Failed loading {missing}:"),
+        ),
+        (
+            format!("extension={}", other.display()),
+            "PHP Warning:  PHP Startup: ripht_other_php_probe: Unable to initialize module\nModule compiled with module API=20230831\n".to_owned(),
+        ),
+    ] {
+        let server = Server::spawn(Server::command(&fixture, &["-d", &define]));
+        let deadline = Instant::now() + READY_BOUND;
+        let mut log = String::new();
+        while !log.contains("\"server.ready\"") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = server
+                .stderr
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("ripht serve does not listen: {log}"));
+            log += &line;
+            log.push('\n');
+        }
+
+        assert!(log.contains(&reason), "{define}: {log}");
+        server.stop();
+    }
+}
+
 /// `php -d` puts a value in quotes unless it starts with a letter, a digit or a
 /// quote, and `[php.ini]` takes each value as `php.ini` does.
 #[test]
