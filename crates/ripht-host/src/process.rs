@@ -376,7 +376,7 @@ impl ProcessSampler {
                 .without_tasks(),
         );
 
-        let members = descendant_pids(&self.system, identity);
+        let members = descendant_pids(&parents(&self.system), identity);
         if members.is_empty() {
             return Ok(None);
         }
@@ -405,17 +405,38 @@ impl ProcessSampler {
     }
 }
 
-/// The PIDs of `root` and of every process below it, or none when `system` does
+/// Every process with the PID it names as its parent's, by its own PID.
+type Parents = BTreeMap<u32, Option<u32>>;
+
+/// The PIDs of `root` and of every process below it, or none when `parents` does
 /// not hold `root`.
-fn descendant_pids(system: &System, root: ProcessIdentity) -> BTreeSet<u32> {
-    descendants(system, root).into_keys().collect()
+#[cfg(unix)]
+fn descendant_pids(parents: &Parents, root: ProcessIdentity) -> BTreeSet<u32> {
+    family(root.pid.get(), (), parents, |(), _| Some(()))
+        .into_keys()
+        .collect()
 }
 
-/// A Unix process gets another parent when its own ends, so the PID it names is
-/// always its parent's.
+#[cfg(windows)]
+fn descendant_pids(parents: &Parents, root: ProcessIdentity) -> BTreeSet<u32> {
+    descendants(parents, root).into_keys().collect()
+}
+
+/// `root` and every process below it that can be read. The processes below one
+/// that cannot be read, or that has ended, still belong to `root`.
 #[cfg(unix)]
-fn descendants(system: &System, root: ProcessIdentity) -> BTreeMap<u32, ()> {
-    family(root.pid.get(), (), &parents(system), |(), _| Some(()))
+fn descendants(parents: &Parents, root: ProcessIdentity) -> BTreeMap<u32, ProcessIdentity> {
+    let mut members = BTreeMap::new();
+
+    for pid in descendant_pids(parents, root) {
+        if let Ok(Some(process)) = ProcessIdentity::read(pid) {
+            members.insert(pid, process);
+        }
+    }
+
+    // Another process can have the root's PID by now.
+    members.insert(root.pid.get(), root);
+    members
 }
 
 /// Windows never changes the parent PID of a process, and gives the PID of an
@@ -423,15 +444,14 @@ fn descendants(system: &System, root: ProcessIdentity) -> BTreeMap<u32, ()> {
 /// are the ones that were checked: a process that takes a member's PID later
 /// has another one.
 #[cfg(windows)]
-fn descendants(system: &System, root: ProcessIdentity) -> BTreeMap<u32, ProcessIdentity> {
-    family(root.pid.get(), root, &parents(system), |parent, pid| {
+fn descendants(parents: &Parents, root: ProcessIdentity) -> BTreeMap<u32, ProcessIdentity> {
+    family(root.pid.get(), root, parents, |parent, pid| {
         parent.own_child(ProcessIdentity::read(pid))
     })
 }
 
-/// Every process with the PID it names as its parent's, by its own PID. Linux
-/// threads are left out.
-fn parents(system: &System) -> BTreeMap<u32, Option<u32>> {
+/// The processes `system` holds, without Linux threads.
+fn parents(system: &System) -> Parents {
     system
         .processes()
         .values()
@@ -448,7 +468,7 @@ fn parents(system: &System) -> BTreeMap<u32, Option<u32>> {
 fn family<M: Copy>(
     root_pid: u32,
     root: M,
-    parents: &BTreeMap<u32, Option<u32>>,
+    parents: &Parents,
     join: impl Fn(M, u32) -> Option<M>,
 ) -> BTreeMap<u32, M> {
     let mut family = BTreeMap::new();
