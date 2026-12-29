@@ -15,7 +15,7 @@ use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion,
 };
-use ripht::{App, HeldStreams, PhpBuild};
+use ripht::{App, HeldStreams, PhpBuild, PhpFunction};
 
 mod support;
 
@@ -75,6 +75,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (name, needles) in [
         ("unknown", &["memory_limt", "App::php_ini"][..]),
         ("php-already-started", &["error: PHP initialization"]),
+        (
+            "php-already-started-function",
+            &["error: PHP could not register the application functions: PHP initialization"],
+        ),
         ("linked-unknown", &["memory_limt", "App::php_ini"]),
         (
             "unreadable",
@@ -172,9 +176,12 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         ),
         "linked-unreadable" => serve(unreadable.load_config()?),
         "extension-unreadable" => serve(unreadable.load_config()?.extensions(jobs)),
-        "php-already-started" => {
+        "php-already-started" | "php-already-started-function" => {
             ripht::Engine::start()?;
-            let app = app.load_config()?;
+            let mut app = app.load_config()?;
+            if name == "php-already-started-function" {
+                app = app.function(PhpFunction::new("answer", [], || 42_i64)?)?;
+            }
             let first = body(&app).unwrap_err().to_string();
             let second = body(&app).unwrap_err().to_string();
             assert_eq!(first, second);

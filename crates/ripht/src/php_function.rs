@@ -525,7 +525,7 @@ impl From<SapiError> for PhpNativeError {
 
 enum Registration {
     Installed(Vec<PhpFunction>, Vec<NativeClass>),
-    Unavailable,
+    Failed(SapiError),
 }
 
 // This mirrors the process-wide PHP engine's immutable app function registration.
@@ -541,11 +541,10 @@ pub(crate) fn configure(
         .lock()
         .map_err(|_| PhpNativeError::DifferentRegistration)?;
     if let Some(registration) = installed.as_ref() {
-        let Registration::Installed(previous, previous_classes) = registration else {
-            if no_natives && worker_config.is_none() {
-                return Ok(());
-            }
-            return Err(PhpNativeError::DifferentRegistration);
+        let (previous, previous_classes) = match registration {
+            Registration::Installed(functions, classes) => (functions, classes),
+            Registration::Failed(_) if no_natives && worker_config.is_none() => return Ok(()),
+            Registration::Failed(error) => return Err(error.clone().into()),
         };
         if same_set(previous, functions, PhpFunction::same)
             && same_set(previous_classes, classes, NativeClass::same)
@@ -564,24 +563,30 @@ pub(crate) fn configure(
         return Ok(());
     }
 
-    // The engine may already be configured through its advanced API. Reserve
-    // the single registration attempt before allocating its retained metadata;
-    // with nothing to register, each attempt gets PHP's own error.
-    *installed = (!no_natives).then_some(Registration::Unavailable);
-    let owned = functions
-        .iter()
-        .map(PhpFunction::register)
-        .collect::<Result<Vec<_>, _>>()?;
-    let owned_classes = register_classes(classes)?;
+    let configured = configure_first(functions, classes, worker_config.unwrap_or_default());
+    // Registration allocates metadata PHP keeps, so a failed one is not tried
+    // again; with nothing to register, each attempt gets PHP's own error.
+    *installed = match &configured {
+        Ok(()) => Some(Registration::Installed(
+            functions.to_vec(),
+            classes.to_vec(),
+        )),
+        Err(error) => (!no_natives).then(|| Registration::Failed(error.clone())),
+    };
+    Ok(configured?)
+}
+
+fn configure_first(
+    functions: &[PhpFunction],
+    classes: &[NativeClass],
+    config: SapiConfig,
+) -> Result<(), SapiError> {
+    let functions = functions.iter().map(PhpFunction::register);
+    let classes = classes.iter().map(NativeClass::register);
     native::Registrations::new()
-        .owned_functions(owned)
-        .owned_classes(owned_classes)
-        .configure(worker_config.unwrap_or_default())?;
-    *installed = Some(Registration::Installed(
-        functions.to_vec(),
-        classes.to_vec(),
-    ));
-    Ok(())
+        .owned_functions(functions.collect::<Result<_, _>>()?)
+        .owned_classes(classes.collect::<Result<_, _>>()?)
+        .configure(config)
 }
 
 fn same_set<T>(previous: &[T], current: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
