@@ -838,10 +838,17 @@ impl Executor {
         // synchronous PHP call below.
         unsafe {
             let mut file_handle = ffi::zend_file_handle::default();
-            ffi::zend_stream_init_filename(
-                &mut file_handle,
-                script.path.as_ptr(),
-            );
+            let path = script.path.as_ptr();
+            #[cfg(unix)]
+            let input = script.open_special_file();
+            #[cfg(unix)]
+            if input.is_null() {
+                ffi::zend_stream_init_filename(&mut file_handle, path);
+            } else {
+                ffi::zend_stream_init_fp(&mut file_handle, input, path);
+            }
+            #[cfg(not(unix))]
+            ffi::zend_stream_init_filename(&mut file_handle, path);
             file_handle.primary_script = 1;
             ffi::ripht_sapi_set_skip_shebang(1);
 

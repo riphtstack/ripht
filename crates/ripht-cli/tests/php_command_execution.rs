@@ -547,6 +547,66 @@ fn script_arguments_stdin_and_wrapped_exit_match_stock_php() {
     assert_eq!(ripht.status.code(), stock.status.code());
 }
 
+/// `php /dev/stdin`, `php <(printf …)` and a FIFO: none of them is a file that
+/// can be read twice.
+#[test]
+fn a_script_from_a_pipe_matches_stock_php() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let script = "#!/usr/bin/env php\n<?php\n\
+        echo __FILE__, '|', __LINE__, '|', implode(',', $argv), '|', $_SERVER['SCRIPT_FILENAME'], '|', \
+        count(get_included_files()), '|', getcwd(); trigger_error('noticed'); exit(7);";
+    let fifo = directory.path().join("script");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).expect("create the FIFO");
+    let in_bash = format!(
+        "\"$0\" \"$@\" <(printf '%s' \"{script}\") one",
+        script = script.replace('$', "\\$")
+    );
+    let run = |program: &Path, command: &[&str]| {
+        let run = |arguments: &[&str], input: Option<&[u8]>| {
+            let arguments = os(&[command, arguments].concat());
+            run_bounded(program, &arguments, input, Some(directory.path()))
+        };
+        let writer = thread::spawn({
+            let fifo = fifo.clone();
+            move || fs::write(fifo, script)
+        });
+        let from_fifo = run(&["script", "one"], None);
+        let written = writer.join().expect("the FIFO's writer");
+        let program = program.to_str().expect("UTF-8 program path");
+        let bash = [&["-c", &in_bash, program], command].concat();
+
+        [
+            run(&["/dev/stdin", "one"], Some(script.as_bytes())),
+            from_fifo,
+            run_bounded(
+                Path::new("/bin/bash"),
+                &os(&bash),
+                None,
+                Some(directory.path()),
+            ),
+            run(&["."], None),
+        ]
+        .map(|output| (output.status.code(), output.stdout, output.stderr))
+        .into_iter()
+        .chain([(Some(i32::from(written.is_ok())), Vec::new(), Vec::new())])
+        .collect::<Vec<_>>()
+    };
+
+    let stock = run(&stock_php(), &[]);
+    assert_eq!(stock[0].0, Some(7));
+    for (ripht, stock) in run(&ripht(), &["run"]).iter().zip(&stock) {
+        assert_eq!(
+            String::from_utf8_lossy(&ripht.1),
+            String::from_utf8_lossy(&stock.1)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ripht.2),
+            String::from_utf8_lossy(&stock.2)
+        );
+        assert_eq!(ripht.0, stock.0);
+    }
+}
+
 #[test]
 fn inline_source_identity_and_program_arguments_match_stock_php() {
     let args = vec![
