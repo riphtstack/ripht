@@ -11,11 +11,11 @@ use std::thread;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, ForwardedHeader, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload,
-    PhpResponseEvent, PoolConfig, ProcessModel, ProxyNetwork, RequestCompletion, RequestTrace,
-    ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest,
-    TracePatterns, TrustedProxies, WorkerCommand, WorkerCount, host_router, project_request,
-    serve_router,
+    DynamicRequest, ForwardedHeader, FrameBytes, HostFact, HostRouterConfig, HostRuntime,
+    PhpRequestPayload, PhpResponseEvent, PoolConfig, ProcessModel, ProxyNetwork, RequestCompletion,
+    RequestTrace, ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder,
+    ShutdownRequest, TracePatterns, TrustedProxies, WorkerCommand, WorkerCount, host_router,
+    project_request, serve_router,
 };
 use ripht_php_worker::{
     HostDecision, HostPhase, HostStatusFacts, HostWorkerCounts, PhpRequestFrame, ProtocolError,
@@ -40,6 +40,8 @@ struct TestInit {
 struct TestPayload {
     path: String,
 }
+
+impl FrameBytes for TestPayload {}
 
 #[derive(Clone, Default)]
 struct AccessCapture(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
@@ -129,7 +131,7 @@ async fn start_runtime<I, P>(
 ) -> Result<HostRuntime<I, P>, RuntimeError>
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
 {
     let (runtime, mut facts) =
         HostRuntime::start_with_facts(config, commands, init, resolver).await?;
@@ -762,7 +764,7 @@ async fn read_until(stream: &mut tokio::net::TcpStream, needle: &[u8]) -> Vec<u8
 async fn wait_for_worker_idle<I, P>(runtime: &HostRuntime<I, P>)
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
 {
     tokio::time::timeout(Duration::from_secs(10), async {
         while runtime.snapshot().expect("host snapshot").workers()[0].state
@@ -942,6 +944,57 @@ async fn dynamic_http_projects_buffered_headers_and_lengths() {
                 .starts_with("HTTP/1.1 200")
         );
     }
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// A header map holds 24,576 names, and the server needs some for itself.
+#[tokio::test]
+async fn a_response_with_too_many_headers_is_refused_and_logged() {
+    let events = access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let worker = || runtime.snapshot().expect("host snapshot").workers()[0].pid;
+    let pid = worker();
+
+    let refused = request(address, "/many-headers").await;
+
+    assert!(refused.starts_with("HTTP/1.1 502"), "{refused:?}");
+    assert!(
+        events
+            .lock()
+            .expect("access capture lock")
+            .iter()
+            .any(|event| {
+                event.get("event").map(String::as_str) == Some("response.refused")
+                    && event.get("message").map(String::as_str)
+                        == Some("worker response has too many headers")
+            })
+    );
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert_eq!(worker(), pid);
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -2620,6 +2673,17 @@ async fn request_frame_server(
     (address, shutdown, task)
 }
 
+/// The frame of a request, as its worker answered it, and the body after it.
+fn request_frame(answer: &str) -> (PhpRequestFrame, &str) {
+    let mut frames = serde_json::Deserializer::from_str(answer).into_iter();
+    let frame = frames
+        .next()
+        .expect("request frame response")
+        .expect("request frame");
+
+    (frame, &answer[frames.byte_offset()..])
+}
+
 #[tokio::test]
 async fn real_tcp_request_projects_listener_and_resolver_facts() {
     let temp = TempDir::new().expect("tempdir");
@@ -2645,7 +2709,7 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
     )
     .await;
     let (_, body) = response.split_once("\r\n\r\n").expect("HTTP response body");
-    let frame: PhpRequestFrame = serde_json::from_str(body).expect("request frame response");
+    let (frame, request_body) = request_frame(body);
     let connection = frame.connection().expect("connection metadata");
 
     assert_eq!(frame.method(), "POST");
@@ -2654,7 +2718,7 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
     assert_eq!(frame.query_string(), "active=1");
     assert_eq!(frame.script_name(), "/index.php");
     assert_eq!(frame.path_info(), "");
-    assert_eq!(frame.body(), b"{}");
+    assert_eq!(request_body, "{}");
     assert!(frame.script_filename().ends_with("/public/index.php"));
     assert!(frame.document_root().ends_with("/public"));
     assert_eq!(frame.authority(), Some("example.test:8080"));
@@ -2712,7 +2776,7 @@ async fn a_trusted_proxys_headers_name_the_client() {
         )
         .await;
         let (_, body) = response.split_once("\r\n\r\n").expect("HTTP response body");
-        let frame: PhpRequestFrame = serde_json::from_str(body).expect("request frame response");
+        let (frame, _) = request_frame(body);
         let connection = frame.connection().expect("connection metadata");
         assert_eq!(connection.remote_addr().ip().to_string(), client);
         assert_eq!(connection.is_tls(), tls);
@@ -2772,8 +2836,8 @@ async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
     .await;
     assert!(chunked.starts_with("HTTP/1.1 200"));
     let (_, body) = chunked.split_once("\r\n\r\n").expect("HTTP response body");
-    let frame: PhpRequestFrame = serde_json::from_str(body).expect("request frame response");
-    assert_eq!(frame.body(), b"{}");
+    let (frame, request_body) = request_frame(body);
+    assert_eq!(request_body, "{}");
     assert!(
         frame
             .headers()
@@ -2800,8 +2864,8 @@ async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
     let (_, body) = conflicting
         .split_once("\r\n\r\n")
         .expect("HTTP response body");
-    let frame: PhpRequestFrame = serde_json::from_str(body).expect("request frame response");
-    assert_eq!(frame.body(), b"{}");
+    let (frame, request_body) = request_frame(body);
+    assert_eq!(request_body, "{}");
     assert!(
         frame
             .headers()
@@ -3523,7 +3587,7 @@ async fn open_held(address: std::net::SocketAddr, path: &str) -> tokio::net::Tcp
 async fn wait_for_held<I, P>(runtime: &HostRuntime<I, P>, held: usize)
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
 {
     tokio::time::timeout(Duration::from_secs(5), async {
         while runtime.snapshot().expect("host snapshot").held_streams() != held {

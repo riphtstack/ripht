@@ -591,7 +591,7 @@ mod tests {
         to_worker: std::os::unix::net::UnixStream,
         from_worker: std::os::unix::net::UnixStream,
         port: HostPort,
-        _input: ripht_php_worker::WorkerInput<String>,
+        _input: ripht_php_worker::WorkerInput<()>,
         _session: ripht_php_worker::WorkerResponseSession<std::os::unix::net::UnixStream>,
     }
 
@@ -612,11 +612,11 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("read timeout");
 
-        let input = WorkerInput::<String>::spawn(stdin, identity).expect("input reader");
+        let input = WorkerInput::<()>::spawn(stdin, identity).expect("input reader");
 
         write_frame(
             &mut &to_worker,
-            &WorkerInputFrame::request(1, identity, None, "payload".to_string()),
+            &WorkerInputFrame::request(1, identity, None, ()),
         )
         .expect("request frame");
 
@@ -724,7 +724,7 @@ mod tests {
 
                 write_frame(
                     &mut &to_worker,
-                    &WorkerInputFrame::<String>::host_reply(
+                    &WorkerInputFrame::<()>::host_reply(
                         1,
                         identity,
                         call_id,
