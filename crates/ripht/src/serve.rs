@@ -1906,8 +1906,8 @@ impl ServeError {
         Self::with_source(kind, error.to_string(), error)
     }
 
-    /// [`host`](Self::host) for a PHP build's workers: one that ends before its
-    /// handshake may be a worker made by an earlier Ripht.
+    /// [`host`](Self::host) for a PHP build's workers: one that is never ready may
+    /// be a worker made by another Ripht version.
     fn php_build_host(error: ripht_host::ServeError) -> Self {
         if let ripht_host::ServeError::Runtime(RuntimeError::WorkerStartupFailed(_)) = &error {
             return Self::with_source(ServeErrorKind::WorkerNotReady, error.to_string(), error);
@@ -1920,7 +1920,7 @@ impl ServeError {
         Self {
             kind: ServeErrorKind::WorkerNotReady,
             message: format!(
-                "{}: the PHP worker ended before its handshake. A PHP build made by an earlier Ripht has a worker that cannot read this Ripht's init frame; replace or rebuild the PHP build with this Ripht",
+                "{}. If the PHP build came from another Ripht version, replace or rebuild it with this Ripht",
                 serve.message
             ),
             source: serve.source,

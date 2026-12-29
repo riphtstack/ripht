@@ -224,6 +224,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     let error = String::from_utf8(output.stderr)?;
     assert!(error.contains("run_application_worker"), "{error}");
 
+    #[cfg(unix)]
+    {
+        // A program that serves instead ends too, because the address is taken.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut worker = command(project.path(), listener.local_addr()?, "async")
+            .env(ripht_php_worker::WORKER_ENV, "worker-v11")
+            .env("RIPHT_LINKED_WORKER", "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let init = br#"{"protocol":11}"#;
+        let mut stdin = worker.stdin.take().expect("stdin");
+        stdin.write_all(&(init.len() as u32).to_be_bytes())?;
+        stdin.write_all(init)?;
+        drop(stdin);
+        let output = worker.wait_with_output()?;
+        let error = String::from_utf8(output.stderr)?;
+        let version = ripht_php_worker::WORKER_TOKEN.trim_start_matches("worker-v");
+        assert!(
+            error.contains(&format!("expected: {version}, actual: 11")),
+            "a worker names its version and its host's: {error}"
+        );
+    }
+
     // A Windows worker's frames travel over named pipes, so its stdout
     // cannot break the handshake.
     #[cfg(unix)]

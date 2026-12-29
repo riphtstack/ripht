@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use ripht_php_protocol::{
     FORK_DESCRIPTORS, PROTOCOL_VERSION, ProtocolError, TemplateCommand, TemplateEvent,
     TemplateInit, WORKER_TEMPLATE_ENV, WorkerIdentity, WorkerRuntimeIdentity, read_frame,
-    write_frame,
+    write_frame, write_versioned_frame,
 };
 use serde::de::DeserializeOwned;
 
@@ -84,7 +84,7 @@ where
         Err(error) => {
             // The template exits on the bootstrap error either way; the event
             // only lets the host name it.
-            let _ = control.send(&TemplateEvent::StartupFailed {
+            let _ = control.answer(&TemplateEvent::StartupFailed {
                 protocol: PROTOCOL_VERSION,
                 startup_failure: error.to_string(),
             });
@@ -93,7 +93,7 @@ where
     };
     let template = Template::open(control, engine.runtime).map_err(template_error)?;
 
-    template.control.send(&TemplateEvent::Ready {
+    template.control.answer(&TemplateEvent::Ready {
         protocol: PROTOCOL_VERSION,
         pid: own_pid()?,
     })?;
@@ -107,6 +107,12 @@ struct Control {
 }
 
 impl Control {
+    /// Sends the first event, which the host reads before it knows this
+    /// template's protocol version.
+    fn answer(&self, event: &TemplateEvent) -> Result<(), WorkerError> {
+        write_versioned_frame(&mut &self.socket, event).map_err(WorkerError::Template)
+    }
+
     fn send(&self, event: &TemplateEvent) -> Result<(), WorkerError> {
         write_frame(&mut &self.socket, event).map_err(WorkerError::Template)
     }

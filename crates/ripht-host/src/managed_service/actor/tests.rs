@@ -134,8 +134,7 @@ async fn other_tasks_run_while_cleanup_waits() {
         .await
         .is_ok();
 
-    ProcessTopology::capture_descendants(descendant.pid().get())
-        .unwrap()
+    ProcessTopology::rooted_at(descendant)
         .signal_all(ProcessSignal::Kill)
         .unwrap();
 

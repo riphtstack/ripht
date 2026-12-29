@@ -220,15 +220,10 @@ fn relay_host_input(marker: PathBuf) -> std::io::Result<()> {
     drop(worker_input);
 
     std::thread::spawn(move || {
-        let mut length = [0_u8; 4];
-        while host.read_exact(&mut length).is_ok() {
-            let mut frame = vec![0_u8; u32::from_be_bytes(length) as usize];
-            if host.read_exact(&mut frame).is_err()
-                || relay.write_all(&length).is_err()
-                || relay.write_all(&frame).is_err()
-            {
-                return;
-            }
+        if relay_message(&mut host, &mut relay, 1).is_err() {
+            return;
+        }
+        while let Ok(frame) = relay_message(&mut host, &mut relay, 2) {
             if let Ok(WorkerInputFrame::<IgnoredAny>::Control {
                 action: WorkerControlAction::ClientClosed,
                 ..
@@ -248,6 +243,28 @@ fn relay_host_input(marker: PathBuf) -> std::io::Result<()> {
     });
 
     Ok(())
+}
+
+/// Copies one message, which starts with `lengths` lengths: one for the init
+/// message, two for every frame after it.
+fn relay_message(
+    host: &mut File,
+    relay: &mut std::io::PipeWriter,
+    lengths: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut start = vec![[0_u8; 4]; lengths];
+    host.read_exact(start.as_flattened_mut())?;
+    let length = start
+        .iter()
+        .map(|length| u32::from_be_bytes(*length))
+        .sum::<u32>();
+    let mut message = vec![0_u8; length as usize];
+    host.read_exact(&mut message)?;
+
+    relay.write_all(start.as_flattened())?;
+    relay.write_all(&message)?;
+
+    Ok(message)
 }
 
 fn unread_bytes(pipe: &std::io::PipeReader) -> libc::c_int {

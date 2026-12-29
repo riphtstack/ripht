@@ -14,6 +14,8 @@ use std::path::Path;
 use http::{HeaderMap, Method, Uri, Version};
 use serde::{Deserialize, Serialize};
 
+use crate::frame::FrameBytes;
+
 /// Current schema version for [`PhpRequestFrame`] payloads (`4`).
 pub const PHP_REQUEST_FRAME_VERSION: u32 = 4;
 
@@ -55,7 +57,7 @@ impl ConnectionMetadata {
     }
 }
 
-/// Borrowed HTTP and resolved-script fields passed to
+/// HTTP and resolved-script fields passed to
 /// [`PhpRequestFrame::from_http_parts`].
 pub struct PhpRequestParts<'a> {
     /// HTTP request method (for example, `GET` or `POST`).
@@ -70,7 +72,7 @@ pub struct PhpRequestParts<'a> {
     /// Incoming HTTP request headers.
     pub headers: &'a HeaderMap,
     /// Raw request body bytes.
-    pub body: &'a [u8],
+    pub body: Vec<u8>,
     /// Absolute filesystem path of the PHP script to execute
     /// (`SCRIPT_FILENAME`).
     pub script_filename: String,
@@ -132,7 +134,9 @@ pub struct PhpRequestFrame {
     protocol: String,
     request_uri: String,
     query_string: String,
+    #[serde(with = "crate::header_values")]
     headers: Vec<(String, Vec<u8>)>,
+    #[serde(skip)]
     body: Vec<u8>,
     script_filename: String,
     script_name: String,
@@ -142,6 +146,16 @@ pub struct PhpRequestFrame {
     target_scheme: Option<String>,
     connection: Option<ConnectionMetadata>,
     development_server: Option<PhpDevelopmentServer>,
+}
+
+impl FrameBytes for PhpRequestFrame {
+    fn bytes(&self) -> &[u8] {
+        &self.body
+    }
+
+    fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        Some(&mut self.body)
+    }
 }
 
 impl PhpRequestFrame {
@@ -165,7 +179,7 @@ impl PhpRequestFrame {
             request_uri: parts.request_uri,
             query_string: parts.query_string,
             headers: request_headers(parts.headers),
-            body: parts.body.to_vec(),
+            body: parts.body,
             script_filename: parts.script_filename,
             script_name: parts.script_name,
             path_info: parts.path_info,
@@ -272,6 +286,12 @@ impl PhpRequestFrame {
     pub fn body(&self) -> &[u8] {
         &self.body
     }
+
+    /// Takes the request body and leaves an empty one.
+    pub fn take_body(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.body)
+    }
+
     /// Returns the absolute PHP script path (`SCRIPT_FILENAME`).
     pub fn script_filename(&self) -> &str {
         &self.script_filename
@@ -412,6 +432,7 @@ impl std::error::Error for PhpRequestFrameError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::{read_frame, write_frame};
     use http::{HeaderMap, HeaderValue};
 
     fn sample_frame() -> PhpRequestFrame {
@@ -471,13 +492,21 @@ mod tests {
             server_name: Some("localhost".to_string()),
             links_leave_root: true,
         });
-        let encoded = serde_json::to_vec(&frame).expect("encoded request frame");
-        let decoded: PhpRequestFrame =
-            serde_json::from_slice(&encoded).expect("decoded request frame");
+        frame.headers[1].1 = (0..=u8::MAX).collect();
+        frame.body = (0..=u8::MAX).rev().collect();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &frame).expect("write request frame");
+        let decoded: PhpRequestFrame = read_frame(&mut wire.as_slice())
+            .expect("read request frame")
+            .expect("request frame");
 
         assert_eq!(decoded, frame);
         assert_eq!(decoded.headers()[0].1, b"first=1");
-        assert_eq!(decoded.headers()[1].1, b"second=2");
+        assert_eq!(
+            serde_json::to_value(&frame).expect("request JSON")["headers"][0],
+            serde_json::json!(["cookie", "first=1"])
+        );
+        assert!(wire.ends_with(frame.body()));
         assert_eq!(decoded.target_scheme(), Some("http"));
         assert_eq!(decoded.connection(), frame.connection());
     }

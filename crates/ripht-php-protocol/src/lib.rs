@@ -11,13 +11,12 @@
 //! # What this crate contains
 //!
 //! This crate has no PHP dependency, does not spawn processes, and pulls in no
-//! async runtime. It defines only the versioned message types and
-//! length-prefixed JSON framing helpers shared across the pipe between host
-//! and worker:
+//! async runtime. It defines only the versioned message types and the framing
+//! helpers shared across the pipe between host and worker:
 //!
 //! - **Transport and framing** ([`write_frame`], [`read_frame`],
-//!   [`encode_frame_with_limit`], [`PROTOCOL_VERSION`], [`DEFAULT_FRAME_LIMIT`]):
-//!   4-byte big-endian length prefix followed by UTF-8 JSON.
+//!   [`FrameBytes`], [`PROTOCOL_VERSION`], [`DEFAULT_FRAME_LIMIT`]): two 4-byte
+//!   big-endian lengths, UTF-8 JSON, then a body's bytes as they are.
 //! - **Worker lifecycle and HTTP responses** ([`WorkerInit`], [`WorkerReady`],
 //!   [`WorkerStartupFailed`], [`WorkerInputFrame`], [`WorkerResponseFrame`],
 //!   [`WorkerExecutionReport`]): handshake, request dispatch, streaming head/body
@@ -61,6 +60,7 @@
 //! ```
 
 mod frame;
+mod header_values;
 mod host_call;
 mod host_request;
 mod request;
