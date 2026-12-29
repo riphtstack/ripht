@@ -325,9 +325,9 @@ mod native_call {
 
         #[test]
         fn a_failure_message_starts_with_the_reason_and_its_code_is_the_number() {
-            let exception = failure(HostCallFailure::Timeout, "the host did not answer");
+            let exception = failure(HostCallFailure::Timeout, "the host did not respond");
 
-            assert_eq!(exception.message(), "timeout: the host did not answer");
+            assert_eq!(exception.message(), "timeout: the host did not respond");
             assert_eq!(exception.code(), 7);
         }
 

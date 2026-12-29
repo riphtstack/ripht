@@ -28,8 +28,8 @@
 //! Proxies append hops left to right (e.g. nginx's `$proxy_add_x_forwarded_for`),
 //! so a client-forged header always appears on the left. [`TrustedProxies`] walks
 //! from the rightmost hop, skips hops belonging to trusted networks, and
-//! selects the first untrusted IP address — matching nginx's `real_ip_recursive`
-//! and RFC 7239.
+//! selects the first untrusted IP address, or the leftmost where all are trusted —
+//! matching nginx's `real_ip_recursive` and RFC 7239.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -53,7 +53,7 @@ pub enum ForwardedHeader {
     /// `x-forwarded-proto` — whether the client's leg was TLS.
     Proto,
     /// `x-forwarded-port` — the port the client connected to, for `SERVER_PORT`
-    /// and `HTTP_HOST`.
+    /// and, unless it is the scheme's default port, `HTTP_HOST`.
     Port,
 }
 
@@ -90,7 +90,7 @@ impl ProxyNetwork {
     /// # Errors
     ///
     /// When the prefix is longer than the address, or when an IPv4-mapped
-    /// address has a prefix under 96, which would take in addresses that aren't
+    /// address has a prefix under 96, which would take in addresses that are not
     /// IPv4.
     pub fn new(addr: IpAddr, prefix: u8) -> Result<Self, ProxyNetworkError> {
         let allowed = allowed_prefixes(addr);
@@ -139,7 +139,7 @@ impl ProxyNetwork {
     }
 }
 
-/// A prefix length its address can't have.
+/// A prefix length its address cannot have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProxyNetworkError {
     addr: IpAddr,
@@ -220,7 +220,8 @@ fn mask_v6(prefix: u8) -> u128 {
 /// direct TCP peer address and connection scheme.
 ///
 /// `X-Forwarded-For` is read from right to left, and the first address outside
-/// the trusted networks is the client, as with nginx's `real_ip_recursive on`.
+/// the trusted networks is the client, or the leftmost where all are inside, as
+/// with nginx's `real_ip_recursive on`.
 /// List only headers the proxy sets on every request: one it passes through is
 /// the client's own.
 ///
@@ -284,13 +285,13 @@ impl TrustedProxies {
     /// Rewrites a request to reflect what a trusted proxy reports.
     ///
     /// A no-op unless the immediate peer is trusted, so an untrusted client
-    /// sending these headers is answered from the address it actually holds.
+    /// sending these headers gets a response from the address it actually holds.
     ///
     /// # Errors
     ///
     /// When a trusted proxy sends a header this cannot parse. That is a
     /// misconfigured proxy rather than a hostile client — the peer already
-    /// passed the trust gate — and answering the request as though the header
+    /// passed the trust gate — and responding to the request as though the header
     /// were absent would silently attribute it to the wrong client.
     pub(crate) fn project(
         &self,
@@ -357,6 +358,8 @@ impl TrustedProxies {
         }
 
         if let Some(port) = forwarded_port {
+            let default_port = if tls { 443 } else { 80 };
+            let port = (port != default_port).then_some(port);
             let projected = projected_authority_with_port(headers, authority, port)?;
 
             set_authority(headers, authority, projected)?;
@@ -388,11 +391,11 @@ impl TrustedProxies {
     /// speak, and stops at the first address that is not one of them — the
     /// client, as seen by the outermost proxy still under this host's control.
     ///
-    /// `None` when every hop is a trusted proxy, which means the request never
-    /// carried a client address distinct from the infrastructure's own. The
-    /// observed peer stands in that case.
+    /// The leftmost address where a trusted network vouches for all of them, and
+    /// `None` without the header.
     fn client_of(&self, headers: &HeaderMap) -> Result<Option<IpAddr>, ForwardedHeaderError> {
         let invalid = || ForwardedHeaderError::new("invalid x-forwarded-for header");
+        let mut client = None;
 
         for line in headers.get_all(ForwardedHeader::For.name()).iter().rev() {
             let line = line.to_str().map_err(|_| invalid())?;
@@ -400,13 +403,14 @@ impl TrustedProxies {
             for hop in line.rsplit(',') {
                 let hop = hop_address(hop.trim()).ok_or_else(invalid)?;
 
+                client = Some(hop);
                 if !self.trusts(hop) {
-                    return Ok(Some(hop));
+                    return Ok(client);
                 }
             }
         }
 
-        Ok(None)
+        Ok(client)
     }
 
     fn read<'a>(
@@ -513,11 +517,11 @@ fn forwarded_authority(value: &str) -> Result<Authority, ForwardedHeaderError> {
     Ok(authority)
 }
 
-/// Rebuilds the authority around a forwarded port, bracketing IPv6 hosts.
+/// Rebuilds the authority with `port`, or without one, bracketing IPv6 hosts.
 fn projected_authority_with_port(
     headers: &HeaderMap,
     authority: &Option<Authority>,
-    port: u16,
+    port: Option<u16>,
 ) -> Result<Authority, ForwardedHeaderError> {
     let projected = if let Some(projected) = authority.as_ref() {
         projected.clone()
@@ -533,13 +537,16 @@ fn projected_authority_with_port(
             .map_err(|_| ForwardedHeaderError::new("invalid host header"))?
     };
     let host = projected.host();
-    let host_and_port = if host.starts_with('[') || !host.contains(':') {
-        format!("{host}:{port}")
+    let mut authority = if host.starts_with('[') || !host.contains(':') {
+        host.to_owned()
     } else {
-        format!("[{host}]:{port}")
+        format!("[{host}]")
     };
+    if let Some(port) = port {
+        authority.push_str(&format!(":{port}"));
+    }
 
-    host_and_port
+    authority
         .parse::<Authority>()
         .map_err(|_| ForwardedHeaderError::new("invalid projected authority"))
 }
@@ -561,7 +568,7 @@ fn set_authority(
     Ok(())
 }
 
-/// A trusted proxy sent a header that can't be read.
+/// A trusted proxy sent a header that cannot be read.
 #[derive(Debug)]
 pub(crate) struct ForwardedHeaderError(String);
 
@@ -724,6 +731,33 @@ mod tests {
         assert_eq!(target_scheme, Some(Scheme::HTTPS));
     }
 
+    /// A browser leaves the scheme's default port out of `Host`.
+    #[test]
+    fn a_forwarded_default_port_is_left_out_of_the_host() {
+        for (host, proto, port, projected_host) in [
+            ("site.test", "https", 443, "site.test"),
+            ("site.test:8080", "https", 443, "site.test"),
+            ("[2001:db8::7]:8080", "https", 443, "[2001:db8::7]"),
+            ("site.test:8080", "http", 80, "site.test"),
+            ("site.test", "https", 80, "site.test:80"),
+            ("site.test", "http", 443, "site.test:443"),
+            ("[2001:db8::7]", "https", 8443, "[2001:db8::7]:8443"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static(host));
+            headers.insert("x-forwarded-proto", HeaderValue::from_static(proto));
+            headers.insert("x-forwarded-port", HeaderValue::from(port));
+            let mut connection = Some(peer());
+
+            with_port()
+                .project(&mut headers, &mut connection, &mut None, &mut None)
+                .expect("projection");
+
+            assert_eq!(headers[HOST], projected_host, "{host} {proto} {port}");
+            assert_eq!(connection.expect("connection").local_addr().port(), port);
+        }
+    }
+
     /// An untrusted peer's forwarded headers are never even parsed.
     ///
     /// The headers here are all malformed. A parser reached before the trust
@@ -882,37 +916,33 @@ mod tests {
         );
     }
 
-    /// Every hop being a trusted proxy leaves the observed peer in place.
+    /// A client inside a trusted network is the farthest address, on whichever line.
     #[test]
-    fn an_all_proxy_chain_yields_no_client_address() {
-        let mut headers = HeaderMap::new();
-        headers.insert("host", HeaderValue::from_static("direct.test"));
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("127.0.0.1, 127.0.0.1"),
-        );
-        let mut connection = Some(peer());
-        let mut authority = None;
-        let mut target_scheme = None;
+    fn the_leftmost_of_only_trusted_addresses_is_the_client() {
+        let network = ProxyNetwork::new([127, 0, 0, 0].into(), 8).expect("network");
+        let proxies = TrustedProxies::new([network], [ForwardedHeader::For]);
 
-        standard()
-            .project(
-                &mut headers,
-                &mut connection,
-                &mut authority,
-                &mut target_scheme,
-            )
-            .expect("projection");
+        for lines in [
+            &["127.0.0.3, 127.0.0.2"][..],
+            &["127.0.0.3", "127.0.0.2"],
+            &["127.0.0.3"],
+        ] {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append("x-forwarded-for", HeaderValue::from_static(line));
+            }
+            let mut connection = Some(peer());
 
-        assert_eq!(
-            connection
-                .expect("connection")
-                .remote_addr()
-                .ip()
-                .to_string(),
-            "127.0.0.1",
-            "no hop identifies a client, so the observed peer stands"
-        );
+            proxies
+                .project(&mut headers, &mut connection, &mut None, &mut None)
+                .expect("projection");
+
+            assert_eq!(
+                connection.expect("connection").remote_addr().ip(),
+                IpAddr::from([127, 0, 0, 3]),
+                "{lines:?}"
+            );
+        }
     }
 
     /// Userinfo would put one host in `HTTP_HOST` and another in `SERVER_NAME`.

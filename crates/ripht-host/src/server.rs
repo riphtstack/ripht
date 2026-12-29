@@ -34,7 +34,7 @@ use axum::{
     extract::Request,
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get_service,
+    routing::any_service,
 };
 use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -51,7 +51,7 @@ use crate::{
     RouteMount, RouteMountError, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownOutcome,
     ShutdownRequest, TracePatterns, TraceSample, WorkerCommand, host_router,
 };
-use crate::{ListenerSource, TransportAcceptor};
+use crate::{ListenerSource, MAX_BODY_BYTES, TransportAcceptor};
 
 /// How long a stopped server waits for the access records of the requests it
 /// ended.
@@ -107,11 +107,11 @@ impl ListenerAuthority {
 
     async fn abort_and_wait(&mut self) {
         self.abort();
-        while !*self.finished.borrow_and_update() {
-            if self.finished.changed().await.is_err() {
-                break;
-            }
-        }
+        self.finished().await;
+    }
+
+    async fn finished(&mut self) {
+        let _ = self.finished.wait_for(|finished| *finished).await;
     }
 }
 
@@ -353,7 +353,7 @@ where
     /// places run out.
     ///
     /// On Unix, [`Self::start`] raises the process's soft limit of open files to
-    /// two for each connection plus 256, within its hard limit. If that is too
+    /// three for each connection plus 256, within its hard limit. If that is too
     /// low, fewer connections are open at once, and one `warn` with
     /// `event = "connection.limit_lowered"` says how many. PHP workers and other
     /// programs the server starts get the limit from before.
@@ -442,39 +442,33 @@ where
             &control,
             "running server dropped after lifecycle task failure",
         );
+        let mut listener = listener_authority.clone();
         let task = tokio::spawn(async move {
-            let mut listener_task = listener_task;
-            let result = tokio::select! {
-                biased;
-                reason = supervisor_stopped => {
-                    match reason {
-                        Ok(ListenerStopReason::Control) => {
-                            let stopped = task_control.wait_stopped().await;
-                            let deadline = task_control.drain().deadline(grace);
-
-                            finish_stopped_host(stopped, listener_task, deadline).await
-                        }
-                        Ok(ListenerStopReason::Drop) | Err(_) => {
-                            let stopped = task_control
-                                .shutdown(ShutdownRequest::forced(Some(
-                                    "running server dropped".to_string(),
-                                )))
-                                .await;
-                            let deadline = task_control.drain().deadline(grace);
-
-                            finish_stopped_host(stopped, listener_task, deadline).await
-                        }
-                    }
+            let workers = task_control.wait_stopped();
+            let stopped = match first_exit(supervisor_stopped, workers, listener.finished()).await {
+                ServerExit::Asked(ListenerStopReason::Control) => {
+                    Some(task_control.wait_stopped().await)
                 }
-                stopped = task_control.wait_stopped() => {
+                ServerExit::Asked(ListenerStopReason::Drop) => {
+                    let request =
+                        ShutdownRequest::forced(Some("running server dropped".to_string()));
+
+                    Some(task_control.shutdown(request).await)
+                }
+                ServerExit::Workers(stopped) => {
                     task_control.stop_listener(ListenerStopReason::Control);
+
+                    Some(stopped)
+                }
+                ServerExit::Listener => None,
+            };
+            let result = match stopped {
+                Some(stopped) => {
                     let deadline = task_control.drain().deadline(grace);
 
                     finish_stopped_host(stopped, listener_task, deadline).await
                 }
-                listener = &mut listener_task => {
-                    finish_listener(listener, &task_control).await
-                }
+                None => finish_listener(listener_task.await, &task_control).await,
             };
             let recorded = task_control.drain().all_recorded();
             let _ = tokio::time::timeout(LAST_RECORDS, recorded).await;
@@ -578,6 +572,14 @@ where
         if self.router.request_body_timeout.is_zero() {
             return Err(ServeError::RequestBodyTimeout);
         }
+        if self.router.request_body_limit > MAX_BODY_BYTES {
+            return Err(ServeError::RequestBodyLimit(self.router.request_body_limit));
+        }
+        if self.router.response_buffer_limit > MAX_BODY_BYTES {
+            return Err(ServeError::ResponseBufferLimit(
+                self.router.response_buffer_limit,
+            ));
+        }
         ensure_valid_mounts(&self.mounts, self.router.status_path())
             .map_err(ServeError::RouteMount)?;
 
@@ -587,7 +589,7 @@ where
         let late = LatePhp::default();
         let mut router = Router::new().fallback_service(late.clone());
         if let Some(path) = self.router.status_path() {
-            router = router.route(path, get_service(late.clone()));
+            router = router.route(path, any_service(late.clone()));
         }
         let router = nest_mounts(router, std::mem::take(&mut self.mounts));
         let transformed =
@@ -781,6 +783,28 @@ impl Drop for RunningServer {
     }
 }
 
+/// What a running server exits with.
+enum ServerExit {
+    /// A stop that was asked for.
+    Asked(ListenerStopReason),
+    Workers(Result<ShutdownOutcome, RuntimeError>),
+    Listener,
+}
+
+async fn first_exit(
+    mut asked: oneshot::Receiver<ListenerStopReason>,
+    workers: impl Future<Output = Result<ShutdownOutcome, RuntimeError>>,
+    listener: impl Future<Output = ()>,
+) -> ServerExit {
+    tokio::select! {
+        biased;
+        reason = &mut asked => ServerExit::Asked(reason.unwrap_or(ListenerStopReason::Drop)),
+        stopped = workers => ServerExit::Workers(stopped),
+        // The stop may have been asked for since the look above.
+        () = listener => asked.try_recv().map_or(ServerExit::Listener, ServerExit::Asked),
+    }
+}
+
 async fn finish_listener(
     listener: Result<(), JoinError>,
     control: &HostControl,
@@ -804,7 +828,7 @@ async fn finish_listener(
     }
 }
 
-/// Lets the listener send the answers still under way until `deadline`
+/// Lets the listener send the responses still under way until `deadline`
 /// completes.
 async fn finish_stopped_host(
     stopped: Result<ShutdownOutcome, RuntimeError>,
@@ -875,6 +899,10 @@ pub enum ServeError {
     ConnectionIdleTimeout(Duration),
     /// The request body timeout is zero.
     RequestBodyTimeout,
+    /// The request body limit is over [`MAX_BODY_BYTES`].
+    RequestBodyLimit(NonZeroUsize),
+    /// The response buffer limit is over [`MAX_BODY_BYTES`].
+    ResponseBufferLimit(NonZeroUsize),
 }
 
 impl fmt::Display for ServeError {
@@ -905,6 +933,20 @@ impl fmt::Display for ServeError {
             Self::RequestBodyTimeout => {
                 formatter.write_str("request body timeout must be greater than zero")
             }
+            Self::RequestBodyLimit(limit) => {
+                write!(
+                    formatter,
+                    "request body limit must be {}M or less, not {limit}",
+                    MAX_BODY_BYTES.get() >> 20
+                )
+            }
+            Self::ResponseBufferLimit(limit) => {
+                write!(
+                    formatter,
+                    "response buffer limit must be {}M or less, not {limit}",
+                    MAX_BODY_BYTES.get() >> 20
+                )
+            }
         }
     }
 }
@@ -921,7 +963,9 @@ impl Error for ServeError {
             | Self::ListenerStopped
             | Self::WriteTimeout(_)
             | Self::ConnectionIdleTimeout(_)
-            | Self::RequestBodyTimeout => None,
+            | Self::RequestBodyTimeout
+            | Self::RequestBodyLimit(_)
+            | Self::ResponseBufferLimit(_) => None,
         }
     }
 }
@@ -975,6 +1019,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listener_ends_by_itself_only_if_nobody_asked_for_a_stop() {
+        for reason in [
+            None,
+            Some(ListenerStopReason::Control),
+            Some(ListenerStopReason::Drop),
+        ] {
+            let (ask, asked) = oneshot::channel();
+            let workers = async {
+                match reason {
+                    Some(reason) => ask.send(reason).expect("a server that listens"),
+                    None => drop(ask),
+                }
+                pending().await
+            };
+            let exit = first_exit(asked, workers, async {}).await;
+
+            assert_eq!(
+                match exit {
+                    ServerExit::Asked(reason) => Some(reason),
+                    ServerExit::Listener => None,
+                    ServerExit::Workers(_) => panic!("the workers still run"),
+                },
+                reason
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn completed_listener_failure_is_paired_with_cleanup_failure() {
         let (listener, _) = spawn_listener(async { panic!("a connection's task") });
 
@@ -993,12 +1065,12 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
-    /// How long a stop waits for a listener that needs `answers` for its last
-    /// answers, and whether the listener ended by itself.
-    async fn stop_listener(drain: &Drain, answers: Duration) -> (Duration, bool) {
+    /// How long a stop waits for a listener that needs `response_time` for its
+    /// last responses, and whether the listener ended by itself.
+    async fn stop_listener(drain: &Drain, response_time: Duration) -> (Duration, bool) {
         let (ended, ends_itself) = oneshot::channel();
         let (listener, _) = spawn_listener(async move {
-            tokio::time::sleep(answers).await;
+            tokio::time::sleep(response_time).await;
             let _ = ended.send(());
         });
         let started = Instant::now();

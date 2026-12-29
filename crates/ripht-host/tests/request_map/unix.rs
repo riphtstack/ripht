@@ -636,7 +636,7 @@ echo json_encode([
     let logged = std::fs::read_to_string(&worker_log)?;
     assert!(
         logged.contains(
-            "ripht worker: request 4 answered 400: request headers `x-foo` and `x_foo` both map to CGI variable `HTTP_X_FOO`\n"
+            "ripht worker: request 4 returned 400: request headers `x-foo` and `x_foo` both map to CGI variable `HTTP_X_FOO`\n"
         ),
         "{logged}"
     );

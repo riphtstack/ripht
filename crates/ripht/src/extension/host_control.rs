@@ -16,7 +16,7 @@ const NO_PORT: &str = "no_port";
 /// Reason reported when too little PHP execution time remains to ask the host.
 const EXECUTION_TIME: &str = "execution_time";
 
-/// Reason reported when the host answered with a decision the request cannot
+/// Reason reported when the host responded with a decision the request cannot
 /// take.
 const UNEXPECTED_REPLY: &str = "unexpected_reply";
 
@@ -45,7 +45,7 @@ const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 /// ```
 ///
 /// Every function takes zero arguments and returns an associative array with an
-/// `'outcome'` key, also when the host refuses or does not answer. Passing any
+/// `'outcome'` key, also when the host refuses or does not respond. Passing any
 /// argument throws `ArgumentCountError`. All returned counts fit in 32 bits; no
 /// PIDs, worker generations, slots, or internal cursors ever reach PHP.
 ///
@@ -137,7 +137,7 @@ fn ask_with(port: &HostPort, remaining: Option<Duration>, kind: HostRequestKind)
         return unavailable(EXECUTION_TIME);
     };
 
-    answer(kind, port.request(kind, timeout))
+    response(kind, port.request(kind, timeout))
 }
 
 /// Returns how long a call that asks to wait `wait` may wait, or `None` when it
@@ -157,7 +157,7 @@ pub(super) fn call_timeout(wait: Duration, remaining: Option<Duration>) -> Optio
 }
 
 /// Projects how one call ended onto what PHP sees.
-fn answer(kind: HostRequestKind, outcome: HostOutcome) -> PhpValue {
+fn response(kind: HostRequestKind, outcome: HostOutcome) -> PhpValue {
     match outcome {
         HostOutcome::Reply(decision) => decision_value(kind, decision),
         other => unavailable(other.code()),
@@ -166,7 +166,7 @@ fn answer(kind: HostRequestKind, outcome: HostOutcome) -> PhpValue {
 
 /// Projects the host's decision on `kind` onto what PHP sees.
 ///
-/// A status answer to a drain or a recycle, and an acceptance of a status
+/// A status response to a drain or a recycle, and an acceptance of a status
 /// request, are a host protocol violation.
 fn decision_value(kind: HostRequestKind, decision: HostDecision) -> PhpValue {
     match (kind, decision) {
@@ -488,7 +488,7 @@ mod tests {
         ] {
             for kind in KINDS {
                 assert_eq!(
-                    answer(kind, outcome),
+                    response(kind, outcome),
                     unavailable(outcome.code()),
                     "{kind:?} {outcome:?}"
                 );
@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn a_reply_is_projected_through_its_decision() {
         assert_eq!(
-            answer(
+            response(
                 HostRequestKind::Drain,
                 HostOutcome::Reply(HostDecision::Accepted)
             ),
@@ -633,7 +633,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_call_without_a_time_limit_returns_the_hosts_typed_answer() {
+    fn a_call_without_a_time_limit_returns_the_hosts_typed_response() {
         use ripht_php_worker::{WorkerInputFrame, write_frame};
 
         let wire = wire();

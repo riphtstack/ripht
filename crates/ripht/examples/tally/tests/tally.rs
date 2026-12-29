@@ -307,7 +307,7 @@ impl Server {
         Ok(stream)
     }
 
-    /// The process ID of the worker that answered, and the page.
+    /// The process ID of the worker that responded, and the page.
     fn get(&self, target: &str) -> Outcome<(u32, String)> {
         let mut response = String::new();
         self.request(target)?.read_to_string(&mut response)?;
@@ -319,7 +319,7 @@ impl Server {
         Ok((worker.parse()?, body.to_owned()))
     }
 
-    /// The process IDs of the workers that answer when as many slow pages as
+    /// The process IDs of the workers that respond when as many slow pages as
     /// there are workers run at once.
     fn workers(&self) -> Outcome<BTreeSet<u32>> {
         thread::scope(|scope| {

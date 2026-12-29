@@ -132,6 +132,70 @@ fn a_server_that_stays_busy_is_reported_once() {
 }
 
 #[test]
+fn a_refused_release_setting_is_named_with_its_file_and_line() {
+    let project = Project::new();
+    let config = project.home().join("config.toml");
+    let base_url = |line, reason| {
+        format!(
+            "[release] base_url in '{}' (line {line}) {reason}.",
+            config.display()
+        )
+    };
+
+    for (text, message) in [
+        (
+            "[release]\nbase_url = 'http://192.0.2.1'\n",
+            base_url(2, "must use HTTPS, or HTTP on 127.0.0.1 or [::1]"),
+        ),
+        (
+            "[release]\r\n\r\nbase_url = 'https://127.0.0.1/?a=1'\r\n",
+            base_url(3, "must have no query string"),
+        ),
+        (
+            "release.base_url = 'https://ana@127.0.0.1'\n",
+            base_url(1, "must name a server, without a user name or password"),
+        ),
+        (
+            "[release]\nbase_url = '127.0.0.1 '\n",
+            base_url(2, "must be a URL"),
+        ),
+        ("[release]\nbase_url = 4\n", base_url(2, "must be a URL")),
+        (
+            "release = 4\n",
+            format!(
+                "[release] in '{}' (line 1) must be a table.",
+                config.display()
+            ),
+        ),
+        (
+            "[release]\nbase_url = \n",
+            format!(
+                "Check '{}'. TOML parse error at line 2, column 12: string values must be quoted, expected literal string.",
+                config.display()
+            ),
+        ),
+    ] {
+        fs::write(&config, text).unwrap();
+
+        let failed = project.command(&["use", DOWNLOAD, "--global"], false);
+
+        assert_eq!(
+            failed["error"]["message"],
+            format!("Ripht could not download PHP {DOWNLOAD}. {message}"),
+            "{text}"
+        );
+    }
+
+    fs::remove_file(&config).unwrap();
+    fs::create_dir(&config).unwrap();
+    let failed = project.command(&["use", DOWNLOAD, "--global"], false);
+    assert_eq!(
+        failed["error"]["detail"],
+        format!("'{}': Is a directory (os error 21)", config.display())
+    );
+}
+
+#[test]
 fn a_wait_longer_than_the_download_allows_fails_it() {
     let project = Project::new();
     let server = Server::start(BTreeMap::new(), usize::MAX);
@@ -155,7 +219,7 @@ fn an_unpublished_release_is_reported_without_a_retry() {
     assert_eq!(failed["error"]["code"], "php_download_failed");
     assert_eq!(
         failed["error"]["message"],
-        format!("Ripht couldn't download PHP {DOWNLOAD}. Ripht {TAG} isn't published yet.")
+        format!("Ripht could not download PHP {DOWNLOAD}. Ripht {TAG} is not published yet.")
     );
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
@@ -213,7 +277,7 @@ fn a_verified_download_can_only_contain_safe_relative_paths() {
         failed["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("as a PHP build")
+            .ends_with("as a PHP build: the archive contains an invalid path.")
     );
     assert_eq!(project.command(&["use"], true)["data"]["default"], EXISTING);
 }
@@ -287,7 +351,7 @@ impl Server {
         Self::start(release_files(name, &checksum, archive), 0)
     }
 
-    /// Answers the first `busy` requests with a 503.
+    /// Responds to the first `busy` requests with a 503.
     fn start(files: BTreeMap<String, Vec<u8>>, busy: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -347,13 +411,13 @@ impl Server {
                 if !headers_complete {
                     continue;
                 }
-                let answered = {
+                let request_count = {
                     let mut sent = sent.lock().unwrap();
                     sent.push(path.to_owned());
                     sent.len()
                 };
                 let (status, body): (&str, &[u8]) = match files.get(path) {
-                    _ if answered <= busy => ("503 Service Unavailable", &[]),
+                    _ if request_count <= busy => ("503 Service Unavailable", &[]),
                     Some(body) => ("200 OK", body),
                     None => ("404 Not Found", &[]),
                 };

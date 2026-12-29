@@ -101,7 +101,7 @@ pub(super) enum ShutdownScope {
     /// Begins shutdown only from `Running`.
     ///
     /// In every later phase the request changes nothing, so the reason and the
-    /// deadlines stay as the first request left them, and the answer carries
+    /// deadlines stay as the first request left them, and the response carries
     /// the current control state. A drain requested from PHP uses this so it
     /// cannot shorten an operator's deadlines.
     WhileRunning,
@@ -129,7 +129,7 @@ pub(super) enum ControlCommand {
         identity: WorkerIdentity,
         result: oneshot::Sender<HostDecision>,
     },
-    /// Replaces every worker generation; answered when the roll completes or
+    /// Replaces every worker generation; responded to when the roll completes or
     /// fails.
     RollWorkers {
         request: RollRequest,
@@ -442,9 +442,9 @@ impl Rolls {
         }
     }
 
-    /// Reports whether `prepared` answers the preparation in flight, and
+    /// Reports whether `prepared` fulfills the preparation in flight, and
     /// clears it if so. A canceled or superseded one does not.
-    fn answer(&mut self, prepared: &Prepared) -> bool {
+    fn accept_prepared(&mut self, prepared: &Prepared) -> bool {
         let current = self
             .preparing
             .as_ref()
@@ -999,7 +999,7 @@ where
     /// roll runs and the host is running; otherwise drops it, which ends its
     /// templates.
     fn handle_prepared(&mut self, prepared: Prepared) {
-        if !self.rolls.answer(&prepared)
+        if !self.rolls.accept_prepared(&prepared)
             || self.rolls.active.is_none()
             || self.pool.shutdown_snapshot().phase != ShutdownPhase::Running
         {
@@ -1042,7 +1042,7 @@ where
         }
     }
 
-    /// Stops the next stale workers the budget allows, and answers every
+    /// Stops the next stale workers the budget allows, and responds to every
     /// caller once no slot is stale.
     async fn advance_roll(&mut self) {
         let Some(roll) = self.rolls.active.as_ref() else {
@@ -1084,7 +1084,7 @@ where
         }
     }
 
-    /// Answers every caller of the roll, and drops its document root if none of
+    /// Responds to every caller of the roll, and drops its document root if none of
     /// its workers was ready to serve it. A failure's typed source goes to the
     /// latest caller; earlier callers get its message.
     fn end_roll(&mut self, end: RollEnd) {
@@ -1097,7 +1097,7 @@ where
         let mut waiters = roll.waiters;
         let latest = waiters.pop();
         for (started, waiter) in waiters {
-            let answer = match &end {
+            let outcome = match &end {
                 RollEnd::Complete { replaced } => Ok(roll_outcome(*replaced, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
                 RollEnd::PublicRoot(source) => Err(RollError::PublicRoot(Arc::clone(source))),
@@ -1106,7 +1106,7 @@ where
                     source: RuntimeError::WorkerStartupFailed(source.to_string()),
                 }),
             };
-            let _ = waiter.send(answer);
+            let _ = waiter.send(outcome);
         }
         if let Some((started, waiter)) = latest {
             let _ = waiter.send(match end {
@@ -1789,7 +1789,7 @@ where
         };
         let mut accepted_spawn = None;
         let mut directive = SupervisorDirective::None;
-        let failed_spawn = apply_slot_event(
+        let failed_start = apply_slot_event(
             event,
             SlotEventContext {
                 pool: &mut self.pool,
@@ -1806,7 +1806,7 @@ where
             &mut directive,
         )
         .await;
-        if let Some((slot, source)) = failed_spawn {
+        if let Some((slot, source)) = failed_start {
             self.end_roll(RollEnd::Failed {
                 slot: Some(slot),
                 source,
@@ -2058,18 +2058,30 @@ fn failure_reason(
 }
 
 /// Takes an ended worker out of the pool, reports it, and plans the start that
-/// follows. A worker the pool no longer holds changes nothing.
+/// follows. A worker the pool no longer holds changes nothing. Returns an error
+/// for one that the latest roll started and that took no request.
 fn worker_ended<P>(
     ended: EndedWorker,
     pool: &mut WorkerPool<Work<P>>,
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
     operations: &mut OperationAllocator,
     facts: &FactPublisher,
-) {
-    if let Ok(action) = pool.worker_exited(ended.identity) {
-        report_exit(facts, &ended, action);
-        apply_exit(ended.identity.slot_id(), action, pending_spawns, operations);
-    }
+) -> Option<RuntimeError> {
+    let slot_id = ended.identity.slot_id();
+    let action = pool.worker_exited(ended.identity).ok()?;
+    report_exit(facts, &ended, action);
+    apply_exit(slot_id, action, pending_spawns, operations);
+
+    let took_no_request = matches!(action, ExitAction::Retry { .. });
+    (took_no_request && pool.is_rolled(slot_id)).then(|| {
+        RuntimeError::WorkerStartupFailed(match (ended.reason, ended.status) {
+            (Some(reason), _) => {
+                format!("stopped before its first request ({})", reason.as_str())
+            }
+            (None, Some(status)) => format!("exited before its first request ({status})"),
+            (None, None) => "exited before its first request".to_string(),
+        })
+    })
 }
 
 /// Publishes and logs an ended worker, with the pause before the start that
@@ -2193,7 +2205,8 @@ struct SlotEventContext<'a, P> {
 }
 
 /// Applies one slot event; returns the slot and error of a failed start that
-/// belongs to the latest roll.
+/// belongs to the latest roll. A worker that ended before its first request
+/// counts as one.
 async fn apply_slot_event<P: Serialize + FrameBytes + Send + Sync + 'static>(
     event: SlotEvent<P>,
     context: SlotEventContext<'_, P>,
@@ -2329,7 +2342,7 @@ async fn apply_slot_event<P: Serialize + FrameBytes + Send + Sync + 'static>(
             result,
             status,
         } => {
-            handle_stopped(
+            return handle_stopped(
                 StoppedEvent {
                     operation,
                     identity,
@@ -2347,21 +2360,31 @@ async fn apply_slot_event<P: Serialize + FrameBytes + Send + Sync + 'static>(
                     facts,
                 },
             )
-            .await;
+            .await
+            .map(|error| (identity.slot_id(), error));
         }
-        SlotEvent::Exited { identity, status } => handle_exited(
+        SlotEvent::Exited {
             identity,
             status,
-            ExitedContext {
-                pool,
-                idle_since,
-                stopping,
-                pending_spawns,
-                stop_failures,
-                operations,
-                facts,
-            },
-        ),
+            template_lost,
+        } => {
+            return handle_exited(
+                identity,
+                status,
+                ExitedContext {
+                    pool,
+                    idle_since,
+                    stopping,
+                    pending_spawns,
+                    stop_failures,
+                    operations,
+                    facts,
+                },
+            )
+            // A roll counts lost templates, not the workers that end with them.
+            .filter(|_| !template_lost)
+            .map(|error| (identity.slot_id(), error));
+        }
         SlotEvent::ChildrenReady { identity, count } => {
             pool.children_ready(identity, count);
         }
@@ -2546,7 +2569,11 @@ struct ExitedContext<'a, P> {
     facts: &'a FactPublisher,
 }
 
-fn handle_exited<P>(identity: WorkerIdentity, status: ExitStatus, context: ExitedContext<'_, P>) {
+fn handle_exited<P>(
+    identity: WorkerIdentity,
+    status: ExitStatus,
+    context: ExitedContext<'_, P>,
+) -> Option<RuntimeError> {
     let ExitedContext {
         pool,
         idle_since,
@@ -2566,7 +2593,7 @@ fn handle_exited<P>(identity: WorkerIdentity, status: ExitStatus, context: Exite
         pending_spawns,
         operations,
         facts,
-    );
+    )
 }
 
 fn handle_stop_rejected(
@@ -2834,7 +2861,10 @@ struct StoppedContext<'a, P> {
     facts: &'a FactPublisher,
 }
 
-async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) {
+async fn handle_stopped<P>(
+    event: StoppedEvent,
+    context: StoppedContext<'_, P>,
+) -> Option<RuntimeError> {
     let StoppedEvent {
         operation,
         identity,
@@ -2869,15 +2899,10 @@ async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) 
             stop_failures.resolve(operation);
         }
         idle_since.remove(&identity.slot_id());
-        worker_ended(ended, pool, pending_spawns, operations, facts);
-        return;
+        return worker_ended(ended, pool, pending_spawns, operations, facts);
     }
-    let Err(error) = result else {
-        return;
-    };
-    let Some(failed_operation) = operation.or_else(|| operations.next()) else {
-        return;
-    };
+    let error = result.err()?;
+    let failed_operation = operation.or_else(|| operations.next())?;
     stop_failures.record(
         failed_operation,
         FailureSubject::Worker(identity),
@@ -2895,6 +2920,8 @@ async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) 
     if let Err(retry_error) = send_stop(retry, slots, stopping).await {
         retry_error.record(retry, stop_failures);
     }
+
+    None
 }
 
 fn apply_exit(

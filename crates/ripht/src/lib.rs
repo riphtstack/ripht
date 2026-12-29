@@ -371,8 +371,8 @@ pub mod config {
 
     pub use ripht_app::{
         ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
-        ConfigSource, ConfigSourceSite, PhpSelection, ServeLimits, SourceLocation, parse_duration,
-        parse_network, parse_size,
+        ConfigSource, ConfigSourceSite, MAX_BODY_BYTES, PhpSelection, ServeLimits, SourceLocation,
+        ValueError, parse_count, parse_duration, parse_network, parse_size,
     };
 }
 
@@ -769,7 +769,7 @@ pub mod advanced {
         pub use crate::extension::host::{HostRegistry, route_mounts};
 
         /// The host call registry handle, the call a handler receives, the
-        /// handlers it collects, and the bytes a handler answers with.
+        /// handlers it collects, and the bytes a handler responds with.
         #[cfg(feature = "serve")]
         pub use crate::extension::host_call::{HostCallRegistry, host_calls};
         #[cfg(feature = "serve")]

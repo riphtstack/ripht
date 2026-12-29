@@ -92,10 +92,14 @@ fn an_unset_public_directory_is_the_one_with_a_front_controller() {
         }
     }
 
-    let (public, front_controller, _) =
-        paths(|set| set.front_controller = Some(PathBuf::from("public/app.php")));
-    assert_eq!(public, Path::new("public"));
-    assert_eq!(front_controller, Path::new("public/app.php"));
+    let (public, front_controller, config) =
+        paths(|set| set.front_controller = Some(PathBuf::from("web/app.php")));
+    assert_eq!(public, Path::new("web"));
+    assert_eq!(front_controller, Path::new("web/app.php"));
+    assert_eq!(
+        config.origin(ConfigKey::PublicRoot).winner().source,
+        ConfigSource::Default
+    );
 
     let (public, front_controller, _) =
         paths(|set| set.public_root = Some(PathBuf::from("public")));
@@ -426,8 +430,8 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         ),
         (
             "RIPHT_SERVE_TRACE_EXCLUDE",
-            "[1]",
-            "[serve.trace] exclude from the environment variable RIPHT_SERVE_TRACE_EXCLUDE must be a list of names in quotes, such as [\"strlen\"]",
+            "[\"strlen\", 1]",
+            "[serve.trace] exclude entry 2 from the environment variable RIPHT_SERVE_TRACE_EXCLUDE must be a name in quotes, such as \"strlen\"",
         ),
     ];
     for (name, value, message) in from_variables {
@@ -451,7 +455,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         ),
         (
             builder().overrides(overrides(|set| set.front_controller = Some("app.php".into()))),
-            "[app] front_controller from code must be inside the public directory, [app] public from Ripht's default".to_string(),
+            "[app] front_controller from code must be inside the public directory; set [app] public to the directory that holds it".to_string(),
         ),
         (
             builder().environment(twice),
@@ -459,11 +463,11 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         ),
         (
             ConfigBuilder::new(&missing, &root),
-            format!("the application root {} can't be opened: entity not found", missing.display()),
+            format!("the application root {} cannot be opened: entity not found", missing.display()),
         ),
         (
             builder().config_file(Some(missing.clone())),
-            format!("{} can't be read: entity not found", missing.display()),
+            format!("{} cannot be read: entity not found", missing.display()),
         ),
     ];
     for (builder, message) in others {
@@ -694,10 +698,20 @@ fn the_file_and_a_variable_can_each_set_one_of_the_two_paths() {
         .expect("front controller from the variable"),
         web
     );
-    assert!(matches!(
-        paths("front_controller = 'web/app.php'", None),
-        Err(ConfigError::FrontControllerOutsidePublic { .. })
-    ));
+    let refused = |front_controller: &str| {
+        paths(&format!("front_controller = '{front_controller}'"), None)
+            .expect_err("outside the public directory")
+            .to_string()
+    };
+    let set_public =
+        "must be inside the public directory; set [app] public to the directory that holds it";
+    let error = refused("web/app.php");
+    assert!(error.ends_with(set_public), "{error}");
+
+    fs::create_dir(root.path().join("www")).expect("www");
+    fs::write(root.path().join("www/index.php"), "<?php").expect("script");
+    let error = refused("public/app.php");
+    assert!(error.ends_with(set_public), "{error}");
 }
 
 #[test]

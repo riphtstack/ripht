@@ -180,7 +180,7 @@ final class Task
         return 0;
     }
 
-    /** What a child answers to the task, or how it failed. */
+    /** What a child responds to the task, or how it failed. */
     public static function start(string $task): string
     {
         $child = ripht_process_run();

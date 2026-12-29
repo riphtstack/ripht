@@ -37,7 +37,7 @@ pub(crate) fn ensure_phar(home: &Path) -> Result<PathBuf, String> {
     let dir = php_path(&dir);
     ripht_composer::ensure_phar(&dir).map_err(|error| {
         format!(
-            "Ripht couldn't write Composer to '{}': {error}",
+            "Ripht could not write Composer to '{}': {error}",
             dir.display()
         )
     })
@@ -77,7 +77,7 @@ pub(crate) fn execute(arguments: &[OsString]) -> Result<ExitCode, Box<Problem>> 
     };
     let problem = Problem::io(
         ProblemCode::Library(ComposerFailureCode::SpawnFailed.as_str()),
-        "Ripht couldn't start Composer.",
+        "Ripht could not start Composer.",
         &error,
     );
     #[cfg(windows)]

@@ -34,7 +34,8 @@ use crate::locations::{
 };
 use crate::made_by::{MadeBy, php_branch};
 use crate::problem::{
-    CliProblemCode, CommandName, JsonProblem, Problem, ProblemCode, ProblemPhase, shell_text,
+    CliProblemCode, CommandName, JsonProblem, Problem, ProblemCode, ProblemPhase, printable,
+    shell_text,
 };
 use crate::release::RequestedPhp;
 use crate::unusable_build::{UnusableBuild, remove, use_by_default, use_here};
@@ -85,7 +86,7 @@ pub(crate) fn select(
             Some(ProblemPhase::Config),
             Problem::reported(
                 CliProblemCode::GlobalBuildStoreConflict,
-                "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+                "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute path to change where Ripht keeps its global builds.",
             ),
         ));
     }
@@ -129,7 +130,7 @@ pub(crate) fn setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
             Some(ProblemPhase::Link),
             Problem::io(
                 CliProblemCode::LinkFailed,
-                format!("Ripht couldn't create '{}'.", directory.display()),
+                format!("Ripht could not create '{}'.", directory.display()),
                 &error,
             ),
         )
@@ -155,14 +156,14 @@ fn link_php(json: bool, label: CommandName, directory: &Path) -> Result<(), Box<
         .map_err(|error| {
             failed(Problem::io(
                 CliProblemCode::LinkFailed,
-                "Ripht couldn't find its executable.",
+                "Ripht could not find its executable.",
                 &error,
             ))
         })?;
     let link = std::path::absolute(directory.join("php")).map_err(|error| {
         failed(Problem::io(
             CliProblemCode::LinkFailed,
-            format!("Ripht couldn't open '{}'.", directory.display()),
+            format!("Ripht could not open '{}'.", directory.display()),
             &error,
         ))
     })?;
@@ -189,7 +190,7 @@ fn link_php(json: bool, label: CommandName, directory: &Path) -> Result<(), Box<
             std::os::unix::fs::symlink(&target, &link).map_err(|error| {
                 failed(Problem::io(
                     CliProblemCode::LinkFailed,
-                    format!("Ripht couldn't create '{}'.", link.display()),
+                    format!("Ripht could not create '{}'.", link.display()),
                     &error,
                 ))
             })?;
@@ -198,7 +199,7 @@ fn link_php(json: bool, label: CommandName, directory: &Path) -> Result<(), Box<
         Err(error) => {
             return Err(failed(Problem::io(
                 CliProblemCode::LinkFailed,
-                format!("Ripht couldn't read '{}'.", link.display()),
+                format!("Ripht could not read '{}'.", link.display()),
                 &error,
             )));
         }
@@ -284,9 +285,8 @@ impl Session {
 
     fn parse_name(&self, name: &str) -> Result<BuildName, Box<dyn Error>> {
         BuildName::parse(name)
-            .map_err(|error| self.problem(None,
-                Problem::reported(CliProblemCode::SelectorInvalid, format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.", name.escape_default()))
-                    .debug(error)
+            .map_err(|_| self.problem(None,
+                Problem::reported(CliProblemCode::SelectorInvalid, format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.", printable(name)))
             ))
     }
 

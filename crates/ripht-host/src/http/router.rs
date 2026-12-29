@@ -8,15 +8,19 @@ use super::*;
 /// `Content-Length` header once PHP finishes (or calls `fastcgi_finish_request()`).
 /// Responses with `Content-Type: text/event-stream` stream chunks as PHP
 /// calls `flush()`, and can be handed off to [`StreamHub`] when
-/// [`HostRouterConfig::held_streams`] is enabled. `HEAD` on an event stream is
-/// answered as soon as PHP has sent its headers, and the script stops as if its
-/// client had left. An ordinary page answers `HEAD` when it would answer `GET`.
+/// [`HostRouterConfig::held_streams`] is enabled. `HEAD` on an event stream
+/// receives its response as soon as PHP has sent its headers, and the script stops as if its
+/// client had left. An ordinary page responds to `HEAD` when it would respond to `GET`.
 ///
 /// Pool and routing errors map to clean HTTP status codes: full queue or
 /// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
-/// stalled request body -> `408`, worker crash -> `502`. Serve the router with
+/// stalled request body -> `408`, request body in a transfer coding other than
+/// `chunked` -> `501`, worker crash -> `502`. Serve the router with
 /// [`serve_router`](crate::serve_router) or any axum server using
 /// `into_make_service_with_connect_info::<Connection>()`.
+///
+/// The limits and timeouts of `config` are not checked here. Starting a
+/// [`ServerBuilder`](crate::ServerBuilder) checks them.
 ///
 /// # Examples
 ///
@@ -161,14 +165,8 @@ where
     A::Response: Send + 'static,
 {
     let (mut parts, body) = request.into_parts();
-    // Hyper already applied request `Transfer-Encoding` while framing the body
-    // stream, so the header describes listener transport state, not the fully
-    // decoded body delivered to workers. Forwarding it would hand PHP an
-    // HTTP_TRANSFER_ENCODING fact that contradicts the buffered body.
-    //
-    // Stripping is safe only because hyper rejects requests whose transfer
-    // codings it cannot fully decode — a removed header can never mask an
-    // un-decoded body. Re-verify that invariant on any hyper major upgrade.
+    let unsupported_body = RequestBodyError::declared(&parts.headers);
+    // Hyper has decoded the body, which PHP gets without a transfer coding.
     parts.headers.remove(TRANSFER_ENCODING);
     let method = parts.method.clone();
     let version = parts.version;
@@ -202,8 +200,7 @@ where
     };
     let is_head = method == Method::HEAD;
 
-    if parts.headers.contains_key(TRAILER) {
-        let error = RequestBodyError::Trailers;
+    if let Some(error) = unsupported_body {
         discard_unread_body(body, &parts.headers).await;
         observer.set_route(RequestRoute::RequestError);
         observer.record_failure(error.outcome());
@@ -300,6 +297,8 @@ where
             };
             let RequestBody { bytes, lease } = match read {
                 Ok(body) => body,
+                // Nobody receives a response, so the observer ends without one.
+                Err(error @ RequestBodyError::ClientLeft) => return error.response(),
                 Err(error) => {
                     observer.record_failure(error.outcome());
                     observer.mark_not_running();
@@ -364,6 +363,7 @@ where
                 Ok(dispatch) => {
                     prepare_dynamic_response(
                         dispatch,
+                        &observer,
                         is_head,
                         state.response_buffer_limit.get(),
                         state.response_buffer_budget.clone(),
@@ -453,7 +453,7 @@ pub fn php_log_time() -> String {
             let now = libc::time(std::ptr::null_mut());
             let mut local = std::mem::MaybeUninit::<libc::tm>::zeroed();
             if libc::localtime_r(&now, local.as_mut_ptr()).is_null() {
-                return "unknown time, can't be fetched".to_string();
+                return "unknown time, cannot be fetched".to_string();
             }
             let mut buffer = [0u8; 64];
             let written = libc::strftime(
@@ -478,7 +478,7 @@ pub fn php_log_time() -> String {
         // SAFETY: `_ctime64_s` reads `now` and writes at most `buffer.len()`
         // bytes, NUL included, into `buffer`.
         if unsafe { _ctime64_s(buffer.as_mut_ptr().cast(), buffer.len(), &now) } != 0 {
-            return "unknown time, can't be fetched".to_string();
+            return "unknown time, cannot be fetched".to_string();
         }
         std::ffi::CStr::from_bytes_until_nul(&buffer)
             .unwrap_or_default()
@@ -500,12 +500,13 @@ pub(super) struct ProjectedHead {
 enum BufferedResponseError {
     Projection(RuntimeError),
     Aborted(WorkerAbortReason),
-    /// The worker stopped before the end of its answer.
+    /// The worker stopped before the end of its response.
     Unfinished,
 }
 
 async fn prepare_dynamic_response<A>(
     mut dispatch: OwnedDispatch<DynamicRequest, A>,
+    observer: &AccessObserver,
     is_head: bool,
     response_buffer_limit: usize,
     response_buffer_budget: Arc<ByteBudget>,
@@ -551,19 +552,19 @@ where
     };
 
     if is_head {
-        // A stream may never end by itself.
         if head.streaming {
-            send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+            end_script(dispatch, observer).await;
+        } else {
+            tokio::spawn(complete_background_dispatch(dispatch));
         }
-        tokio::spawn(complete_background_dispatch(dispatch));
         return response_from_head(head, Body::empty());
     }
     if head.streaming && sends_body(head.status) {
         let hold = match granted_channel(&head).and_then(|channel| streams.hold(&channel)) {
             Some(HoldAttempt::Held(hold, permit)) => Some((hold, permit)),
             Some(HoldAttempt::Refused) => {
-                send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
-                tokio::spawn(complete_background_dispatch(dispatch));
+                observer.mark_rejected();
+                end_script(dispatch, observer).await;
                 return held_stream_refused_response();
             }
             Some(HoldAttempt::Closed) | None => None,
@@ -577,6 +578,18 @@ where
         response_buffer_budget,
     )
     .await
+}
+
+/// Stops a script whose stream nobody receives, as if its client had left. It may
+/// never end by itself.
+async fn end_script<A>(dispatch: OwnedDispatch<DynamicRequest, A>, observer: &AccessObserver)
+where
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Response: Send + 'static,
+{
+    observer.mark_script_ended();
+    send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+    tokio::spawn(complete_background_dispatch(dispatch));
 }
 
 async fn prepare_buffered_response<A>(
@@ -687,7 +700,7 @@ where
             WorkerResponseFrame::ResponseAbort { reason, .. } => {
                 return Err(BufferedResponseError::Aborted(reason));
             }
-            // The worker transport answers a `HostRequest` or a `HostCall` and never forwards
+            // The worker transport handles a `HostRequest` or a `HostCall` and never forwards
             // it, and `emit` above refuses one that arrives anyway; the arm
             // keeps the match exhaustive and fails the response like any other
             // out-of-sequence frame.
@@ -707,7 +720,7 @@ where
 
 /// The channel `head` grants a hold on, or `None` when it grants none.
 ///
-/// Logs a grant it refuses for its headers; a status that can't hold is refused
+/// Logs a grant it refuses for its headers; a status that cannot hold is refused
 /// silently.
 pub(super) fn granted_channel(head: &ProjectedHead) -> Option<String> {
     let refused = |reason: &str| {
@@ -747,7 +760,7 @@ pub(super) fn granted_channel(head: &ProjectedHead) -> Option<String> {
     channel.map(str::to_owned)
 }
 
-/// The answer to a grant past `max_streams`, in place of PHP's response.
+/// The response to a grant past `max_streams`, in place of PHP's response.
 fn held_stream_refused_response() -> Response {
     let mut response = text_response(StatusCode::SERVICE_UNAVAILABLE, "too many held streams\n");
 
@@ -939,7 +952,7 @@ pub(super) fn project_response_head(
                 target: "ripht::server",
                 event = "response.header_dropped",
                 header = %name,
-                "PHP response header isn't sent; the server manages the connection",
+                "PHP response header is not sent; the server manages the connection",
             );
             continue;
         }
@@ -1003,7 +1016,7 @@ fn response_from_head(head: ProjectedHead, body: Body) -> Response {
     response
 }
 
-/// Answers for a worker that gave its answer up.
+/// Returns a response for a worker that aborted delivery.
 fn aborted_response(reason: WorkerAbortReason) -> Response {
     runtime_error_response(match reason {
         WorkerAbortReason::DeadlineExceeded => RuntimeError::RequestTimeout,
@@ -1014,7 +1027,7 @@ fn aborted_response(reason: WorkerAbortReason) -> Response {
     })
 }
 
-/// Answers for a worker whose frames ended too early, with why it stopped.
+/// Returns a response for a worker whose frames ended too early, with why it stopped.
 async fn unfinished_response<Request, A>(dispatch: OwnedDispatch<Request, A>) -> Response
 where
     A: RuntimeAdapter<Request>,

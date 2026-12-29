@@ -1789,6 +1789,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         .handle_slot_event(SlotEvent::Exited {
             identity: actual,
             status: exit_status(1),
+            template_lost: false,
         })
         .await;
     runtime.maintain_runtime().await;
@@ -1833,6 +1834,7 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
         SlotEvent::Exited {
             identity,
             status: exit_status(1),
+            template_lost: false,
         },
         SlotEventContext {
             pool: &mut pool,
@@ -1873,6 +1875,7 @@ async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
         .handle_slot_event(SlotEvent::Exited {
             identity,
             status: exit_status(1),
+            template_lost: false,
         })
         .await;
     publish_status_if_changed(
@@ -2192,6 +2195,7 @@ async fn crashed_runtime() -> (
         .handle_slot_event(SlotEvent::Exited {
             identity,
             status: exit_status(42),
+            template_lost: false,
         })
         .await;
     runtime.maintain_runtime().await;
@@ -2275,14 +2279,14 @@ async fn a_shutdown_ends_the_pause_before_a_start_without_a_failure() {
 async fn begin_roll(
     runtime: &mut SupervisorRuntime<(), ()>,
 ) -> oneshot::Receiver<Result<RollOutcome, RollError>> {
-    let (result, answer) = oneshot::channel();
+    let (result, response) = oneshot::channel();
     runtime.begin_roll(RollRequest::default(), result);
     while !runtime.pool.is_replacing() {
         runtime.receive_once().await;
     }
     runtime.maintain_runtime().await;
 
-    answer
+    response
 }
 
 #[tokio::test(start_paused = true)]
@@ -2298,14 +2302,14 @@ async fn a_roll_starts_a_retrying_slot_at_once_and_ends_when_that_start_fails() 
     fail_spawn(&mut runtime, spawn).await;
     let asked = tokio::time::Instant::now();
 
-    let mut answer = begin_roll(&mut runtime).await;
+    let mut response = begin_roll(&mut runtime).await;
 
     let rolled = sent_spawn(&mut commands).expect("a start for the roll");
     assert_eq!(tokio::time::Instant::now(), asked, "no pause before it");
-    assert!(answer.try_recv().is_err(), "the roll waits for the start");
+    assert!(response.try_recv().is_err(), "the roll waits for the start");
     fail_spawn(&mut runtime, rolled).await;
     assert!(matches!(
-        answer.try_recv(),
+        response.try_recv(),
         Ok(Err(RollError::ReplacementFailed { slot: Some(0), .. }))
     ));
     assert_eq!(
@@ -2316,10 +2320,58 @@ async fn a_roll_starts_a_retrying_slot_at_once_and_ends_when_that_start_fails() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_new_worker_over_its_memory_limit_before_a_request_fails_the_roll() {
+    let (mut runtime, _senders, mut commands) = crashed_runtime().await;
+    let earlier = sent_spawn(&mut commands).expect("first replacement");
+    fail_spawn(&mut runtime, earlier).await;
+    let mut response = begin_roll(&mut runtime).await;
+    let rolled = sent_spawn(&mut commands).expect("a start for the roll");
+    let identity = WorkerIdentity::new(0, rolled.generation, NonZeroU32::MIN);
+    runtime.pending_spawns.clear();
+    runtime
+        .pool
+        .mark_ready_from(identity, rolled.epoch)
+        .expect("ready worker");
+    let reason = WorkerStopReason::MemoryLimit {
+        rss_bytes: 2,
+        limit_bytes: 1,
+    };
+    runtime
+        .pool
+        .worker_memory_exceeded(identity, reason)
+        .expect("idle worker");
+    let stop = StopIntent {
+        operation: OperationId(99),
+        expected: identity,
+        grace: Duration::ZERO,
+        reason: Some(reason),
+    };
+    runtime.stopping.insert(identity.into(), stop_record(stop));
+
+    runtime
+        .handle_slot_event(SlotEvent::Stopped {
+            operation: Some(stop.operation),
+            identity,
+            result: Ok(()),
+            status: Some(exit_status(0)),
+        })
+        .await;
+
+    let Ok(Err(error)) = response.try_recv() else {
+        panic!("the roll goes on");
+    };
+    assert_eq!(
+        error.to_string(),
+        "the replacement for worker slot 0 failed: PHP worker failed to start: \
+         stopped before its first request (memory_limit)"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_start_from_before_a_roll_that_fails_is_tried_again_by_the_roll() {
     let (mut runtime, _senders, mut commands) = crashed_runtime().await;
     let earlier = sent_spawn(&mut commands).expect("first replacement");
-    let mut answer = begin_roll(&mut runtime).await;
+    let mut response = begin_roll(&mut runtime).await;
     assert_eq!(
         sent_spawn(&mut commands).map(|spawn| spawn.generation),
         None
@@ -2327,12 +2379,12 @@ async fn a_start_from_before_a_roll_that_fails_is_tried_again_by_the_roll() {
 
     fail_spawn(&mut runtime, earlier).await;
 
-    assert!(answer.try_recv().is_err(), "the roll goes on");
+    assert!(response.try_recv().is_err(), "the roll goes on");
     let rolled = sent_spawn(&mut commands).expect("a start for the roll");
     assert!(rolled.generation > earlier.generation);
     fail_spawn(&mut runtime, rolled).await;
     assert!(matches!(
-        answer.try_recv(),
+        response.try_recv(),
         Ok(Err(RollError::ReplacementFailed { slot: Some(0), .. }))
     ));
 }
@@ -2591,7 +2643,7 @@ fn leased_runtime() -> (SupervisorRuntime<(), ()>, DeadlineSenders, WorkerIdenti
     (runtime, senders, identity)
 }
 
-async fn recycle_answer(
+async fn recycle_response(
     runtime: &mut SupervisorRuntime<(), ()>,
     identity: WorkerIdentity,
     request_id: u64,
@@ -2606,14 +2658,14 @@ async fn recycle_answer(
         }))
         .await;
 
-    response.await.expect("the reducer answered")
+    response.await.expect("the reducer responded")
 }
 
 /// The slot that owns the asking worker is busy running the asking request, so
 /// the reducer cannot wait for it. A full slot channel is the observable form
 /// of a busy slot: any send to it that awaits stalls past the timeout.
 #[tokio::test]
-async fn a_recycle_request_is_answered_while_the_slot_channel_is_full() {
+async fn a_recycle_request_receives_a_response_while_the_slot_channel_is_full() {
     let (mut runtime, _senders, identity) = leased_runtime();
     let (slot, _commands) = mpsc::channel::<SlotCommand<()>>(1);
 
@@ -2638,7 +2690,7 @@ async fn a_recycle_request_is_answered_while_the_slot_channel_is_full() {
 
     assert!(handled.is_ok(), "the reducer waited on the busy slot");
     assert_eq!(
-        response.await.expect("the reducer answered"),
+        response.await.expect("the reducer responded"),
         HostDecision::Accepted
     );
     assert_eq!(
@@ -2655,7 +2707,7 @@ async fn a_recycle_request_for_a_stale_worker_or_request_is_refused_and_marks_no
 
     for (asked, request_id) in [(stale, 7), (identity, 8)] {
         assert_eq!(
-            recycle_answer(&mut runtime, asked, request_id).await,
+            recycle_response(&mut runtime, asked, request_id).await,
             HostDecision::Refused {
                 reason: HostRefusal::StaleIdentity
             }
@@ -2678,7 +2730,7 @@ async fn a_recycle_request_after_cancellation_starts_is_refused() {
         .expect("forced shutdown");
 
     assert_eq!(
-        recycle_answer(&mut runtime, identity, 7).await,
+        recycle_response(&mut runtime, identity, 7).await,
         HostDecision::Refused {
             reason: HostRefusal::ShuttingDown
         }
@@ -2699,7 +2751,7 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_who_asked() {
     runtime.facts = facts;
 
     assert_eq!(
-        recycle_answer(&mut runtime, identity, 7).await,
+        recycle_response(&mut runtime, identity, 7).await,
         HostDecision::Accepted
     );
 
@@ -2807,7 +2859,7 @@ async fn queued_work_holding_a_host_port_does_not_keep_the_control_channel_open(
     );
 }
 
-async fn shutdown_answer(
+async fn shutdown_response(
     runtime: &mut SupervisorRuntime<(), ()>,
     request: ShutdownRequest,
     scope: ShutdownScope,
@@ -2824,8 +2876,8 @@ async fn shutdown_answer(
 
     response
         .await
-        .expect("the reducer answered")
-        .expect("shutdown answer")
+        .expect("the reducer responded")
+        .expect("shutdown response")
 }
 
 /// A shutdown that begins after a drain read the phase as running still finds
@@ -2846,23 +2898,23 @@ async fn a_while_running_shutdown_does_not_change_one_that_has_begun() {
         .deadline(Duration::from_secs(2))
         .build()
         .expect("ordered deadlines");
-    let begun = shutdown_answer(&mut runtime, operator, ShutdownScope::Any).await;
+    let begun = shutdown_response(&mut runtime, operator, ShutdownScope::Any).await;
 
     assert_eq!(begun.phase, ShutdownPhase::Draining);
 
-    let answer = shutdown_answer(&mut runtime, php, ShutdownScope::WhileRunning).await;
+    let snapshot = shutdown_response(&mut runtime, php, ShutdownScope::WhileRunning).await;
 
-    assert_eq!(answer.phase, ShutdownPhase::Draining);
-    assert_eq!(answer.reason.as_deref(), Some("deploy"));
-    assert_eq!(answer.soft_deadline, Some(Duration::from_secs(300)));
-    assert_eq!(answer.hard_deadline, Some(Duration::from_secs(600)));
-    assert_eq!(answer.revision, begun.revision, "no transition ran");
+    assert_eq!(snapshot.phase, ShutdownPhase::Draining);
+    assert_eq!(snapshot.reason.as_deref(), Some("deploy"));
+    assert_eq!(snapshot.soft_deadline, Some(Duration::from_secs(300)));
+    assert_eq!(snapshot.hard_deadline, Some(Duration::from_secs(600)));
+    assert_eq!(snapshot.revision, begun.revision, "no transition ran");
 }
 
 #[tokio::test]
 async fn a_while_running_shutdown_reports_a_later_phase_without_changing_it() {
     let (mut runtime, _senders, _identity) = leased_runtime();
-    let forced = shutdown_answer(
+    let forced = shutdown_response(
         &mut runtime,
         ShutdownRequest::forced(Some("urgent".to_string())),
         ShutdownScope::Any,
@@ -2872,9 +2924,9 @@ async fn a_while_running_shutdown_reports_a_later_phase_without_changing_it() {
         .drain(Duration::from_secs(9))
         .build()
         .expect("ordered deadlines");
-    let answer = shutdown_answer(&mut runtime, graceful, ShutdownScope::WhileRunning).await;
+    let snapshot = shutdown_response(&mut runtime, graceful, ShutdownScope::WhileRunning).await;
 
-    assert_eq!(answer, forced);
+    assert_eq!(snapshot, forced);
 }
 
 #[tokio::test]
@@ -2886,9 +2938,9 @@ async fn a_while_running_shutdown_begins_a_shutdown_that_has_not() {
         .deadline(Duration::from_secs(2))
         .build()
         .expect("ordered deadlines");
-    let answer = shutdown_answer(&mut runtime, php, ShutdownScope::WhileRunning).await;
+    let snapshot = shutdown_response(&mut runtime, php, ShutdownScope::WhileRunning).await;
 
-    assert_eq!(answer.phase, ShutdownPhase::Draining);
-    assert_eq!(answer.reason.as_deref(), Some("php host drain"));
-    assert_eq!(answer.soft_deadline, Some(Duration::from_secs(1)));
+    assert_eq!(snapshot.phase, ShutdownPhase::Draining);
+    assert_eq!(snapshot.reason.as_deref(), Some("php host drain"));
+    assert_eq!(snapshot.soft_deadline, Some(Duration::from_secs(1)));
 }

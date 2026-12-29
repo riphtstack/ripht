@@ -80,15 +80,15 @@ impl fmt::Display for RequestId {
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum RequestRoute {
-    /// Answered directly from disk as a static file.
+    /// Served directly from disk as a static file.
     Static,
-    /// Answered by the built-in status endpoint configured via [`HostRouterConfig::with_status_path`](crate::HostRouterConfig::with_status_path).
+    /// Handled by the built-in status endpoint configured via [`HostRouterConfig::with_status_path`](crate::HostRouterConfig::with_status_path).
     Status,
     /// Executed the configured PHP front controller (`public/index.php`).
     FrontController,
     /// Executed a `.php` file directly under `public/`.
     ScriptFile,
-    /// Answered with a redirect (such as adding a trailing slash to a directory).
+    /// Returned a redirect (such as adding a trailing slash to a directory).
     Redirect,
     /// No static file or PHP route matched (`404`).
     NotFound,
@@ -141,9 +141,11 @@ impl fmt::Display for RequestRoute {
 pub enum RequestOutcome {
     /// Response finished sending and worker cleanup succeeded normally.
     Completed,
-    /// Rejected before running PHP (for example queue full `503`, body too large, or policy denial).
+    /// Refused by the server: queue full (`503`), body too large, policy denial, or PHP's
+    /// response replaced because the server holds no more streams (`503`).
     Rejected,
-    /// Internal host error before a more specific cause was recorded.
+    /// Internal host error before a more specific cause was recorded, or a file that could
+    /// not be sent to its end.
     ServerError,
     /// The HTTP client disconnected before the full response was delivered.
     ClientClosed,
@@ -226,7 +228,7 @@ pub struct RequestCompletion {
     /// Which route handled the request (static file, PHP front controller, status, etc.).
     pub route: RequestRoute,
     /// HTTP status code sent to the client, or `499` when the client disconnected
-    /// before its answer.
+    /// before its response.
     pub status_code: u16,
     /// Total end-to-end request duration observed by the host, in nanoseconds.
     pub duration_ns: u64,

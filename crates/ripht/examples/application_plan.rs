@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let env_vars = EnvVars::builder().values("example", [("APP_ENV", "demo")]);
 
-    // The empty byte string is an example fixture, not a PHP runtime artifact.
+    // The empty byte string is an example fixture, not a PHP build.
     // A host supplies a fingerprint derived from its selected runtime inputs.
     let runtime = RuntimeIdentity::new(
         "8.5",

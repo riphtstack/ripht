@@ -221,20 +221,6 @@ impl FactSubscriber {
         self.receiver.recv().await.map_err(map_receive_error)
     }
 
-    /// Waits synchronously for the next [`HostFact`] on a non-async thread.
-    ///
-    /// Panics if called from inside a Tokio async runtime; use [`Self::receive`]
-    /// from async tasks instead.
-    ///
-    /// # Errors
-    ///
-    /// - [`FactReceiveError::Lagged`] — older facts were overwritten.
-    /// - [`FactReceiveError::Closed`] — all publishers were dropped and all
-    ///   buffered facts have been drained.
-    pub fn blocking_receive(&mut self) -> Result<HostFact, FactReceiveError> {
-        self.receiver.blocking_recv().map_err(map_receive_error)
-    }
-
     /// Returns the next buffered [`HostFact`] without waiting.
     ///
     /// # Errors

@@ -62,8 +62,8 @@ rest of the pool keeps serving.
 | `gzip_static on;` | Precompressed `.br`, `.gz`, and `.zst` siblings via [`PrecompressedEncoding`] |
 | `pm = static`, `pm.max_children = 4` | [`PoolConfig::builder`] with [`WorkerCount::Fixed`] |
 | `pm.max_requests = 500` | [`PoolConfigBuilder::max_requests`] (default `500`) |
-| `request_terminate_timeout = 30s` | [`PoolConfigBuilder::request_timeout`] (default `30s`; answers `504` on timeout) |
-| `listen.backlog` | [`PoolConfigBuilder::queue`] (default `64`; answers `503` when full) |
+| `request_terminate_timeout = 30s` | [`PoolConfigBuilder::request_timeout`] (default `30s`; returns `504` on timeout) |
+| `listen.backlog` | [`PoolConfigBuilder::queue`] (default `64`; returns `503` when full) |
 | `systemctl reload php-fpm` | [`HostControl::roll_workers`] with [`RollRequest`] |
 | `pm.status_path` / slowlog | [`HostRouterConfig::with_status_path`], [`HostControl::snapshot`], [`HostFact`] |
 | TLS termination | [`Acceptor`] via [`ServerBuilder::acceptor`], or a reverse proxy with [`TrustedProxies`] |
@@ -268,7 +268,7 @@ pub use ripht_php_protocol::{
     WorkerIdentity, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
 };
 #[cfg(feature = "http")]
-pub use ripht_php_protocol::{TraceFunctionTypes, TraceTypeSet, TraceValueKind};
+pub use ripht_php_protocol::{MAX_BODY_BYTES, TraceFunctionTypes, TraceTypeSet, TraceValueKind};
 #[cfg(feature = "http")]
 pub use ripht_runtime_manifest::{
     ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions, ExtensionArtifact,

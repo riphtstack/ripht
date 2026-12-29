@@ -1,6 +1,7 @@
 //! Implementation of `ripht serve`.
 
 use std::error::Error;
+use std::fmt;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
@@ -22,7 +23,7 @@ use super::{
 };
 use crate::handoff::LeasedBuild;
 use crate::locations::{home_problem, served_store_path, settings_problem};
-use crate::problem::{CliProblemCode, Problem};
+use crate::problem::{CliProblemCode, Problem, Source};
 use crate::{LogFormat, ServeArgs, composer};
 
 #[derive(Debug)]
@@ -44,14 +45,15 @@ fn log_filter(log_level: Option<&str>) -> Result<EnvFilter, Box<Problem>> {
         (None, Err(std::env::VarError::NotPresent)) => Ok(EnvFilter::new("info")),
         (None, Err(error)) => Err(error.to_string()),
     };
-    filter.map_err(|error| Box::new(logging_problem().debug(error)))
+    filter.map_err(|error| Box::new(logging_problem(error)))
 }
 
-fn logging_problem() -> Problem {
+fn logging_problem(error: impl fmt::Display) -> Problem {
     Problem::reported(
         CliProblemCode::LoggingInvalid,
         "Check --log-level or RUST_LOG.",
     )
+    .external(Source::Ripht, error)
 }
 
 fn init_logging(log_format: LogFormat, filter: EnvFilter) -> Result<StderrLog, Box<dyn Error>> {
@@ -104,8 +106,7 @@ pub(crate) fn run(
         Ok(filter) => filter,
         Err(problem) => return Err(log_failed_start(&args, *problem)),
     };
-    let _log =
-        init_logging(args.log_format, filter).map_err(|error| logging_problem().debug(error))?;
+    let _log = init_logging(args.log_format, filter).map_err(logging_problem)?;
 
     match run_serve(args, config_file, extensions, build) {
         Ok(None) => Ok(ExitCode::SUCCESS),
@@ -157,7 +158,7 @@ fn run_serve(
         .map_err(|error| {
             Box::new(Problem::io(
                 CliProblemCode::ServeStartFailed,
-                "Ripht couldn't start the web server.",
+                "Ripht could not start the web server.",
                 &error,
             ))
         })?;
@@ -167,7 +168,7 @@ fn run_serve(
         .map_err(|error| {
             Box::new(Problem::io(
                 CliProblemCode::ServeStartFailed,
-                "Ripht couldn't listen for shutdown signals.",
+                "Ripht could not listen for shutdown signals.",
                 &error,
             ))
         })?;
@@ -241,7 +242,7 @@ fn run_serve(
         host_pool_config(workers).map_err(|error| {
             Problem::with_debug(
                 CliProblemCode::ServeWorkersInvalid,
-                "Ripht couldn't configure the requested PHP workers.",
+                "Ripht could not configure the requested PHP workers.",
                 error.as_ref(),
             )
         })?,
@@ -334,7 +335,7 @@ fn run_serve(
             let stop_error = |error: ServeError| {
                 Problem::with_debug(
                     CliProblemCode::ServeStopFailed,
-                    "Ripht couldn't stop the web server.",
+                    "Ripht could not stop the web server.",
                     &error,
                 )
             };
@@ -426,7 +427,7 @@ fn roll_workers_in_background(control: &HostControl) {
                 target: "ripht::server",
                 event = "server.roll_failed",
                 error = %error,
-                "ripht couldn't replace its workers: {error}"
+                "ripht could not replace its workers: {error}"
             ),
         }
     });

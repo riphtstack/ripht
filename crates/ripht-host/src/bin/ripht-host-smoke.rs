@@ -1,4 +1,4 @@
-//! A scripted worker for host tests. It answers the executed worker's
+//! A scripted worker for host tests. It responds to the executed worker's
 //! handshake on its own stdin and stdout, so pools that run it use
 //! `ProcessModel::Exec`.
 
@@ -78,10 +78,10 @@ impl FrameBytes for SmokePayload {
 /// The worker side of a native function that calls a host handler: one call,
 /// the reply read before anything else, and a response that lists its bytes.
 ///
-/// - `echo` calls `echo` with the bytes `0..=255` and answers with the result.
+/// - `echo` calls `echo` with the bytes `0..=255` and responds with the result.
 /// - `split` calls `after-split` and writes the first half of its next frame
 ///   before reading the reply, so the host's read of that frame is in flight
-///   when the handler answers; the rest follows the reply.
+///   when the handler responds; the rest follows the reply.
 /// - `until-closed` streams a first event, calls `hold`, and waits for the
 ///   host's `client_closed` control instead of a reply, as a native whose
 ///   client left does; then it finishes the response.
@@ -354,6 +354,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(42);
     }
 
+    if mode == "exit-replacement" && spawn_count > 1 {
+        std::process::exit(3);
+    }
+
     if mode == "finish-once" && spawn_count == 1 {
         return Ok(());
     }
@@ -473,7 +477,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         // The worker side of a native function that asks the host something: one
-        // request per step, each answered by a reply the worker waits for. The
+        // request per step, each receiving a reply the worker waits for. The
         // decisions come back as the response body, in the order they were asked.
         if mode == "host-call"
             && let Some(script) = path.strip_prefix("/host-call/")
@@ -894,17 +898,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        if matches!(
-            path,
-            "/sse-barrier" | "/sse-disconnect" | "/sse-backpressure"
-        ) {
+        // `/held-disconnect/<channel>` grants a hold, and streams like
+        // `/sse-disconnect` until its client leaves.
+        let disconnect_channel = path.strip_prefix("/held-disconnect/");
+        let until_disconnect = path == "/sse-disconnect" || disconnect_channel.is_some();
+
+        if until_disconnect || matches!(path, "/sse-barrier" | "/sse-backpressure") {
+            let mut headers = vec![("content-type".to_string(), b"text/event-stream".to_vec())];
+
+            if let Some(channel) = disconnect_channel {
+                headers.push(("ripht-stream".to_string(), channel.into()));
+            }
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::Head {
                     request_id,
                     identity,
                     status: 200,
-                    headers: vec![("content-type".to_string(), b"text/event-stream".to_vec())],
+                    headers,
                 },
             )?;
             write_frame(
@@ -924,7 +935,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             marker_event(marker.as_ref(), "sse_first")?;
 
-            if path == "/sse-disconnect" {
+            if until_disconnect {
                 let control = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
                     .ok_or("missing client-close control")?;
                 let WorkerInputFrame::Control {
@@ -972,7 +983,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )?;
             let mut report = WorkerExecutionReport::success(200);
-            if path == "/sse-disconnect" {
+            if until_disconnect {
                 report.aborted = true;
                 report.client_closed = true;
                 report.abort_reason = Some(WorkerAbortReason::ClientClosed);

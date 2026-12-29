@@ -44,7 +44,7 @@ Patterns select PHP's built-in functions as well as yours, which is how `PDO::qu
 
 Each node has the function's `name`, its `depth` in the tree, and `elapsed_ns`, the wall time including the calls under it. Each resume of a generator counts as one entry, and closures PHP gives the same name share one entry.
 
-PHP has to start with the tracer in place, so trace before anything else runs PHP in the process. An engine started without it answers `Error::Trace(TraceError::NotRegistered)`.
+PHP has to start with the tracer in place, so trace before anything else runs PHP in the process. An engine started without it returns `Error::Trace(TraceError::NotRegistered)`.
 
 ## Trace a served app
 
@@ -228,7 +228,9 @@ For `ripht serve`, `--trace` replaces any resolved `[serve.trace] include` list,
 
 `ripht serve` logs one `ripht::access` event (`event="request.completed"`) per finished request on stderr at `INFO`, with the query string removed from `path`. Requests that finish while the server stops are logged too. A client that disconnects before receiving a response is logged with status 499 and outcome `client_closed`. A request ended by the server (when shutdown grace time expires or because the client stopped reading) has outcome `canceled` and the status that was sent, or `503` if headers were not sent yet. When a PHP response can't be sent, the warning `response.refused` names the request with `request_id`. With `--trace` or `[serve.trace]`, it emits one `ripht::trace` event (`event="request.traced"`) immediately before with the same `request_id`, indenting nested calls two spaces per level and showing up to 200 calls.
 
-`--log-format auto` (the default) uses compact output on a terminal and JSON otherwise. Pass `--log-level info,ripht::access=off` to hide per-request lines. When whatever reads stderr falls behind, up to 4 MiB of lines wait. Lines beyond that are dropped, and a `server.log_lines_lost` warning says how many.
+Each PHP error and `error_log()` line is a `ripht::php` event (`event="php.message"`) before its request's line, with the same `request_id`. Errors are logged at `ERROR`, warnings at `WARN`, and notices, deprecations and `error_log()` lines at `INFO`. The text is PHP's own and can quote request data; control characters other than line breaks and tabs are replaced. One request logs its first 500 and last 500 messages, up to 16 KiB of each, and `php.messages_left_out` says how many are missing. Messages of a request whose worker crashes, is killed or reaches the request timeout are lost; set `error_log` to a file to keep them.
+
+`--log-format auto` (the default) uses compact output on a terminal and JSON otherwise. PHP's own startup warnings, such as one about an extension it can't load, are plain text lines between the JSON ones. Pass `--log-level info,ripht::access=off` to hide per-request lines, and `ripht::php=off` to hide PHP's messages. When whatever reads stderr falls behind, up to 4 MiB of lines wait. Lines beyond that are dropped, and a `server.log_lines_lost` warning says how many.
 
 Compact output from `crates/ripht/examples/php/trace` with `--trace 'PDO*'`:
 

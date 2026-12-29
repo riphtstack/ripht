@@ -57,7 +57,7 @@ fn status_path_must_be_one_absolute_origin_path() {
 }
 
 #[test]
-fn each_byte_budget_defaults_to_four_times_its_limit() {
+fn each_byte_budget_is_four_times_its_limit_or_at_least_that() {
     let bytes = |count| NonZeroUsize::new(count).expect("byte count");
     let config = HostRouterConfig::new(bytes(1))
         .request_body_limit(bytes(8))
@@ -71,12 +71,11 @@ fn each_byte_budget_defaults_to_four_times_its_limit() {
     assert_eq!(config.request_body_limits().budget.limit, 9);
     assert_eq!(config.response_budget().limit, 12);
 
-    let config = config.request_body_budget(bytes(1));
-    assert_eq!(
-        config.request_body_limits().budget.limit,
-        8,
-        "one body of the size limit always fits"
-    );
+    let config = config
+        .request_body_budget(bytes(1))
+        .response_buffer_budget(bytes(1));
+    assert_eq!(config.request_body_limits().budget.limit, 8);
+    assert_eq!(config.response_budget().limit, 4);
 }
 
 /// An upload read against `limits`, and the sender of its chunks.
@@ -352,7 +351,7 @@ fn a_grant_is_lifted_out_of_the_head_and_held_only_where_it_can_be() {
     assert!(!html.headers.contains_key(RIPHT_STREAM));
 }
 
-/// Plain SSE appended to encoded bytes can't be decoded.
+/// Plain SSE appended to encoded bytes cannot be decoded.
 #[test]
 fn only_an_unencoded_or_identity_response_holds() {
     let grant = ("ripht-stream", "orders");
@@ -662,6 +661,49 @@ async fn matching_modified_since_returns_not_modified() {
 }
 
 #[tokio::test]
+async fn a_file_dated_before_1970_is_sent_whole_whatever_the_condition() {
+    const EPOCH: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
+
+    let fixture = Fixture::new();
+    let plan = fixture.plan("");
+    fs::File::options()
+        .write(true)
+        .open(fixture._temp.path().join("public/assets/app.css"))
+        .and_then(|file| file.set_modified(UNIX_EPOCH - Duration::from_secs(1)))
+        .expect("modification time");
+
+    for condition in [
+        headers(&[]),
+        headers(&[(IF_MODIFIED_SINCE, EPOCH)]),
+        headers(&[(IF_UNMODIFIED_SINCE, EPOCH)]),
+        headers(&[(IF_NONE_MATCH, "W/\"6-0-0\"")]),
+        headers(&[(RANGE, "bytes=0-1"), (IF_RANGE, EPOCH)]),
+    ] {
+        let response = static_response(plan.clone(), &Method::GET, &condition)
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK, "{condition:?}");
+        assert!(!response.headers().contains_key(LAST_MODIFIED));
+        assert!(!response.headers().contains_key(ETAG));
+        assert_eq!(body(response).await.as_ref(), b"body{}");
+    }
+}
+
+/// macOS and most Linux file systems store no year after 9999.
+#[test]
+fn an_http_date_ends_with_the_year_9999() {
+    let last = Duration::from_secs(253_402_300_799);
+
+    assert_eq!(
+        httpdate::fmt_http_date(UNIX_EPOCH + last),
+        "Fri, 31 Dec 9999 23:59:59 GMT"
+    );
+    assert_eq!(since_1970(UNIX_EPOCH + last), Some(last));
+    assert_eq!(since_1970(UNIX_EPOCH + last + Duration::from_secs(1)), None);
+}
+
+#[tokio::test]
 async fn malformed_conditional_dates_are_ignored() {
     let fixture = Fixture::new();
     let response = static_response(
@@ -939,8 +981,8 @@ async fn a_path_through_many_links_sends_the_file_that_was_checked() {
 
     let fixture = Fixture::new();
     let public = fixture._temp.path().join("public");
-    for folder in [".git/objects", ".git/pages", "pages", "real"] {
-        fs::create_dir_all(public.join(folder)).expect("folder");
+    for directory in [".git/objects", ".git/pages", "pages", "real"] {
+        fs::create_dir_all(public.join(directory)).expect("directory");
     }
     fs::write(public.join("pages/index.html"), "public").expect("public page");
     fs::write(public.join(".git/pages/index.html"), "hidden").expect("hidden page");
@@ -952,7 +994,7 @@ async fn a_path_through_many_links_sends_the_file_that_was_checked() {
         ("real/again", "../self/real"),
         ("real/wd", "../.git/pages"),
     ] {
-        symlink(target, public.join(link)).expect("folder link");
+        symlink(target, public.join(link)).expect("directory link");
     }
 
     for links in 0..=45 {
@@ -988,7 +1030,7 @@ async fn a_link_put_in_place_after_the_check_is_not_followed() {
             let fixture = Fixture::with_symlink_policy(policy);
             let plan = fixture.plan("");
             let public = fixture._temp.path().join("public");
-            fs::create_dir(public.join(".git")).expect("hidden folder");
+            fs::create_dir(public.join(".git")).expect("hidden directory");
             fs::write(public.join(".git/app.css"), "secret").expect("hidden file");
             fs::write(public.join(".env"), "secret").expect("hidden file");
             fs::write(public.join("assets/.env"), "secret").expect("hidden file");
@@ -998,7 +1040,7 @@ async fn a_link_put_in_place_after_the_check_is_not_followed() {
 
             let error = static_response(plan, &Method::GET, &HeaderMap::new())
                 .await
-                .expect_err("a link isn't followed");
+                .expect_err("a link is not followed");
 
             assert_eq!(
                 static_error_response(error).status(),

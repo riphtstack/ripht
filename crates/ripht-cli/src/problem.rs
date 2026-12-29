@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use clap::CommandFactory;
-use clap::error::{ContextKind, ErrorKind};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use serde::Serialize;
 
 use ripht::PhpBuildError;
@@ -24,7 +24,8 @@ use ripht::advanced::build::{
     BuildPublicationStoreError, BuildStoreError, LINK_PLAN_SCHEMA_VERSION,
 };
 use ripht::advanced::execution::php_path;
-use ripht::config::{ConfigError, ConfigKey, ConfigSource};
+use ripht::config::{ConfigError, ConfigKey, ConfigSource, ValueError};
+use ripht_runtime_manifest::{NAMES_FILE, SELECTION_FILE};
 
 use crate::Cli;
 
@@ -41,7 +42,7 @@ const LIBRARY_CODES: &[&[&str]] = &[
 fn catalog_message(code: &str) -> Option<&'static str> {
     Some(match code {
         "config_directory_unavailable" => "Ripht could not open the working directory.",
-        "config_file_unreadable" => "Ripht couldn't read the project settings.",
+        "config_file_unreadable" => "Ripht could not read the project settings.",
         "config_toml_invalid" => "The project settings contain invalid TOML.",
         "config_key_unknown" => "The project settings contain an unknown setting.",
         "config_section_invalid" => "A section of the project settings has the wrong format.",
@@ -67,13 +68,13 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         }
         "build_from_older_ripht" => "This PHP build was made by an older Ripht.",
         "build_from_newer_ripht" => "This PHP build was made by a newer Ripht.",
-        "build_artifact_invalid" => "The PHP build contains a file Ripht can't use.",
-        "build_lease_failed" => "Ripht couldn't keep the PHP build open.",
+        "build_artifact_invalid" => "The PHP build contains a file Ripht cannot use.",
+        "build_lease_failed" => "Ripht could not keep the PHP build open.",
         "build_changed" => "The PHP build changed while Ripht was opening it.",
         "build_target_mismatch" => {
             "This PHP build is for a different operating system or processor."
         }
-        "build_host_unsupported" | "store_unsupported" => "Ripht can't use this PHP build here.",
+        "build_host_unsupported" | "store_unsupported" => "Ripht cannot use this PHP build here.",
         "build_php_unsupported" => "This PHP build uses an unsupported PHP configuration.",
         "build_worker_failed" | "worker_invalid" => {
             "The executable for this PHP build could not start."
@@ -84,16 +85,16 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "build_name_version_mismatch" => "The build name and the PHP version must agree.",
         "build_not_found" => "The requested PHP build is missing.",
         "current_unusable" => "No PHP build is ready to use.",
-        "build_invalid" => "Ripht couldn't validate the PHP build.",
+        "build_invalid" => "Ripht could not validate the PHP build.",
         "build_not_ready" => "This PHP build is still being prepared or is incomplete.",
         "selector_ambiguous" => "More than one PHP build matches that value.",
         "selector_invalid" => "Enter a PHP version or a valid build name.",
         "store_busy" => {
             "Another Ripht command is changing your PHP builds. Try again when it finishes."
         }
-        "store_failed" => "Ripht couldn't read or save your PHP builds.",
+        "store_failed" => "Ripht could not read or save your PHP builds.",
         "recipe_invalid" => "The PHP build settings are invalid.",
-        "build_failed" => "Ripht couldn't finish building PHP.",
+        "build_failed" => "Ripht could not finish building PHP.",
         _ => return None,
     })
 }
@@ -539,10 +540,6 @@ impl Problem {
             ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
                 ("invalid value", Some(ContextKind::InvalidArg))
             }
-            ErrorKind::ArgumentConflict => (
-                "arguments cannot be used together",
-                Some(ContextKind::InvalidArg),
-            ),
             ErrorKind::TooManyValues | ErrorKind::TooFewValues | ErrorKind::WrongNumberOfValues => {
                 (
                     "incorrect number of values for",
@@ -554,31 +551,32 @@ impl Problem {
         let context_text = |kind| error.get(kind).map(|value| value.to_string());
         let mut why = context
             .and_then(context_text)
-            .map(|arg| format!("'{}'", arg.escape_default()))
+            .map(|arg| format!("'{}'", printable(&arg)))
             .unwrap_or_default();
 
         if let Some(invalid) = context_text(ContextKind::InvalidValue) {
-            why = format!("'{}' for {why}", invalid.escape_default());
+            why = format!("'{}' for {why}", printable(&invalid));
             if let Some(valid) =
                 context_text(ContextKind::ValidValue).filter(|values| !values.is_empty())
             {
-                why.push_str(&format!(" (expected one of: {})", valid.escape_default()));
+                why.push_str(&format!(" (expected one of: {})", printable(&valid)));
             } else if let Some(reason) = error.source() {
-                why.push_str(&format!(" ({})", reason.to_string().escape_default()));
+                why.push_str(&format!(" ({})", printable(&reason.to_string())));
             }
         }
         if let Some(suggestion) = context_text(ContextKind::SuggestedSubcommand)
             .or_else(|| context_text(ContextKind::SuggestedArg))
             .filter(|suggestion| !suggestion.is_empty())
         {
-            why.push_str(&format!(
-                ". Did you mean '{}'?",
-                suggestion.escape_default()
-            ));
+            why.push_str(&format!(". Did you mean '{}'?", printable(&suggestion)));
         }
 
         let mut problem = Self::reported(CliProblemCode::UsageInvalid, what);
         problem.why = (!why.is_empty()).then_some(why);
+        if let Some(what) = too_large(error).or_else(|| conflict(error)) {
+            problem.what = what.into();
+            problem.why = None;
+        }
         problem.next = Some(NextCommand::help(arguments));
         problem.debug_detail = Some(error.render().to_string());
         problem
@@ -597,7 +595,7 @@ impl Problem {
     pub(crate) fn startup(error: &(dyn Error + 'static)) -> Self {
         let mut problem = Self::reported(
             CliProblemCode::PhpStartupFailed,
-            "Ripht couldn't start PHP.",
+            "Ripht could not start PHP.",
         );
         if let Some(error) = error.downcast_ref::<io::Error>() {
             problem.source = Source::Os;
@@ -627,7 +625,7 @@ impl Problem {
                 PhpBuildError::Io { path, source } => {
                     problem = Self::io(
                         ProblemCode::Library(code),
-                        format!("Ripht couldn't read '{}'.", php_path(path).display()),
+                        format!("Ripht could not read '{}'.", php_path(path).display()),
                         source,
                     );
                 }
@@ -760,10 +758,16 @@ impl Problem {
                 reason,
             }) => Self::reported(
                 ProblemCode::Library(code),
-                "Ripht can't finish an interrupted change to your PHP builds.",
+                "Ripht cannot finish an interrupted change to your PHP builds.",
             )
             .external(Source::Ripht, reason)
             .next(["rm", "-r", &php_path(path).to_string_lossy()]),
+            BuildStoreError::Storage(BuildPublicationStoreError::Io { path, source, .. })
+                if source.kind() == io::ErrorKind::InvalidData
+                    && (path.ends_with(NAMES_FILE) || path.ends_with(SELECTION_FILE)) =>
+            {
+                return Self::reported(ProblemCode::Library(code), damaged_record(path, source));
+            }
             BuildStoreError::Storage(BuildPublicationStoreError::Io { path, source, .. }) => {
                 Self::io(
                     ProblemCode::Library(code),
@@ -795,7 +799,7 @@ impl Problem {
         assert!(!strict, "unreported CLI error: {error}");
         let mut problem = Self::reported(
             CliProblemCode::InternalUnexplained,
-            "Ripht couldn't finish the command.",
+            "Ripht could not finish the command.",
         );
         problem.debug_detail = Some(error.to_string());
         problem
@@ -875,6 +879,63 @@ impl Problem {
     }
 }
 
+/// `text` with an escape for every character that a terminal acts on instead of
+/// showing it: control characters and marks that change the text's direction.
+pub(crate) fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+
+    for character in text.chars() {
+        let turns_text = matches!(
+            character,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if turns_text || character.is_control() {
+            shown.extend(character.escape_default());
+        } else {
+            shown.push(character);
+        }
+    }
+    shown
+}
+
+/// Says that the record of PHP builds at `path` is damaged, and how to go on.
+pub(crate) fn damaged_record(path: &Path, reason: &impl fmt::Display) -> String {
+    let (record, way_out) = if path.ends_with(SELECTION_FILE) {
+        (
+            "The record of your default PHP build",
+            "Delete the file and choose your default again with `ripht use <version> --global`.",
+        )
+    } else if cfg!(windows) {
+        (
+            "The list of your PHP builds",
+            "Correct the file, or delete it and install your builds again with `ripht use`.",
+        )
+    } else {
+        (
+            "The list of your PHP builds",
+            "Correct the file, or delete it and install your builds again with `ripht use` or `ripht add`.",
+        )
+    };
+
+    format!(
+        "{record} in '{}' is damaged: {}. {way_out}",
+        php_path(path).display(),
+        toml_reason(reason)
+    )
+}
+
+/// A TOML parser's error in one line, without the text it quotes from the file.
+pub(crate) fn toml_reason(error: &impl fmt::Display) -> String {
+    let error = error.to_string();
+    let mut lines = error.lines().filter(|line| !line.is_empty());
+    let place = lines.next().unwrap_or_default();
+
+    match lines.next_back() {
+        Some(reason) => format!("{place}: {reason}"),
+        None => place.to_owned(),
+    }
+}
+
 /// `command` as a shell reads it.
 pub(crate) fn shell_text(command: &[String]) -> String {
     command
@@ -903,6 +964,41 @@ impl fmt::Display for Problem {
 
 impl Error for Problem {}
 
+/// What is wrong with a flag's value that is over the flag's maximum.
+fn too_large(error: &clap::Error) -> Option<String> {
+    let maximum @ ValueError::TooLarge(_) = error.source()?.downcast_ref()? else {
+        return None;
+    };
+    let argument = error.get(ContextKind::InvalidArg)?.to_string();
+    let flag = argument.split(' ').next()?;
+    let value = error.get(ContextKind::InvalidValue)?.to_string();
+
+    Some(format!(
+        "`{flag}` must be {maximum}, not '{}'.",
+        printable(&value)
+    ))
+}
+
+/// Which flag was given more than once, or cannot be used with which others.
+fn conflict(error: &clap::Error) -> Option<String> {
+    if error.kind() != ErrorKind::ArgumentConflict {
+        return None;
+    }
+    let flag = |argument: &str| format!("`{}`", argument.split(' ').next().unwrap_or_default());
+    let given = flag(&error.get(ContextKind::InvalidArg)?.to_string());
+    let others = match error.get(ContextKind::PriorArg)? {
+        ContextValue::String(other) => vec![flag(other)],
+        ContextValue::Strings(others) => others.iter().map(|other| flag(other)).collect(),
+        _ => return None,
+    };
+
+    Some(if others == [given.as_str()] {
+        format!("{given} was given more than once.")
+    } else {
+        format!("{given} cannot be used with {}.", others.join(" or "))
+    })
+}
+
 fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
     if let ConfigError::ReadFile {
         file,
@@ -930,7 +1026,7 @@ fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
         return problem;
     }
     if let ConfigError::ReadFile { file, reason } = error {
-        problem.what = format!("Ripht couldn't read '{}'.", php_path(file).display()).into();
+        problem.what = format!("Ripht could not read '{}'.", php_path(file).display()).into();
         problem.source = Source::Os;
         problem.detail = Some(reason.to_string());
         return problem;
@@ -1072,6 +1168,60 @@ mod tests {
         }
     }
 
+    fn usage_message(arguments: &[&str]) -> String {
+        let error = Cli::try_parse_from(arguments).unwrap_err();
+        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+
+        Problem::usage(&error, &arguments).message().into_owned()
+    }
+
+    #[test]
+    fn a_usage_error_shows_what_was_typed_without_control_characters() {
+        for (typed, shown) in [
+            (r"App\Foo", r"App\Foo"),
+            ("Café 'é' \"日本\"", "Café 'é' \"日本\""),
+            (
+                "a\n\u{1b}[31m\u{202e}b\u{2066}",
+                r"a\n\u{1b}[31m\u{202e}b\u{2066}",
+            ),
+        ] {
+            assert_eq!(
+                usage_message(&["ripht", "serve", "--child-entry", typed]),
+                format!(
+                    r"invalid value '{shown}' for '--child-entry <CLASS::METHOD>' (invalid --child-entry `{shown}`: expected Class::method or Namespace\Class::method)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_flag_and_flags_that_exclude_each_other_are_named() {
+        for (arguments, message) in [
+            (
+                &["ripht", "serve", "--workers", "2", "--workers", "3"][..],
+                "`--workers` was given more than once.",
+            ),
+            (
+                &["ripht", "builds", "--json", "--json"],
+                "`--json` was given more than once.",
+            ),
+            (
+                &["ripht", "--config", "a", "--config", "b", "builds"],
+                "`--config` was given more than once.",
+            ),
+            (
+                &["ripht", "doctor", "--cargo", "--public", "web"],
+                "`--cargo` cannot be used with `--public`.",
+            ),
+            (
+                &["ripht", "doctor", "--cargo", "--dev", "--build-store", "b"],
+                "`--cargo` cannot be used with `--dev` or `--build-store`.",
+            ),
+        ] {
+            assert_eq!(usage_message(arguments), message);
+        }
+    }
+
     #[test]
     fn a_missing_build_names_a_command_this_platform_runs() {
         let command = ["ripht", "use", "8.5"];
@@ -1107,7 +1257,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "error: Ripht can't finish an interrupted change to your PHP builds.\n  \
+            "error: Ripht cannot finish an interrupted change to your PHP builds.\n  \
              unsupported publication intent schema\n  \
              next: rm -r /store/transactions/.txn-1-1\n"
         );
@@ -1185,7 +1335,7 @@ mod tests {
         problem.write_to(&mut output, false).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&output),
-            format!("error: Ripht couldn't finish the command.\n  {SHOW_CAUSE}\n")
+            format!("error: Ripht could not finish the command.\n  {SHOW_CAUSE}\n")
         );
 
         output.clear();

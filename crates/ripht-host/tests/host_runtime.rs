@@ -1315,7 +1315,7 @@ impl Releases {
     }
 }
 
-/// The script the runtime answers `/` with.
+/// The script the runtime responds to `/` with.
 #[cfg(unix)]
 fn served_entry(runtime: &HostRuntime<TestInit, TestRequest>) -> PathBuf {
     match runtime.resolve(&ripht_host::ServeRequest::get("/")) {
@@ -1568,6 +1568,57 @@ async fn a_failed_replacement_ends_the_roll_and_the_other_workers_keep_serving()
     }
 }
 
+#[tokio::test]
+async fn a_roll_whose_new_workers_exit_before_a_request_fails_like_one_that_cannot_start_them() {
+    let temp = TempDir::new().expect("tempdir");
+    let markers = [0, 1, 2].map(|slot| temp.path().join(format!("slot-{slot}")));
+    let runtime = HostRuntime::start(
+        config(3, 4, 100, LIMIT),
+        markers
+            .iter()
+            .map(|marker| smoke_worker("exit-replacement", marker))
+            .collect(),
+        init("failed roll"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    let before = workers(&runtime);
+
+    let control = runtime.control();
+    let rolled = tokio::time::timeout(LIMIT, control.roll_workers(RollRequest::default()))
+        .await
+        .expect("the roll ends");
+
+    let Err(
+        error @ RollError::ReplacementFailed {
+            slot: Some(0 | 1), ..
+        },
+    ) = rolled
+    else {
+        panic!("{rolled:?}");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("exited before its first request"),
+        "{error}"
+    );
+    assert_eq!(
+        workers(&runtime)[2],
+        before[2],
+        "the roll stopped every worker"
+    );
+    runtime
+        .dispatch("/after-failed-roll".to_string(), TextAdapter::new())
+        .await
+        .expect("a request after the failed roll");
+    stop(&runtime).await;
+    for marker in &markers {
+        assert_all_reaped(marker);
+    }
+}
+
 fn drain() -> ShutdownRequest {
     ShutdownRequest::graceful()
         .drain(LIMIT)
@@ -1592,8 +1643,8 @@ async fn a_drain_answers_the_requests_queued_behind_its_only_worker() {
     release(&marker);
 
     for request in [held].into_iter().chain(queued) {
-        let answer = request.await.expect("request task");
-        assert!(answer.is_ok(), "{answer:?}");
+        let response = request.await.expect("request task");
+        assert!(response.is_ok(), "{response:?}");
     }
     stop(&runtime).await;
     assert_all_reaped(&marker);
@@ -1861,8 +1912,8 @@ async fn a_drain_replaces_a_crashed_worker_while_requests_are_queued() {
 
     assert!(held.await.expect("request task").is_ok());
     assert!(crash.await.expect("request task").is_err());
-    let answer = queued.await.expect("request task");
-    assert!(answer.is_ok(), "{answer:?}");
+    let response = queued.await.expect("request task");
+    assert!(response.is_ok(), "{response:?}");
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }

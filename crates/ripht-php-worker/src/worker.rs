@@ -130,8 +130,8 @@ impl WorkerEngine {
 
 /// Errors that terminate a [`PhpWorker`] process.
 ///
-/// Malformed HTTP requests do not produce a `WorkerError`: the worker answers
-/// them with an HTTP `400` or `500` response and keeps serving.
+/// Malformed HTTP requests do not produce a `WorkerError`: the worker responds
+/// to them with an HTTP `400` or `500` response and keeps serving.
 ///
 /// Its text holds the underlying error, so
 /// [`source`](std::error::Error::source) returns only what the text of an
@@ -187,7 +187,7 @@ pub enum WorkerError {
     ///
     /// The hook resets state the next request must not see, so a hook that did
     /// not finish leaves that state unknown. The worker stops rather than run
-    /// another request on it; the host answers the request that was in flight
+    /// another request on it; the host responds to the request that was in flight
     /// as a worker failure and starts a replacement.
     AfterRequestPanic(String),
     /// Opening the consumer's execution scope failed before PHP entered.
@@ -346,8 +346,9 @@ where
     /// Sets the maximum byte size buffered for an ordinary (non-streaming)
     /// response body before it is sent to the host.
     ///
-    /// Match this to the host's HTTP response limit. If a worker buffers more
-    /// than the host accepts, the host rejects the response as a worker fault.
+    /// Match this to the host's HTTP response limit, which is at most
+    /// [`MAX_BODY_BYTES`](ripht_php_protocol::MAX_BODY_BYTES). If a worker buffers
+    /// more than the host accepts, the host rejects the response as a worker fault.
     #[must_use]
     pub fn response_buffer_limit(mut self, bytes: usize) -> Self {
         self.requests.buffer_limit = bytes;
@@ -421,7 +422,7 @@ where
     ///
     /// Returns [`WorkerError`] on signal-handler setup, descriptor separation,
     /// handshake, bootstrap, protocol, hook, or PHP engine failures. Individual
-    /// malformed HTTP requests are answered with a `400` or `500` response
+    /// malformed HTTP requests return a `400` or `500` response
     /// instead of returning an error.
     pub fn serve(self) -> Result<(), WorkerError> {
         #[cfg(unix)]
@@ -435,7 +436,7 @@ where
                 Some(forked) => {
                     // This worker inherited the handler, which still names the
                     // template.
-                    DEFERRING_PROCESS.store(std::process::id(), Ordering::Relaxed);
+                    DEFERRED_SHUTDOWN_PID.store(std::process::id(), Ordering::Relaxed);
                     self.requests.run(
                         forked.requests,
                         Arc::new(Mutex::new(forked.responses)),
@@ -529,8 +530,8 @@ impl RequestLoop {
             // pattern, one pattern too many, or a worker whose bootstrap never
             // registered the tracer — the last of which cannot be repaired in
             // this process and would therefore refuse every selection forever.
-            // Ending the worker over any of them answers its whole queue
-            // `WorkerUnavailable`, and the host resends the same selection to
+            // Ending the worker over any of them responds to its whole queue
+            // with `WorkerUnavailable`, and the host resends the same selection to
             // the replacement, so the second worker dies the same way. The
             // rejected selection is cleared and tracing is disarmed. This
             // matches the SAPI's all-or-nothing pattern contract without
@@ -597,7 +598,7 @@ impl RequestLoop {
                     let status = mapping_status(error.classification());
                     let _ = writeln!(
                         io::stderr(),
-                        "ripht worker: request {request_id} answered {status}: {error}"
+                        "ripht worker: request {request_id} returned {status}: {error}"
                     );
 
                     let mut sink = sink;
@@ -1021,15 +1022,15 @@ pub fn defer_shutdown_to(host: u32) -> io::Result<()> {
 /// The process that leaves shutdown signals to the host. It mirrors the process's
 /// one set of signal handlers, which take no argument; a fork inherits both.
 #[cfg(unix)]
-static DEFERRING_PROCESS: AtomicU32 = AtomicU32::new(0);
+static DEFERRED_SHUTDOWN_PID: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(unix)]
 fn handle_shutdown_signals() -> io::Result<()> {
-    /// Leaves the signal to the host, in [`DEFERRING_PROCESS`] and in a process it
+    /// Leaves the signal to the host, in [`DEFERRED_SHUTDOWN_PID`] and in a process it
     /// forked, for as long as it runs. The host does not know any other fork, such
     /// as a fork of a fork, so the signal ends that one.
     extern "C" fn defer(signal: libc::c_int) {
-        let deferring = DEFERRING_PROCESS.load(Ordering::Relaxed);
+        let deferring = DEFERRED_SHUTDOWN_PID.load(Ordering::Relaxed);
 
         if std::process::id() != deferring && std::os::unix::process::parent_id() != deferring {
             // SAFETY: both calls are async-signal-safe. The signal is blocked while
@@ -1041,7 +1042,7 @@ fn handle_shutdown_signals() -> io::Result<()> {
         }
     }
 
-    DEFERRING_PROCESS.store(std::process::id(), Ordering::Relaxed);
+    DEFERRED_SHUTDOWN_PID.store(std::process::id(), Ordering::Relaxed);
 
     // Under `nohup` every program ignores SIGHUP, those PHP starts too.
     let inherited = ripht_php_sapi::signal_action(libc::SIGHUP)?;
@@ -1538,7 +1539,7 @@ mod tests {
         assert_eq!(mapping_status(RequestMapErrorClass::Server), 500);
     }
 
-    /// A response answered without PHP says so, without claiming an abort.
+    /// A response returned without PHP says so, without claiming an abort.
     ///
     /// `aborted` would tell a host the client received a partial response. The
     /// client received all of it; PHP simply never produced it.

@@ -541,7 +541,7 @@ impl ChildBoot {
 
     /// Sets how many children one process may run at once (1–256, default: `8`).
     ///
-    /// Past the limit `ripht_process_run` answers `child_capacity`. A child that
+    /// Past the limit `ripht_process_run` returns `child_capacity`. A child that
     /// ended no longer counts, even before PHP calls `ripht_process_reap`. It may
     /// still run for a moment after its reply ended, so PHP that starts the next child
     /// at the limit calls `ripht_process_reap` first.

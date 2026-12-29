@@ -587,7 +587,6 @@ fn a_script_from_a_pipe_matches_stock_php() {
                 None,
                 Some(directory.path()),
             ),
-            run(&["."], None),
         ]
         .map(|output| {
             let text = [output.stdout, output.stderr].map(|text| without_pipe_numbers(&text));
@@ -601,6 +600,40 @@ fn a_script_from_a_pipe_matches_stock_php() {
     let stock = run(&stock_php(), &[]);
     assert_eq!(stock[0].0, Some(7));
     assert_eq!(run(&ripht(), &["run"]), stock);
+}
+
+/// Linux opens no socket by its path, `/dev/stdin` included.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_script_from_a_socket_runs() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let (mut writer, input) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    writer.write_all(b"<?php echo 'ran';").expect("script");
+    drop(writer);
+
+    let output = output_within(
+        isolated_command(ripht(), home.path())
+            .args(["run", "/dev/stdin"])
+            .stdin(std::os::fd::OwnedFd::from(input)),
+        CASE_DEADLINE,
+    );
+
+    assert_eq!(output.stdout, b"ran");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn a_directory_is_not_a_script() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+
+    let output = run_bounded(&ripht(), &os(&["run", "."]), None, Some(directory.path()));
+
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        printed.contains("Failed opening required '.'"),
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(255));
 }
 
 /// Linux names a pipe after a process and a number, as in `/proc/8104/fd/pipe:[44444730]`.

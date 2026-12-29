@@ -72,15 +72,18 @@ pub(super) fn finalize_response(
     observer: AccessObserver,
 ) -> Response {
     insert_date_header(&mut response);
-    if is_head || !sends_body(response.status()) {
+    let length = if is_head || !sends_body(response.status()) {
         *response.body_mut() = Body::new(HeadersOnly);
-    }
+
+        None
+    } else {
+        response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|length| length.to_str().ok()?.parse().ok())
+    };
     observer.set_status(response.status().as_u16());
     observer.mark_response_finalized();
-    let length = response
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|length| length.to_str().ok()?.parse().ok());
 
     response.map(|body| Body::new(ObservedBody::new(body, length, observer)))
 }
@@ -96,7 +99,7 @@ pub(super) fn sends_body(status: StatusCode) -> bool {
 
 /// The end of a response that has no body. Its length is unknown, because axum
 /// writes a known length of 0 as `Content-Length: 0`, which RFC 9110, section
-/// 8.6, forbids where it isn't the length `GET` would send.
+/// 8.6, forbids where it is not the length `GET` would send.
 struct HeadersOnly;
 
 impl HttpBody for HeadersOnly {

@@ -1066,7 +1066,7 @@ pub enum PhpBuildError {
         /// Path that was not a regular file.
         path: PathBuf,
     },
-    /// A required runtime artifact or one of its parent directories is a symlink.
+    /// A required PHP build file or one of its parent directories is a symlink.
     SymlinkArtifact {
         /// Human-readable artifact label.
         label: &'static str,
@@ -1308,10 +1308,10 @@ impl fmt::Display for PhpBuildError {
             ),
             Self::NotExecutable(path) => write!(
                 formatter,
-                "runtime artifact is not executable: {}",
+                "PHP build file is not executable: {}",
                 dunce::simplified(path).display()
             ),
-            Self::Lease(error) => write!(formatter, "the PHP build isn't available: {error}"),
+            Self::Lease(error) => write!(formatter, "the PHP build is not available: {error}"),
             Self::BuildChanged(path) => write!(
                 formatter,
                 "PHP build changed after validation: {}",
@@ -1319,7 +1319,7 @@ impl fmt::Display for PhpBuildError {
             ),
             Self::ArtifactEscapes { path, resolved } => write!(
                 formatter,
-                "runtime artifact escapes its bundle: {} -> {}",
+                "PHP build file escapes its bundle: {} -> {}",
                 dunce::simplified(path).display(),
                 dunce::simplified(resolved).display()
             ),

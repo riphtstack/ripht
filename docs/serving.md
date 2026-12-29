@@ -30,11 +30,11 @@ fn main() -> ripht::Result<()> {
 | `.connection_idle_timeout(d)` | 75 s | A client connection without an open request closes after `d`. An event stream counts as an open request |
 | `.write_timeout(d)` | 60 s | A client that reads no response bytes for `d` is disconnected. Every write that completes starts the time over, and a request that waits for PHP, such as a quiet event stream, is never closed |
 | `.max_connections(n)` | 1,024, plus one for each held stream the server allows | At most `n` client connections are open at once, held streams included. When they are all taken, the one idle longest closes to make room; if none is idle, new ones wait in the system's queue |
-| `.request_body_limit(n)` | 128 MiB | A request body over `n` bytes gets `413` |
-| `.request_body_budget(n)` | 4× the limit | The bytes all request bodies share while they arrive. One that needs more gets `503` |
+| `.request_body_limit(n)` | 128 MiB, which is the maximum | A request body over `n` bytes gets `413` |
+| `.request_body_budget(n)` | 4× the limit | The bytes all request bodies share while they arrive. One that needs more gets `503`. A budget below the limit counts as the limit |
 | `.request_body_timeout(d)` | 60 s | A request body that sends nothing for `d` gets `408` |
-| `.response_buffer_limit(n)` | 128 MiB | PHP's response over `n` bytes is replaced with `502`. [Streams](#server-sent-events) are not buffered |
-| `.response_buffer_budget(n)` | 4× the limit | The bytes all buffered responses share. One that needs more is replaced with `503` |
+| `.response_buffer_limit(n)` | 128 MiB, which is the maximum | PHP's response over `n` bytes is replaced with `502`. [Streams](#server-sent-events) are not buffered |
+| `.response_buffer_budget(n)` | 4× the limit | The bytes all buffered responses share. One that needs more is replaced with `503`. A budget below the limit counts as the limit |
 | `.trusted_proxies(p)` | none | PHP sees the client that these reverse proxies name, in `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` ([On a public server](migrating-from-nginx-fpm.md#on-a-public-server)) |
 
 `.workers()` and the settings from `.connection_idle_timeout()` down are also keys under `[serve]` in [`ripht.toml`](configuration.md#riphttoml), which a program reads with `App::load_config()`, and flags of `ripht serve`. A method wins over `ripht.toml`.
@@ -71,11 +71,13 @@ PHPRC=/srv/hello/php.ini ./hello-host
 
 `display_errors` decides whether errors reach the response, and `log_errors` with `error_log` decides where they're written. An uncaught fatal changes an unsent `200` response to `500`. PHP itself makes that change only with `display_errors` off. Ripht makes it with either setting. Once PHP has sent headers, or the script has selected another status, that status stays. With this file the message goes to the log. `memory_limit`, `upload_max_filesize` and other directives come from the same file. To pin a few directives with the app instead of a file on the server, put them under `[php.ini]` in `ripht.toml` or set them with `App::php_ini`; those win over the `php.ini` file ([Configuration](configuration.md)).
 
+When `log_errors` is on and `error_log` names no file, `ripht serve` logs each PHP error and `error_log()` line with its request ([Access logs](observing.md#access-logs)). A program of your own gets them as `tracing` events on `ripht::php` and needs a subscriber to show them, as in the [`tally` example](https://github.com/riphtstack/ripht/tree/main/crates/ripht/examples/tally). Without one, a page that fails with `display_errors = Off` leaves no reason anywhere.
+
 Workers inherit the server's environment, `PHPRC` included, also those of a separate PHP build. An app that passes its own `EnvVars` replaces that inherited environment, so add `PHPRC` to its set.
 
 ## Static files
 
-Requests for files under `public/` are answered by Ripht without starting PHP, for `GET` and `HEAD`. When the client accepts it, a precompressed sibling (`app.css.br`, `.gz` or `.zst`) is sent instead. Byte ranges and conditional requests work. Paths with a hidden part, like `/.env`, are refused, and so is a symlink that points outside `public/`. Files under `public/.well-known/` are served; hidden names inside it remain refused. Any `.php` file under `public/`, in any letter case, runs as PHP, the way `clock.php` does, so keep uploaded files outside `public/`. A symlink is treated as the file it leads to: one to a PHP file runs, and one to a hidden file answers 403.
+Ripht sends files under `public/` without starting PHP, for `GET` and `HEAD`. When the client accepts it, a precompressed sibling (`app.css.br`, `.gz` or `.zst`) is sent instead. Byte ranges and conditional requests work. Paths with a hidden part, like `/.env`, are refused, and so is a symlink that points outside `public/`. Files under `public/.well-known/` are served; hidden names inside it remain refused. Any `.php` file under `public/`, in any letter case, runs as PHP, the way `clock.php` does, so keep uploaded files outside `public/`. A symlink is treated as the file it leads to: one to a PHP file runs, and one to a hidden file returns `403`.
 
 ## Server-sent events
 
@@ -91,7 +93,7 @@ data: 13:10:49
 data: 13:10:50
 ```
 
-An open stream holds one worker for as long as it's open, and the request timeout still applies to it: with the default 30 seconds, the stream is cut at 30 seconds and its worker replaced, and browsers' `EventSource` reconnects on its own. A `HEAD` request on a stream answers as soon as PHP sends its headers, and the script stops as if its client had left. For many long-lived streams, hold them in the server instead.
+An open stream holds one worker for as long as it's open, and the request timeout still applies to it: with the default 30 seconds, the stream is cut at 30 seconds and its worker replaced, and browsers' `EventSource` reconnects on its own. A `HEAD` request on a stream gets its response as soon as PHP sends the headers, and the script stops as if its client had left. For many long-lived streams, hold them in the server instead.
 
 ## Held streams
 

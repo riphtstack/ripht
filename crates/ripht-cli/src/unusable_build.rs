@@ -16,7 +16,7 @@ use ripht::{Config, PhpBuildError, execution::PHP_VERSION};
 use crate::host::php_build_problem;
 use crate::locations::{resolve_php_config, uses_global_build_store};
 use crate::made_by::{MadeBy, php_branch};
-use crate::problem::{CliProblemCode, Problem};
+use crate::problem::{CliProblemCode, Problem, printable};
 use crate::release::RequestedPhp;
 
 /// Why Ripht cannot use a PHP build.
@@ -47,7 +47,7 @@ impl UnusableBuild {
                 store: store.to_path_buf(),
             },
             BuildStoreError::BuildMissing { .. } => {
-                Self::Damaged(Box::new(problem.saying("Its files are gone.")))
+                Self::Damaged(Box::new(problem.saying("Its files are missing.")))
             }
             BuildStoreError::BuildNotReady { .. } => {
                 Self::Damaged(Box::new(problem.saying("Its files have changed.")))
@@ -124,7 +124,7 @@ pub(crate) fn invalid_name(config: &Config, chosen: &PhpSelection<String>) -> Pr
         CliProblemCode::PhpBuildInvalid,
         format!(
             "'{}'{} is not a valid PHP build name.",
-            name_of(chosen).unwrap_or_default().escape_default(),
+            printable(name_of(chosen).unwrap_or_default()),
             origin(chosen)
         ),
     );

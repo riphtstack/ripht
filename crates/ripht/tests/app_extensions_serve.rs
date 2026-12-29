@@ -40,7 +40,7 @@ fn name(text: &str) -> ExtensionName {
     ExtensionName::new(text).expect("a valid extension name")
 }
 
-/// Mounts `/healthz`, answered by Rust.
+/// Mounts `/healthz`, served by Rust.
 struct Health;
 
 impl Extension for Health {
@@ -119,7 +119,7 @@ mod worker_extensions {
         }
     }
 
-    /// Registers the duplex endpoint `echo`, which answers `echo:` plus what it
+    /// Registers the duplex endpoint `echo`, which responds with `echo:` plus what it
     /// read once PHP shuts its write side.
     pub struct Echo;
 
@@ -402,12 +402,16 @@ final class Task
     )?;
     let mut warm = spawn(project, "ready-child", &address)?;
     let end = Instant::now() + LIMIT;
-    while !root.join("prespawned").exists() {
+    let prespawned = loop {
+        let written = fs::read_to_string(root.join("prespawned")).unwrap_or_default();
+        if !written.is_empty() {
+            break written;
+        }
         assert!(Instant::now() < end, "the status shows no prespawned child");
         std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     assert!(root.join("boot-ended").exists(), "a child still boots");
-    assert_eq!(fs::read_to_string(root.join("prespawned"))?, "1");
+    assert_eq!(prespawned, "1");
     assert_eq!(get(&address, "/healthz", &mut warm.0)?, "ok from rust");
     let booted = root.join("booted");
     let mut previous = String::new();

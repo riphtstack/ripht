@@ -113,7 +113,7 @@ pub(super) fn unknown_variable_warning(name: &str) -> String {
 pub(super) fn application_problem(path: &Path, error: &io::Error) -> Problem {
     Problem::io(
         CliProblemCode::ApplicationUnavailable,
-        format!("Ripht couldn't open '{}'.", path.display()),
+        format!("Ripht could not open '{}'.", path.display()),
         error,
     )
 }
@@ -144,7 +144,7 @@ pub(super) fn load_configured_build(
                 .map_err(|error| {
                     Box::new(Problem::io(
                         CliProblemCode::PhpExecutableMissing,
-                        "Ripht couldn't find its executable.",
+                        "Ripht could not find its executable.",
                         &error,
                     ))
                 })?;
@@ -287,7 +287,7 @@ pub(super) fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dy
     let builder = PoolConfig::builder(WorkerCount::Fixed(workers))
         .startup_timeout(WORKER_STARTUP_TIMEOUT)
         .shutdown_grace(Duration::from_secs(5));
-    // The CLI test worker answers only an executed worker's handshake.
+    // The CLI test worker responds only to an executed worker's handshake.
     #[cfg(feature = "test-support")]
     let builder = if std::env::var_os("RIPHT_TEST_EXEC_WORKERS").is_some() {
         builder.process_model(ripht::ProcessModel::Exec)
@@ -403,7 +403,7 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
         return Problem::reported(
             CliProblemCode::ServeWorkerStartupTimeout,
             format!(
-                "A PHP worker wasn't ready within {} seconds. Start the server again: the first start after installing a PHP build can be slow.",
+                "A PHP worker was not ready within {} seconds. Start the server again: the first start after installing a PHP build can be slow.",
                 WORKER_STARTUP_TIMEOUT.as_secs()
             ),
         )
@@ -415,7 +415,7 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
             Err(unusable) => refusal(unusable, config),
             Ok(()) => Problem::reported(
                 CliProblemCode::ServeWorkerNotReady,
-                "A PHP worker ended before it was ready.",
+                "A PHP worker exited before it was ready.",
             )
             .debug(error),
         };
@@ -431,7 +431,7 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
         ),
         ServeErrorKind::PhpBuild | ServeErrorKind::PhpBuildPathNotUtf8 => (
             CliProblemCode::ServeWorkerUnavailable,
-            "Ripht couldn't open the executable for the selected PHP build.",
+            "Ripht could not open the executable for the selected PHP build.",
         ),
         ServeErrorKind::Extensions => (
             CliProblemCode::ServeExtensionsInvalid,
@@ -439,7 +439,7 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
         ),
         _ => (
             CliProblemCode::ServeStartFailed,
-            "Ripht couldn't start or keep the web server running.",
+            "Ripht could not start or keep the web server running.",
         ),
     };
     Problem::reported(code, message).debug(error)
@@ -542,7 +542,7 @@ pub(super) fn composer_problem(
         }
         NotFound | Unavailable => report.error.as_deref().unwrap_or_default(),
         PathInvalid => "Check the Composer executable or PHAR supplied with --composer.",
-        SpawnFailed => "Ripht couldn't start Composer.",
+        SpawnFailed => "Ripht could not start Composer.",
         ExitNonzero => "This PHP build did not pass the Composer requirements check.",
         Timeout => "Composer took too long to check the PHP requirements.",
         InvalidJson => "Composer returned an unreadable requirements report.",

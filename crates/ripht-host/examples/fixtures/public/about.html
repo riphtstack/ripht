@@ -6,12 +6,12 @@
 
 <p>
   This file never reached PHP. The resolver matched it as a static file and the
-  host answered it in-process, before reserving a worker or buffering a body.
+  host served it in-process, before reserving a worker or buffering a body.
   Its <code>Content-Type</code> came from the file extension.
 </p>
 
 <p>
-  Both serving modes answer this identically. They try the request path against
+  Both serving modes handle this identically. They try the request path against
   the public root first and only differ once nothing matches: front-controller
   mode falls through to <code>index.php</code>, which routes it; script-file
   mode looks for a <code>.php</code> prefix and otherwise returns 404.

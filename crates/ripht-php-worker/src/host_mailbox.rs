@@ -16,7 +16,7 @@ use ripht_php_sapi::ExecutionControl;
 
 use crate::host_port::HostOutcome;
 
-/// Which frame answers a call.
+/// Which frame responds to a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplyKind {
     /// A `HostReply` carrying a [`HostDecision`].
@@ -41,14 +41,14 @@ impl Reply {
     }
 }
 
-/// The answer a pending call waits for, and the slot it lands in.
-pub(crate) trait Answer: Sized {
+/// The response a pending call waits for, and the slot it lands in.
+pub(crate) trait ResponseValue: Sized {
     const KIND: ReplyKind;
 
     fn take(state: &mut State) -> Option<Self>;
 }
 
-impl Answer for HostDecision {
+impl ResponseValue for HostDecision {
     const KIND: ReplyKind = ReplyKind::Decision;
 
     fn take(state: &mut State) -> Option<Self> {
@@ -56,7 +56,7 @@ impl Answer for HostDecision {
     }
 }
 
-impl Answer for HostCallResult {
+impl ResponseValue for HostCallResult {
     const KIND: ReplyKind = ReplyKind::Call;
 
     fn take(state: &mut State) -> Option<Self> {
@@ -66,7 +66,7 @@ impl Answer for HostCallResult {
 
 #[derive(Debug, Default)]
 pub(crate) struct State {
-    /// The call whose reply is awaited, and the kind of frame that answers it.
+    /// The call whose reply is awaited, and the kind of frame that responds to it.
     /// At most one: a second call is refused rather than queued, because a
     /// native runs on the engine thread and a second concurrent native would be
     /// a second engine thread.
@@ -124,7 +124,9 @@ impl Mailbox {
     /// once the request ended, [`HostOutcome::Busy`] while another call is
     /// pending, and [`HostOutcome::WriteFailed`] once `MAX_HOST_CALL_ID`
     /// call ids have been used, which no request reaches in practice.
-    pub(crate) fn begin_call<T: Answer>(&self) -> Result<PendingCall<'_, T>, HostOutcome<T>> {
+    pub(crate) fn begin_call<T: ResponseValue>(
+        &self,
+    ) -> Result<PendingCall<'_, T>, HostOutcome<T>> {
         let mut state = self.lock();
 
         if state.ended {
@@ -149,11 +151,11 @@ impl Mailbox {
         Ok(PendingCall {
             mailbox: self,
             call_id,
-            answer: PhantomData,
+            response: PhantomData,
         })
     }
 
-    /// Stores the host's reply when it answers the call in flight.
+    /// Stores the host's reply when it responds to the call in flight.
     ///
     /// Any other reply is dropped and reported as `false`: one for a call that
     /// already ended (timed out, or its native panicked), one of the other kind
@@ -221,10 +223,10 @@ impl Mailbox {
 pub(crate) struct PendingCall<'a, T> {
     mailbox: &'a Mailbox,
     call_id: u64,
-    answer: PhantomData<fn() -> T>,
+    response: PhantomData<fn() -> T>,
 }
 
-impl<T: Answer> PendingCall<'_, T> {
+impl<T: ResponseValue> PendingCall<'_, T> {
     /// Returns the id the request frame and its reply carry.
     pub(crate) fn call_id(&self) -> u64 {
         self.call_id
@@ -302,16 +304,16 @@ impl<T> Drop for PendingCall<'_, T> {
 /// having closed; a host abort; the call's own timeout. A reply that is already
 /// here wins over a signal that arrived after it, and the request's own limits
 /// win over a call timeout that would expire at the same moment.
-fn step<T: Answer>(
+fn step<T: ResponseValue>(
     state: &mut State,
     call_id: u64,
     limit: Instant,
     control: &ExecutionControl,
 ) -> Step<T> {
     if state.pending == Some((call_id, T::KIND))
-        && let Some(answer) = T::take(state)
+        && let Some(response) = T::take(state)
     {
-        return Step::Done(HostOutcome::Reply(answer));
+        return Step::Done(HostOutcome::Reply(response));
     }
 
     if state.ended {
@@ -471,7 +473,7 @@ mod tests {
             closed: bool,
             deadline: bool,
             client_closed: bool,
-            cancelled: bool,
+            canceled: bool,
             expired: bool,
             expected: HostOutcome,
         }
@@ -482,7 +484,7 @@ mod tests {
                 closed: true,
                 deadline: true,
                 client_closed: true,
-                cancelled: true,
+                canceled: true,
                 expired: true,
                 expected: HostOutcome::Reply(HostDecision::Accepted),
             },
@@ -491,7 +493,7 @@ mod tests {
                 closed: true,
                 deadline: true,
                 client_closed: true,
-                cancelled: true,
+                canceled: true,
                 expired: true,
                 expected: HostOutcome::Shutdown,
             },
@@ -500,7 +502,7 @@ mod tests {
                 closed: false,
                 deadline: true,
                 client_closed: true,
-                cancelled: true,
+                canceled: true,
                 expired: true,
                 expected: HostOutcome::DeadlineExceeded,
             },
@@ -509,7 +511,7 @@ mod tests {
                 closed: false,
                 deadline: false,
                 client_closed: true,
-                cancelled: true,
+                canceled: true,
                 expired: true,
                 expected: HostOutcome::ClientClosed,
             },
@@ -518,7 +520,7 @@ mod tests {
                 closed: false,
                 deadline: false,
                 client_closed: false,
-                cancelled: true,
+                canceled: true,
                 expired: true,
                 expected: HostOutcome::HostAbort,
             },
@@ -527,7 +529,7 @@ mod tests {
                 closed: false,
                 deadline: false,
                 client_closed: false,
-                cancelled: false,
+                canceled: false,
                 expired: true,
                 expected: HostOutcome::TimedOut,
             },
@@ -559,19 +561,19 @@ mod tests {
                 control.mark_client_closed();
             }
 
-            if case.cancelled {
+            if case.canceled {
                 control.cancel();
             }
 
             assert_eq!(
                 call.wait(limit, &control),
                 case.expected,
-                "outcome for reply={} closed={} deadline={} client_closed={} cancelled={} expired={}",
+                "outcome for reply={} closed={} deadline={} client_closed={} canceled={} expired={}",
                 case.reply,
                 case.closed,
                 case.deadline,
                 case.client_closed,
-                case.cancelled,
+                case.canceled,
                 case.expired,
             );
         }

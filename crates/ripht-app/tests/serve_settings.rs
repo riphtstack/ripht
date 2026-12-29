@@ -219,7 +219,6 @@ fn an_unusable_value_is_refused_by_name() {
                 ("'30'", r#""30""#),
                 ("'-1s'", r#""-1s""#),
                 ("'1.5s'", r#""1.5s""#),
-                ("'18446744073709551615s'", r#""18446744073709551615s""#),
             ][..],
         ),
         (
@@ -244,8 +243,6 @@ fn an_unusable_value_is_refused_by_name() {
                 ("'128MB'", r#""128MB""#),
                 ("' 1M'", r#"" 1M""#),
                 ("''", r#""""#),
-                ("'18446744073709551616'", r#""18446744073709551616""#),
-                ("'17179869184G'", r#""17179869184G""#),
                 ("[1]", "a list"),
             ][..],
         ),
@@ -276,6 +273,79 @@ fn an_unusable_value_is_refused_by_name() {
 }
 
 #[test]
+fn a_value_that_is_too_large_names_the_maximum() {
+    let root = tempfile::tempdir().expect("root");
+    let most = usize::MAX.to_string();
+    let one_more = (usize::MAX as u128 + 1).to_string();
+
+    for (name, value, maximum) in [
+        ("workers", "4294967296", "4294967295"),
+        ("max_connections", &one_more, &most),
+        ("connection_idle_timeout", "1000001h", "1000000h"),
+        ("write_timeout", "18446744073709551616ms", "1000000h"),
+        ("request_body_timeout", "18446744073709551615s", "1000000h"),
+        ("request_body_limit", "134217729", "128M"),
+        ("request_body_limit", "17179869184G", "128M"),
+        ("response_buffer_limit", "129M", "128M"),
+        ("request_body_budget", "17179869184G", &most),
+        ("response_buffer_budget", &one_more, &most),
+    ] {
+        let variable = format!("RIPHT_SERVE_{}", name.to_ascii_uppercase());
+        let error = ConfigBuilder::new(root.path(), root.path())
+            .environment([(OsString::from(&variable), OsString::from(value))])
+            .build()
+            .expect_err(value);
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "[serve] {name} from the environment variable {variable} must be {maximum} or less, not {value:?}"
+            )
+        );
+    }
+
+    for (line, refused) in [
+        ("workers = 4294967296", "4294967295 or less, not 4294967296"),
+        (
+            "request_body_limit = 134217729",
+            "128M or less, not 134217729",
+        ),
+        ("response_buffer_limit = '1G'", r#"128M or less, not "1G""#),
+    ] {
+        let error = builder(root.path(), &format!("[serve]\n{line}\n"))
+            .build()
+            .expect_err(line)
+            .to_string();
+
+        assert!(error.ends_with(&format!(") must be {refused}")), "{error}");
+    }
+
+    let error = builder(root.path(), "")
+        .overrides(overrides(|set| {
+            set.limits.response_buffer_limit = NonZeroUsize::new(1 << 30)
+        }))
+        .build()
+        .expect_err("1 GiB from code");
+    assert_eq!(
+        error.to_string(),
+        "[serve] response_buffer_limit from code must be 128M or less, not 1073741824"
+    );
+}
+
+/// A budget may be larger than any one body.
+#[test]
+fn the_maximum_itself_is_taken() {
+    let root = tempfile::tempdir().expect("root");
+    let toml = "[serve]\nrequest_body_limit = '128M'\nresponse_buffer_limit = 134217728\n\
+        request_body_budget = '4G'\nwrite_timeout = '1000000h'\n";
+    let config = builder(root.path(), toml).build().expect("largest values");
+    let limits = config.limits();
+
+    assert_eq!(limits.request_body_limit, limits.response_buffer_limit);
+    assert_eq!(limits.request_body_budget, NonZeroUsize::new(4 << 30));
+}
+
+#[test]
 fn a_timeout_from_code_is_checked_too() {
     let root = tempfile::tempdir().expect("root");
 
@@ -299,61 +369,106 @@ fn a_timeout_from_code_is_checked_too() {
 }
 
 #[test]
-fn a_proxy_list_names_the_entry_it_refuses() {
+fn a_list_names_the_entry_it_refuses() {
     let root = tempfile::tempdir().expect("root");
-    let networks =
-        r#"a list of networks and IP addresses in quotes, such as ["10.0.0.0/8", "::1"]"#;
-    let headers = r#"a list of X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto and X-Forwarded-Port in quotes, such as ["X-Forwarded-For"]"#;
-
-    for (name, accepted, value, shown) in [
-        (
-            "NETWORKS",
-            networks,
-            r#"["::1", "10.0.0.0/33"]"#,
-            r#""10.0.0.0/33""#,
-        ),
-        (
-            "NETWORKS",
-            networks,
-            r#"["proxy.example.com"]"#,
-            r#""proxy.example.com""#,
-        ),
-        ("NETWORKS", networks, r#"["10.0.0.0/"]"#, r#""10.0.0.0/""#),
-        (
-            "NETWORKS",
-            networks,
-            r#"["10.0.0.0/+8"]"#,
-            r#""10.0.0.0/+8""#,
-        ),
-        ("NETWORKS", networks, r#"["::/129"]"#, r#""::/129""#),
-        (
-            "NETWORKS",
-            networks,
-            r#"["::ffff:10.0.0.0/8"]"#,
-            r#""::ffff:10.0.0.0/8""#,
-        ),
-        ("NETWORKS", networks, r#"[""]"#, r#""""#),
-        ("NETWORKS", networks, "10.0.0.0/8", r#""10.0.0.0/8""#),
-        (
-            "HEADERS",
-            headers,
-            r#"["X-Forwarded-For", "X-Real-IP"]"#,
-            r#""X-Real-IP""#,
-        ),
-        ("HEADERS", headers, "[1]", r#""[1]""#),
-    ] {
-        let variable = format!("RIPHT_SERVE_TRUSTED_PROXIES_{name}");
+    let network = r#"an IP address or network in quotes, such as "10.0.0.0/8""#;
+    let header =
+        "X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto, or X-Forwarded-Port in quotes";
+    let refused_by_variable = |name: &str, value: &str| {
+        let variable = format!("RIPHT_SERVE_TRUSTED_PROXIES_{}", name.to_ascii_uppercase());
         let error = ConfigBuilder::new(root.path(), root.path())
             .environment([(OsString::from(&variable), OsString::from(value))])
             .build()
             .expect_err(value);
 
-        assert_eq!(
+        (
+            format!("the environment variable {variable}"),
             error.to_string(),
+        )
+    };
+
+    for (name, value, entry, expected, shown) in [
+        (
+            "networks",
+            r#"["::1", "10.0.0.0/33"]"#,
+            2,
+            network,
+            r#""10.0.0.0/33""#,
+        ),
+        (
+            "networks",
+            r#"["proxy.example.com"]"#,
+            1,
+            network,
+            r#""proxy.example.com""#,
+        ),
+        ("networks", r#"["10.0.0.0/"]"#, 1, network, r#""10.0.0.0/""#),
+        (
+            "networks",
+            r#"["10.0.0.0/+8"]"#,
+            1,
+            network,
+            r#""10.0.0.0/+8""#,
+        ),
+        ("networks", r#"["::/129"]"#, 1, network, r#""::/129""#),
+        (
+            "networks",
+            r#"["::ffff:10.0.0.0/8"]"#,
+            1,
+            network,
+            r#""::ffff:10.0.0.0/8""#,
+        ),
+        ("networks", r#"[""]"#, 1, network, r#""""#),
+        ("networks", r#"["10.0.0.0/8", 5]"#, 2, network, "5"),
+        ("networks", r#"[["10.0.0.0/8"]]"#, 1, network, "a list"),
+        ("networks", r#"["::1", {"a": 1}]"#, 2, network, "a table"),
+        (
+            "headers",
+            r#"["X-Forwarded-For", "X-Real-IP"]"#,
+            2,
+            header,
+            r#""X-Real-IP""#,
+        ),
+        ("headers", "[1]", 1, header, "1"),
+    ] {
+        let (variable, error) = refused_by_variable(name, value);
+
+        assert_eq!(
+            error,
             format!(
-                "[serve.trusted_proxies] {} from the environment variable {variable} must be {accepted}, not {shown}",
-                name.to_ascii_lowercase()
+                "[serve.trusted_proxies] {name} entry {entry} from {variable} must be {expected}, not {shown}"
             )
+        );
+    }
+
+    let (variable, error) = refused_by_variable("networks", "10.0.0.0/8");
+    assert_eq!(
+        error,
+        format!(
+            r#"[serve.trusted_proxies] networks from {variable} must be a list of IP addresses and networks in quotes, such as ["10.0.0.0/8", "::1"], not "10.0.0.0/8""#
+        )
+    );
+
+    for (value, shown) in [
+        ("['::1', 5]", "5"),
+        ("['::1', '10.0.0.0/33']", r#""10.0.0.0/33""#),
+        ("['::1', ['::1']]", "a list"),
+        ("['::1', { a = 1 }]", "a table"),
+    ] {
+        let error = builder(
+            root.path(),
+            &format!("[serve.trusted_proxies]\nnetworks = {value}\n"),
+        )
+        .build()
+        .expect_err(value)
+        .to_string();
+
+        assert!(
+            error.starts_with("[serve.trusted_proxies] networks entry 2 from ")
+                && error.ends_with(&format!(
+                    "(line 2, column 12) must be {network}, not {shown}"
+                )),
+            "{error}"
         );
     }
 }

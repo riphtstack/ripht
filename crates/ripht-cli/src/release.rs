@@ -13,10 +13,13 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use http::Uri;
+use ripht::advanced::execution::php_path;
 use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, PhpRelease, is_sha256};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
-use toml_edit::DocumentMut;
+use toml_edit::{Document, Item};
+
+use crate::problem::toml_reason;
 
 pub(crate) const RELEASE_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const CHECKSUMS: &str = "SHA256SUMS";
@@ -40,27 +43,42 @@ impl ReleaseSettings {
         let path = home.join("config.toml");
         let mut settings = Self::default();
         let contents = match File::open(&path) {
-            Ok(file) => read_text(file, METADATA_LIMIT)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(settings),
-            Err(error) => return Err(error),
+            opened => opened
+                .and_then(|file| read_text(file, METADATA_LIMIT))
+                .map_err(|error| {
+                    let text = format!("'{}': {error}", php_path(&path).display());
+                    io::Error::new(error.kind(), text)
+                })?,
         };
-        let config = contents.parse::<DocumentMut>().map_err(|error| {
+        let config = Document::parse(contents.as_str()).map_err(|error| {
             invalid(format!(
-                "Check the release settings in {}. {error}",
-                path.display()
+                "Check '{}'. {}.",
+                php_path(&path).display(),
+                toml_reason(&error)
             ))
         })?;
+        let refused = |setting: &str, item: &Item, reason: &str| {
+            let line = item.span().map_or(String::new(), |span| {
+                let line = contents[..span.start].matches('\n').count() + 1;
+                format!(" (line {line})")
+            });
+            invalid(format!(
+                "{setting} in '{}'{line} {reason}.",
+                php_path(&path).display()
+            ))
+        };
         if let Some(section) = config.get("release") {
-            let section = section
+            let base_url = section
                 .as_table_like()
-                .ok_or_else(|| invalid("[release] must be a table."))?;
-            if let Some(base_url) = section.get("base_url") {
-                let base_url = base_url
-                    .as_str()
-                    .ok_or_else(|| invalid("release.base_url must be a URL."))?;
-                let (uri, _) = release_url(base_url)?;
+                .ok_or_else(|| refused("[release]", section, "must be a table"))?
+                .get("base_url");
+            if let Some(item) = base_url {
+                let refused = |reason| refused("[release] base_url", item, reason);
+                let base_url = item.as_str().ok_or_else(|| refused(NOT_A_URL))?;
+                let (uri, _) = release_url(base_url).map_err(refused)?;
                 if uri.query().is_some() {
-                    return Err(invalid("release.base_url must omit the query string."));
+                    return Err(refused("must have no query string"));
                 }
                 settings.base_url = base_url.trim_end_matches('/').to_owned();
             }
@@ -135,7 +153,7 @@ impl Release {
         )
         .map_err(|error| {
             if error.to_string().contains("returned error: 404") {
-                invalid(format!("Ripht {RELEASE_TAG} isn't published yet."))
+                invalid(format!("Ripht {RELEASE_TAG} is not published yet."))
             } else {
                 error
             }
@@ -244,7 +262,7 @@ fn lock_directory(directory: &Path, announces: bool) -> io::Result<File> {
 }
 
 /// Holds `directory`'s exclusive lock while the returned file stays open. Windows
-/// can't lock a directory, so a lock file inside it stands in.
+/// cannot lock a directory, so a lock file inside it stands in.
 #[cfg(windows)]
 fn lock_directory(directory: &Path, announces: bool) -> io::Result<File> {
     let lock = File::options()
@@ -285,26 +303,27 @@ fn verify(archive: &mut File, expected: &str) -> io::Result<bool> {
     Ok(format!("{:x}", digest.finalize()) == expected)
 }
 
-fn release_url(value: &str) -> io::Result<(Uri, bool)> {
-    let uri = value
-        .parse::<Uri>()
-        .map_err(|_| invalid("The release URL is invalid."))?;
+const NOT_A_URL: &str = "must be a URL";
+
+/// `value` as a URL, and whether it leads to this computer; otherwise what is
+/// wrong with it.
+fn release_url(value: &str) -> Result<(Uri, bool), &'static str> {
+    let uri = value.parse::<Uri>().map_err(|_| NOT_A_URL)?;
     let authority = uri
         .authority()
         .filter(|authority| !authority.as_str().contains('@'))
-        .ok_or_else(|| invalid("The release URL must name a server without credentials."))?;
+        .ok_or("must name a server, without a user name or password")?;
     let loopback = matches!(authority.host(), "127.0.0.1" | "[::1]");
     match uri.scheme_str() {
         Some("https") => Ok((uri, false)),
         Some("http") if loopback => Ok((uri, true)),
-        _ => Err(invalid(
-            "The release URL must use HTTPS or local loopback HTTP.",
-        )),
+        _ => Err("must use HTTPS, or HTTP on 127.0.0.1 or [::1]"),
     }
 }
 
 fn fetch(url: &str, output: &mut impl Write, limit: u64, seconds: u32) -> io::Result<()> {
-    let (_, loopback) = release_url(url)?;
+    let (_, loopback) =
+        release_url(url).map_err(|reason| invalid(format!("The release URL {reason}.")))?;
     let mut diagnostics = tempfile::tempfile()?;
     let mut command = Command::new("curl");
     command

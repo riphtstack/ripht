@@ -278,7 +278,7 @@ mod tests {
         Ok(Vec::new())
     }
 
-    /// Holds its worker until every pool worker holds one of these, so it answers only
+    /// Holds its worker until every pool worker holds one of these, so it responds only
     /// when the whole pool is alive and free at once.
     fn every_worker_at_once(_input: &[u8]) -> Result<Vec<u8>, String> {
         ARRIVED.fetch_add(1, Ordering::SeqCst);
@@ -296,7 +296,7 @@ mod tests {
     }
 
     /// Closes the reactor handle its input names, the caller's end of its own reply
-    /// socket, then answers 64 KiB into the closed socket.
+    /// socket, then responds with 64 KiB into the closed socket.
     fn closes_its_caller(input: &[u8]) -> Result<Vec<u8>, String> {
         let id = u64::from_le_bytes(input.try_into().map_err(|_| "not a handle")?);
         let reactor = CALLERS
@@ -360,8 +360,8 @@ mod tests {
         }
     }
 
-    /// Occupies every pool worker at once and waits for all of them to answer.
-    fn assert_the_whole_pool_answers(pool: &OffloadPool) {
+    /// Occupies every pool worker at once and waits for all of them to respond.
+    fn assert_the_whole_pool_responds(pool: &OffloadPool) {
         ARRIVED.store(0, Ordering::SeqCst);
 
         let callers: Vec<Stream> = (0..workers())
@@ -458,7 +458,7 @@ mod tests {
             assert_eq!(reply, [REPLY_PANICKED]);
         }
 
-        assert_the_whole_pool_answers(&pool);
+        assert_the_whole_pool_responds(&pool);
     }
 
     /// The reply socket is the real one `ripht_offload_call` mints. On Unix
@@ -494,7 +494,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        assert_the_whole_pool_answers(&pool);
+        assert_the_whole_pool_responds(&pool);
         assert_eq!(CLOSED.load(Ordering::SeqCst), workers());
         *CALLERS.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
@@ -526,7 +526,7 @@ mod tests {
         })
         .expect("the task is queued");
 
-        assert_the_whole_pool_answers(&pool);
+        assert_the_whole_pool_responds(&pool);
         assert_eq!(RUNS.load(Ordering::SeqCst), 0);
     }
 }

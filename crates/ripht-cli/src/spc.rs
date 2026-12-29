@@ -20,7 +20,7 @@ use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessResult,
 use toml_edit::DocumentMut;
 
 use crate::locations::{home_problem, ripht_home_if_available};
-use crate::problem::{CliProblemCode, Problem, Source};
+use crate::problem::{CliProblemCode, Problem, Source, printable, toml_reason};
 
 const INSTALL: &str = "Install static-php-cli 3.x, which builds PHP, and put spc on PATH or set RIPHT_SPC to its executable.";
 
@@ -65,7 +65,7 @@ pub(crate) fn executable() -> Result<PathBuf, Box<Problem>> {
     Err(Box::new(
         Problem::reported(
             CliProblemCode::SpcNotFound,
-            format!("Ripht couldn't find spc. {INSTALL}"),
+            format!("Ripht could not find spc. {INSTALL}"),
         )
         .next(["ripht", "help", "spc"]),
     ))
@@ -85,7 +85,7 @@ fn configured_path(home: &Path) -> Result<Option<PathBuf>, Box<Problem>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(Box::new(
-                problem("Ripht couldn't read your settings.").external(Source::Os, error),
+                problem("Ripht could not read your settings.").external(Source::Os, error),
             ));
         }
     };
@@ -93,13 +93,16 @@ fn configured_path(home: &Path) -> Result<Option<PathBuf>, Box<Problem>> {
     file.take((SETTINGS_LIMIT + 1) as u64)
         .read_to_string(&mut contents)
         .map_err(|error| {
-            Box::new(problem("Ripht couldn't read your settings.").external(Source::Os, error))
+            Box::new(problem("Ripht could not read your settings.").external(Source::Os, error))
         })?;
     if contents.len() > SETTINGS_LIMIT {
         return Err(Box::new(problem("Your Ripht settings file is too large.")));
     }
     let settings = contents.parse::<DocumentMut>().map_err(|error| {
-        Box::new(problem("Your Ripht settings contain invalid TOML.").debug(error))
+        Box::new(
+            problem("Your Ripht settings contain invalid TOML.")
+                .external(Source::Ripht, toml_reason(&error)),
+        )
     })?;
     let Some(section) = settings.get("spc") else {
         return Ok(None);
@@ -126,7 +129,7 @@ fn ensure_supported_version(program: &Path) -> Result<(), Box<Problem>> {
     if output.outcome() != Outcome::Exited(0) || output.truncated() {
         let mut problem = Problem::reported(
             CliProblemCode::SpcVersionUnavailable,
-            format!("Ripht couldn't check the version of spc at '{}'. Run that executable with --version. {INSTALL}", program.display()),
+            format!("Ripht could not check the version of spc at '{}'. Run that executable with --version. {INSTALL}", program.display()),
         )
         .debug(format!("{:?}", output.outcome()));
         if !output.stderr().is_empty() {
@@ -150,7 +153,7 @@ fn ensure_supported_version(program: &Path) -> Result<(), Box<Problem>> {
             format!(
                 "Ripht needs static-php-cli 3.x. The executable at '{}' reported '{}'. {INSTALL}",
                 program.display(),
-                found.escape_default()
+                printable(found)
             ),
         )
         .next(["ripht", "help", "spc"]),
@@ -207,7 +210,7 @@ fn start_problem(program: &Path) -> Problem {
     Problem::reported(
         CliProblemCode::SpcStartFailed,
         format!(
-            "Ripht couldn't start spc at '{}'. {INSTALL}",
+            "Ripht could not start spc at '{}'. {INSTALL}",
             program.display()
         ),
     )

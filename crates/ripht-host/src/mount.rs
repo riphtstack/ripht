@@ -107,9 +107,9 @@ impl MountPrefix {
     /// such as the status path.
     ///
     /// `other` is not validated. It must be a non-empty absolute path, meaning
-    /// it starts with `/`; any other text answers `false`, the empty string
+    /// it starts with `/`; any other text returns `false`, the empty string
     /// included. The root `/` is an absolute path that overlaps only an equal
-    /// prefix, and no prefix equals it, so it answers `false` too.
+    /// prefix, and no prefix equals it, so it returns `false` too.
     #[must_use]
     pub fn overlaps(&self, other: &str) -> bool {
         if other.is_empty() {

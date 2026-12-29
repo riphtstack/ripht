@@ -890,7 +890,7 @@ async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
     assert_eq!(kinds, ["head", "response_end", "request_done"]);
 }
 
-/// This worker answers nothing, so a request it gets ends at the deadline.
+/// This worker sends no response, so a request it gets ends at the deadline.
 #[tokio::test]
 async fn a_request_whose_client_left_already_is_not_sent_to_the_worker() {
     let (mut worker, _output) = scripted_worker();

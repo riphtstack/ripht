@@ -9,7 +9,8 @@ use mago_span::HasSpan;
 use mago_syntax::cst::Statement;
 use mago_syntax::parser::parse_file;
 
-const INLINE_PREFIX: &str = "<?php\n";
+use crate::{INLINE_PREFIX, wrap_snippet};
+
 const INLINE_NAME: &[u8] = b"ripht://inline.php";
 
 /// Finds the byte range of a trailing non-assignment expression in a PHP snippet.
@@ -47,8 +48,8 @@ pub fn final_expression_range(source: &str) -> Option<Range<usize>> {
 }
 
 fn candidate_range(arena: &LocalArena, source: &str) -> Option<Range<usize>> {
-    let input = format!("{INLINE_PREFIX}{source}");
-    let file = File::ephemeral(Cow::Borrowed(INLINE_NAME), Cow::Owned(input.into_bytes()));
+    let input = wrap_snippet(source.as_bytes());
+    let file = File::ephemeral(Cow::Borrowed(INLINE_NAME), Cow::Owned(input));
     let program = parse_file(arena, &file);
 
     if !program.errors.is_empty() {

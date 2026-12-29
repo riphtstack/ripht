@@ -347,7 +347,7 @@ fn a_page_that_logs_without_end_says_how_many_messages_are_missing() {
     assert_eq!(messages[499..501], ["line 500", "line 1001"]);
     assert_eq!(
         messages[1_000],
-        "500 messages between the first and the last ones are left out"
+        "500 messages between the first and last were left out"
     );
 }
 

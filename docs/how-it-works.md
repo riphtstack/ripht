@@ -23,7 +23,7 @@ With `.process_model(ProcessModel::Exec)`, each worker is a separate run of your
 
 ## The runtime floor
 
-The runtime floor is Ripht's set of low-level `ripht_*` PHP functions, registered by `RuntimeFloorExtension`: non-blocking reads and writes on handles, a poller, offload jobs, duplex channels and memory counters. They answer with an array, and a refusal carries its `reason`; a wrong argument throws the same `TypeError` or `ArgumentCountError` as PHP's own functions. On an `App::serve` worker, named jobs and duplex channels work, and `ripht_process_run` starts PHP children once `App::children` configures them, or with `ripht run --child-entry`; without either it answers `child_boot_unavailable`. Delivering signals to PHP needs the lower-level `EngineProcess` setup that the `ripht` CLI uses. [Extending the server](extending.md) uses the floor directly.
+The runtime floor is Ripht's set of low-level `ripht_*` PHP functions, registered by `RuntimeFloorExtension`: non-blocking reads and writes on handles, a poller, offload jobs, duplex channels and memory counters. They return an array, and a refusal has its `reason` in it; a wrong argument throws the same `TypeError` or `ArgumentCountError` as PHP's own functions. On an `App::serve` worker, named jobs and duplex channels work, and `ripht_process_run` starts PHP children once `App::children` configures them, or with `ripht run --child-entry`; without either it returns `child_boot_unavailable`. Delivering signals to PHP needs the lower-level `EngineProcess` setup that the `ripht` CLI uses. [Extending the server](extending.md) uses the floor directly.
 
 ## The crates
 

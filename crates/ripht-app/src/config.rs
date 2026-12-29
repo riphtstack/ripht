@@ -7,7 +7,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::num::{IntErrorKind, NonZeroU32, NonZeroU128, NonZeroUsize};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -20,6 +20,12 @@ use crate::{EntrypointPolicy, Redactor};
 mod selection;
 
 pub use selection::PhpSelection;
+
+/// Largest `[serve] request_body_limit` and `response_buffer_limit` (128 MiB).
+pub const MAX_BODY_BYTES: NonZeroUsize = NonZeroUsize::new(128 << 20).unwrap();
+
+/// The longest time a setting takes, in hours.
+const LONGEST_HOURS: u64 = 1_000_000;
 
 /// Identifies one setting managed by [`Config`].
 ///
@@ -68,22 +74,24 @@ pub enum ConfigKey {
     /// `1024`, plus one for each held stream the server allows; env override:
     /// `RIPHT_SERVE_MAX_CONNECTIONS`).
     MaxConnections,
-    /// `[serve] request_body_limit` — largest request body (default: `128M`, env
-    /// override: `RIPHT_SERVE_REQUEST_BODY_LIMIT`).
+    /// `[serve] request_body_limit` — largest request body, at most `128M`
+    /// (default: `128M`, env override: `RIPHT_SERVE_REQUEST_BODY_LIMIT`).
     RequestBodyLimit,
     /// `[serve] request_body_budget` — bytes all request bodies share (default:
-    /// four times the limit, env override: `RIPHT_SERVE_REQUEST_BODY_BUDGET`).
+    /// four times the limit, env override: `RIPHT_SERVE_REQUEST_BODY_BUDGET`). A
+    /// budget below the limit counts as the limit.
     RequestBodyBudget,
     /// `[serve] request_body_timeout` — how long the server waits for the next
     /// bytes of a request body (default: `60s`, env override:
     /// `RIPHT_SERVE_REQUEST_BODY_TIMEOUT`).
     RequestBodyTimeout,
-    /// `[serve] response_buffer_limit` — largest buffered response (default:
-    /// `128M`, env override: `RIPHT_SERVE_RESPONSE_BUFFER_LIMIT`).
+    /// `[serve] response_buffer_limit` — largest buffered response, at most `128M`
+    /// (default: `128M`, env override: `RIPHT_SERVE_RESPONSE_BUFFER_LIMIT`).
     ResponseBufferLimit,
     /// `[serve] response_buffer_budget` — bytes all buffered responses share
     /// (default: four times the limit, env override:
-    /// `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET`).
+    /// `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET`). A budget below the limit counts as the
+    /// limit.
     ResponseBufferBudget,
     /// `[serve.trusted_proxies] networks` — addresses and networks of the reverse
     /// proxies whose forwarded headers are trusted (default: none, env override:
@@ -277,17 +285,20 @@ pub struct ServeLimits {
     /// Client connections open at once. `None`: 1,024, plus one for each held
     /// stream the server allows.
     pub max_connections: Option<NonZeroUsize>,
-    /// Bytes of the largest request body. `None`: 128 MiB.
+    /// Bytes of the largest request body, at most [`MAX_BODY_BYTES`]. `None`: 128
+    /// MiB.
     pub request_body_limit: Option<NonZeroUsize>,
-    /// Bytes all request bodies share. `None`: four times the largest body.
+    /// Bytes all request bodies share, at least the largest body. `None`: four
+    /// times the largest body.
     pub request_body_budget: Option<NonZeroUsize>,
     /// How long the server waits for the next bytes of a request body. `None`:
     /// 60 seconds.
     pub request_body_timeout: Option<Duration>,
-    /// Bytes of the largest buffered response. `None`: 128 MiB.
+    /// Bytes of the largest buffered response, at most [`MAX_BODY_BYTES`]. `None`:
+    /// 128 MiB.
     pub response_buffer_limit: Option<NonZeroUsize>,
-    /// Bytes all buffered responses share. `None`: four times the largest
-    /// response.
+    /// Bytes all buffered responses share, at least the largest response. `None`:
+    /// four times the largest response.
     pub response_buffer_budget: Option<NonZeroUsize>,
 }
 
@@ -417,17 +428,17 @@ impl fmt::Debug for ConfigOverrides {
 pub enum ConfigError {
     /// The application root or invocation directory does not exist or is not a
     /// directory.
-    #[error("the {kind} {} can't be opened: {reason}", dunce::simplified(path).display())]
+    #[error("the {kind} {} cannot be opened: {reason}", dunce::simplified(path).display())]
     Directory {
         /// Whether the application root or invocation directory failed.
         kind: ConfigDirectory,
-        /// The directory that can't be opened.
+        /// The directory that cannot be opened.
         path: PathBuf,
         /// The I/O error category.
         reason: io::ErrorKind,
     },
     /// A `ripht.toml` file could not be read from disk.
-    #[error("{} can't be read: {reason}", dunce::simplified(file).display())]
+    #[error("{} cannot be read: {reason}", dunce::simplified(file).display())]
     ReadFile {
         /// Path to the unreadable configuration file.
         file: PathBuf,
@@ -470,14 +481,24 @@ pub enum ConfigError {
     /// A recognized setting had the wrong type or failed validation (for
     /// example, `workers = 0`, an invalid `write_timeout` duration, or a
     /// `public` path containing `..`).
-    #[error("{key} from {} must be {}{}", site.described(), key.accepts(), but_is(value.as_deref()))]
+    #[error(
+        "{key}{} from {} must be {expected}{}",
+        entry.map_or_else(String::new, |entry| format!(" entry {entry}")),
+        site.described(),
+        value.as_ref().map_or_else(String::new, |value| format!(", not {value}"))
+    )]
     InvalidValue {
         /// Which setting failed validation.
         key: ConfigKey,
+        /// The entry of the setting's list that is refused, counted from one.
+        /// `None` where the whole value is.
+        entry: Option<usize>,
         /// Where the invalid value came from.
-        site: ConfigSourceSite,
-        /// The refused value, or the refused entry of a list, on one line and
-        /// cut where it is long. `None` for a setting whose value may be private.
+        site: Box<ConfigSourceSite>,
+        /// What the value or the entry must be, such as `128M or less`.
+        expected: Box<str>,
+        /// The refused value or entry, on one line and cut where it is long.
+        /// `None` for a setting whose value may be private.
         value: Option<Box<str>>,
     },
     /// The same `RIPHT_*` environment variable appeared more than once in the
@@ -492,11 +513,14 @@ pub enum ConfigError {
     /// The selected front controller does not live inside the selected public
     /// directory.
     #[error(
-        "{} from {} must be inside the public directory, {} from {}",
+        "{} from {} must be inside the public directory{}",
         ConfigKey::FrontController,
         front_controller.described(),
-        ConfigKey::PublicRoot,
-        public_root.described()
+        if public_root.source == ConfigSource::Default {
+            format!("; set {} to the directory that holds it", ConfigKey::PublicRoot)
+        } else {
+            format!(", {} from {}", ConfigKey::PublicRoot, public_root.described())
+        }
     )]
     FrontControllerOutsidePublic {
         /// Where the front controller setting came from, without exposing its value.
@@ -566,11 +590,6 @@ impl ConfigError {
             Self::PhpIniNotString { .. } => "config_php_ini_not_string",
         }
     }
-}
-
-/// The end of the message about a refused value.
-fn but_is(value: Option<&str>) -> String {
-    value.map_or_else(String::new, |value| format!(", not {value}"))
 }
 
 impl fmt::Display for ConfigKey {
@@ -676,10 +695,10 @@ impl ConfigKey {
                 r#"a whole number of bytes above zero, or with K, M, or G, such as "128M""#
             }
             Self::TrustedProxyNetworks => {
-                r#"a list of networks and IP addresses in quotes, such as ["10.0.0.0/8", "::1"]"#
+                r#"a list of IP addresses and networks in quotes, such as ["10.0.0.0/8", "::1"]"#
             }
             Self::TrustedProxyHeaders => {
-                r#"a list of X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto and X-Forwarded-Port in quotes, such as ["X-Forwarded-For"]"#
+                r#"a list of X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto, and X-Forwarded-Port in quotes, such as ["X-Forwarded-For"]"#
             }
         }
     }
@@ -746,7 +765,7 @@ pub enum ConfigDirectory {
 /// | Key | Default | `RIPHT_*` env override | Purpose |
 /// |---|---|---|---|
 /// | `[app] public` | the first of `public`, `web`, `htdocs` and `www` that holds an `index.php`, or `public` | `RIPHT_APP_PUBLIC` | Directory HTTP requests are served from |
-/// | `[app] front_controller` | `<public>/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script answering non-file requests |
+/// | `[app] front_controller` | `<public>/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script responding to non-file requests |
 /// | `[php] build` | none | `RIPHT_PHP_BUILD` (via [`PhpSelection::resolve`]) | Pinned PHP build name or ID |
 /// | `[php.ini]` | none | — | Startup PHP INI directives (all values must be TOML strings) |
 /// | `[build] store` | `$RIPHT_HOME/builds` | `RIPHT_BUILD_STORE` | Directory holding the project's PHP builds |
@@ -755,11 +774,11 @@ pub enum ConfigDirectory {
 /// | `[serve] connection_idle_timeout` | `75s` | `RIPHT_SERVE_CONNECTION_IDLE_TIMEOUT` | Closes a client connection that has no active request for this duration |
 /// | `[serve] write_timeout` | `60s` | `RIPHT_SERVE_WRITE_TIMEOUT` | Closes a client connection that reads no response bytes for this duration |
 /// | `[serve] max_connections` | `1024`, plus one for each held stream the server allows | `RIPHT_SERVE_MAX_CONNECTIONS` | Client connections open at once |
-/// | `[serve] request_body_limit` | `128M` | `RIPHT_SERVE_REQUEST_BODY_LIMIT` | Largest request body |
-/// | `[serve] request_body_budget` | four times the limit | `RIPHT_SERVE_REQUEST_BODY_BUDGET` | Bytes all request bodies share |
+/// | `[serve] request_body_limit` | `128M` | `RIPHT_SERVE_REQUEST_BODY_LIMIT` | Largest request body, at most `128M` |
+/// | `[serve] request_body_budget` | four times the limit | `RIPHT_SERVE_REQUEST_BODY_BUDGET` | Bytes all request bodies share; if below the limit, the limit is used |
 /// | `[serve] request_body_timeout` | `60s` | `RIPHT_SERVE_REQUEST_BODY_TIMEOUT` | How long the server waits for the next bytes of a request body |
-/// | `[serve] response_buffer_limit` | `128M` | `RIPHT_SERVE_RESPONSE_BUFFER_LIMIT` | Largest buffered response |
-/// | `[serve] response_buffer_budget` | four times the limit | `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET` | Bytes all buffered responses share |
+/// | `[serve] response_buffer_limit` | `128M` | `RIPHT_SERVE_RESPONSE_BUFFER_LIMIT` | Largest buffered response, at most `128M` |
+/// | `[serve] response_buffer_budget` | four times the limit | `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET` | Bytes all buffered responses share; if below the limit, the limit is used |
 /// | `[serve.trace] include` | `[]` | `RIPHT_SERVE_TRACE_INCLUDE` (JSON array) | Ordered function patterns included in request traces |
 /// | `[serve.trace] exclude` | `[]` | `RIPHT_SERVE_TRACE_EXCLUDE` (JSON array) | Ordered function patterns excluded from request traces |
 /// | `[serve.trusted_proxies] networks` | none | `RIPHT_SERVE_TRUSTED_PROXIES_NETWORKS` (JSON array) | Addresses and networks of the reverse proxies whose forwarded headers are trusted |
@@ -999,7 +1018,7 @@ impl Config {
     }
 
     /// Returns the names of the environment variables that start like a setting
-    /// (`RIPHT_APP_`, `RIPHT_PHP_` or `RIPHT_SERVE_`) and that Ripht doesn't read,
+    /// (`RIPHT_APP_`, `RIPHT_PHP_` or `RIPHT_SERVE_`) and that Ripht does not read,
     /// such as a misspelled `RIPHT_SERVE_WORKER`.
     ///
     /// They change nothing, so a program that reads the process environment
@@ -1204,17 +1223,19 @@ impl ConfigBuilder {
         settings.apply_overrides(self.builder, ConfigSource::Builder)?;
         // `-d` wins over Rust entries, as php-cli puts it over php.ini.
         settings.apply_php_ini(cli_php_ini, ConfigSource::Cli);
-        settings.ensure_valid_paths()?;
-        settings.ensure_complete_proxies()?;
 
         if !php_selection_only
             && settings.is_default(ConfigKey::PublicRoot)
-            && settings.is_default(ConfigKey::FrontController)
             && let Some(web) = discover_from_root(&app_root, &EntrypointPolicy::default()).web()
         {
             settings.public = web.public_root().declared().to_path_buf();
-            settings.front_controller = normalized_relative_path(web.front_controller().declared());
+            if settings.is_default(ConfigKey::FrontController) {
+                settings.front_controller =
+                    normalized_relative_path(web.front_controller().declared());
+            }
         }
+        settings.ensure_valid_paths()?;
+        settings.ensure_complete_proxies()?;
 
         let build_store_path = settings.build_store.as_ref().map(|value| {
             if value.is_absolute() {
@@ -1292,10 +1313,8 @@ impl Settings {
         written: Written<'_>,
         site: ConfigSourceSite,
     ) -> Result<(), ConfigError> {
-        self.read(key, written).map_err(|refused| match &refused {
-            Refused::Value => invalid(key, written, &site),
-            Refused::Entry(entry) => invalid(key, Written::Text(entry), &site),
-        })?;
+        self.read(key, written)
+            .map_err(|refused| refused.of(key, written, &site))?;
         self.origins
             .get_mut(&key)
             .expect("every setting has an origin")
@@ -1343,48 +1362,46 @@ impl Settings {
                     .and_then(parse_address)
                     .ok_or(Refused::Value)?;
             }
-            ConfigKey::Workers => {
-                self.workers = written
-                    .number()
-                    .and_then(|workers| workers.try_into().ok())
-                    .ok_or(Refused::Value)?;
+            ConfigKey::Workers => self.workers = written.count(NonZeroU32::MAX)?,
+            ConfigKey::TraceInclude => {
+                self.trace_include = written.entries(trace_pattern, TRACE_PATTERN)?;
             }
-            ConfigKey::TraceInclude => self.trace_include = written.entries(trace_pattern)?,
-            ConfigKey::TraceExclude => self.trace_exclude = written.entries(trace_pattern)?,
+            ConfigKey::TraceExclude => {
+                self.trace_exclude = written.entries(trace_pattern, TRACE_PATTERN)?;
+            }
             ConfigKey::ConnectionIdleTimeout => {
-                self.limits.connection_idle_timeout =
-                    Some(written.duration().ok_or(Refused::Value)?);
+                self.limits.connection_idle_timeout = Some(written.duration()?);
             }
-            ConfigKey::WriteTimeout => {
-                self.limits.write_timeout = Some(written.duration().ok_or(Refused::Value)?);
-            }
+            ConfigKey::WriteTimeout => self.limits.write_timeout = Some(written.duration()?),
             ConfigKey::MaxConnections => {
-                let connections = written
-                    .number()
-                    .and_then(|connections| connections.try_into().ok())
-                    .ok_or(Refused::Value)?;
-                self.limits.max_connections = Some(connections);
+                self.limits.max_connections = Some(written.count(NonZeroUsize::MAX)?);
             }
             ConfigKey::RequestBodyLimit => {
-                self.limits.request_body_limit = Some(written.size().ok_or(Refused::Value)?);
+                self.limits.request_body_limit = Some(written.size(MAX_BODY_BYTES)?);
             }
             ConfigKey::RequestBodyBudget => {
-                self.limits.request_body_budget = Some(written.size().ok_or(Refused::Value)?);
+                self.limits.request_body_budget = Some(written.size(NonZeroUsize::MAX)?);
             }
             ConfigKey::RequestBodyTimeout => {
-                self.limits.request_body_timeout = Some(written.duration().ok_or(Refused::Value)?);
+                self.limits.request_body_timeout = Some(written.duration()?);
             }
             ConfigKey::ResponseBufferLimit => {
-                self.limits.response_buffer_limit = Some(written.size().ok_or(Refused::Value)?);
+                self.limits.response_buffer_limit = Some(written.size(MAX_BODY_BYTES)?);
             }
             ConfigKey::ResponseBufferBudget => {
-                self.limits.response_buffer_budget = Some(written.size().ok_or(Refused::Value)?);
+                self.limits.response_buffer_budget = Some(written.size(NonZeroUsize::MAX)?);
             }
             ConfigKey::TrustedProxyNetworks => {
-                self.trusted_proxy_networks = written.entries(parse_network)?;
+                self.trusted_proxy_networks = written.entries(
+                    parse_network,
+                    r#"an IP address or network in quotes, such as "10.0.0.0/8""#,
+                )?;
             }
             ConfigKey::TrustedProxyHeaders => {
-                self.trusted_proxy_headers = written.entries(forwarded_header)?;
+                self.trusted_proxy_headers = written.entries(
+                    forwarded_header,
+                    "X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto, or X-Forwarded-Port in quotes",
+                )?;
             }
         }
 
@@ -1609,10 +1626,52 @@ impl Settings {
     }
 }
 
-/// What a setting refuses: its value, or one entry of its list.
+/// What an entry of a trace list must be.
+const TRACE_PATTERN: &str = r#"a name in quotes, such as "strlen""#;
+
+/// Why a setting refuses its value.
 enum Refused {
     Value,
-    Entry(String),
+    /// The value is over the maximum. Holds what it must be.
+    TooLarge(String),
+    /// One entry of the list, counted from one.
+    Entry {
+        entry: usize,
+        expected: &'static str,
+        value: String,
+    },
+}
+
+impl Refused {
+    /// The error about the value of `key` that `site` holds.
+    fn of(self, key: ConfigKey, written: Written<'_>, site: &ConfigSourceSite) -> ConfigError {
+        let (entry, expected, value) = match self {
+            Self::Value => (None, key.accepts().into(), written.to_string()),
+            Self::TooLarge(expected) => (None, expected.into(), written.to_string()),
+            Self::Entry {
+                entry,
+                expected,
+                value,
+            } => (Some(entry), expected.into(), value),
+        };
+
+        ConfigError::InvalidValue {
+            key,
+            entry,
+            site: Box::new(site.clone()),
+            expected,
+            value: key.shows_value().then(|| value.into()),
+        }
+    }
+}
+
+impl From<ValueError> for Refused {
+    fn from(error: ValueError) -> Self {
+        match error {
+            ValueError::Invalid(_) => Self::Value,
+            ValueError::TooLarge(_) => Self::TooLarge(error.to_string()),
+        }
+    }
 }
 
 /// A setting's value as one layer holds it.
@@ -1647,52 +1706,97 @@ impl<'a> Written<'a> {
         }
     }
 
-    fn number(self) -> Option<NonZeroU64> {
+    fn count<N>(self, maximum: N) -> Result<N, Refused>
+    where
+        N: fmt::Display + PartialOrd + TryFrom<NonZeroU128>,
+    {
+        let digits = self.digits().ok_or(Refused::Value)?;
+
+        Ok(parse_count(&digits, maximum)?)
+    }
+
+    fn size(self, maximum: NonZeroUsize) -> Result<NonZeroUsize, Refused> {
+        let size = self
+            .text()
+            .map(ToOwned::to_owned)
+            .or_else(|| self.digits())
+            .ok_or(Refused::Value)?;
+
+        Ok(parse_size(&size, maximum)?)
+    }
+
+    /// A number as text. In `ripht.toml` it has no quotes.
+    fn digits(self) -> Option<String> {
         match self {
-            Self::Item(item) => u64::try_from(item.as_integer()?).ok()?.try_into().ok(),
-            Self::Number(number) => u64::try_from(number).ok()?.try_into().ok(),
-            _ => self.text()?.parse().ok(),
+            Self::Item(item) => Some(item.as_integer()?.to_string()),
+            Self::Number(number) => Some(number.to_string()),
+            _ => Some(self.text()?.to_owned()),
         }
     }
 
-    /// A time above zero in whole milliseconds that the timer can wait.
-    fn duration(self) -> Option<Duration> {
-        let duration = match self {
-            Self::Duration(duration) => duration,
-            _ => parse_duration(self.text()?)?,
+    fn duration(self) -> Result<Duration, Refused> {
+        let Self::Duration(duration) = self else {
+            return Ok(parse_duration(self.text().ok_or(Refused::Value)?)?);
         };
-        let usable = !duration.is_zero()
-            && duration.subsec_nanos().is_multiple_of(1_000_000)
-            && std::time::Instant::now().checked_add(duration).is_some();
-
-        usable.then_some(duration)
-    }
-
-    fn size(self) -> Option<NonZeroUsize> {
-        match self.text() {
-            Some(text) => parse_size(text),
-            None => self.number()?.try_into().ok(),
+        if duration.is_zero() || !duration.subsec_nanos().is_multiple_of(1_000_000) {
+            return Err(Refused::Value);
         }
+
+        Ok(no_longer_than_the_longest(duration)?)
     }
 
-    /// The list with each entry read by `parse`.
-    fn entries<T>(self, parse: impl Fn(&str) -> Option<T>) -> Result<Vec<T>, Refused> {
-        self.list()
-            .ok_or(Refused::Value)?
-            .into_iter()
-            .map(|entry| parse(&entry).ok_or(Refused::Entry(entry)))
+    /// The list with each entry read by `parse`, which takes what `expected` says.
+    fn entries<T>(
+        self,
+        parse: impl Fn(&str) -> Option<T>,
+        expected: &'static str,
+    ) -> Result<Vec<T>, Refused> {
+        let entries = self.list().ok_or(Refused::Value)?;
+
+        (1..)
+            .zip(entries)
+            .map(|(entry, written)| {
+                let refused = |value| Refused::Entry {
+                    entry,
+                    expected,
+                    value,
+                };
+                let text = written.map_err(refused)?;
+
+                parse(&text).ok_or_else(|| refused(Written::Text(&text).to_string()))
+            })
             .collect()
     }
 
-    fn list(self) -> Option<Vec<String>> {
+    /// The entries of a list. An entry that is not text is an `Err` with what a
+    /// message shows of it.
+    fn list(self) -> Option<Vec<Result<String, String>>> {
         match self {
-            Self::Item(item) => item
-                .as_array()?
-                .iter()
-                .map(|entry| entry.as_str().map(ToOwned::to_owned))
-                .collect(),
-            Self::Variable(value) => serde_json::from_str(value.to_str()?).ok(),
-            Self::List(list) => Some(list.to_vec()),
+            Self::Item(item) => Some(
+                item.as_array()?
+                    .iter()
+                    .map(|entry| match entry.as_str() {
+                        Some(text) => Ok(text.to_owned()),
+                        None => Err(Written::Item(&entry.clone().into()).to_string()),
+                    })
+                    .collect(),
+            ),
+            Self::Variable(value) => {
+                let entries: Vec<serde_json::Value> = serde_json::from_str(value.to_str()?).ok()?;
+
+                Some(
+                    entries
+                        .into_iter()
+                        .map(|entry| match entry {
+                            serde_json::Value::String(text) => Ok(text),
+                            serde_json::Value::Array(_) => Err("a list".to_owned()),
+                            serde_json::Value::Object(_) => Err("a table".to_owned()),
+                            entry => Err(entry.to_string()),
+                        })
+                        .collect(),
+                )
+            }
+            Self::List(list) => Some(list.iter().cloned().map(Ok).collect()),
             Self::Text(_) | Self::Path(_) | Self::Number(_) | Self::Duration(_) => None,
         }
     }
@@ -1811,11 +1915,100 @@ fn is_unknown_variable(name: &OsStr) -> bool {
         && !OTHER_VARIABLES.contains(&text.as_ref())
 }
 
-/// Parses a `ripht.toml` duration string into a [`Duration`].
+/// Why [`parse_count`], [`parse_size`] or [`parse_duration`] refuses a text. Its
+/// message says what the text must be.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum ValueError {
+    /// The text is not a number above zero as the function reads it. Holds what it
+    /// must be.
+    #[error("{0}")]
+    Invalid(&'static str),
+    /// The number is over the maximum, which this holds as a setting writes it,
+    /// such as `128M`.
+    #[error("{0} or less")]
+    TooLarge(String),
+}
+
+/// Parses a whole number from 1 to `maximum`, such as the `4` of `[serve] workers`.
 ///
-/// Accepts a non-negative integer immediately followed by `ms`, `s`, `m`, or
-/// `h` (for example, `"250ms"`, `"30s"`, `"5m"`, or `"1h"`). Returns `None`
-/// for unrecognized units, whitespace, negative numbers, or integer overflow.
+/// # Errors
+///
+/// Returns [`ValueError::Invalid`] for any other text, and
+/// [`ValueError::TooLarge`] for a number over `maximum`.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::num::NonZeroU32;
+/// use ripht_app::parse_count;
+///
+/// assert_eq!(parse_count("4", NonZeroU32::MAX), Ok(NonZeroU32::new(4).unwrap()));
+/// assert_eq!(
+///     parse_count("0", NonZeroU32::MAX).unwrap_err().to_string(),
+///     "a whole number, 1 or higher"
+/// );
+/// assert_eq!(
+///     parse_count("4294967296", NonZeroU32::MAX).unwrap_err().to_string(),
+///     "4294967295 or less"
+/// );
+/// ```
+pub fn parse_count<N>(value: &str, maximum: N) -> Result<N, ValueError>
+where
+    N: fmt::Display + PartialOrd + TryFrom<NonZeroU128>,
+{
+    let number = whole_number(value, |unit| unit.is_empty().then_some(1))
+        .ok_or(ValueError::Invalid("a whole number, 1 or higher"))?;
+    let shown = maximum.to_string();
+
+    within(number, maximum, shown)
+}
+
+/// Parses a size as `php.ini` writes it: a whole number of bytes from 1 to
+/// `maximum`, or one with `K`, `M` or `G` in either case.
+///
+/// # Errors
+///
+/// Returns [`ValueError::Invalid`] for any other text, and
+/// [`ValueError::TooLarge`] for a size over `maximum`.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_app::{MAX_BODY_BYTES, parse_size};
+///
+/// assert_eq!(parse_size("128M", MAX_BODY_BYTES), Ok(MAX_BODY_BYTES));
+/// assert_eq!(parse_size("4096", MAX_BODY_BYTES).map(|size| size.get()), Ok(4096));
+/// assert_eq!(
+///     parse_size("1.5G", MAX_BODY_BYTES).unwrap_err().to_string(),
+///     "a whole number of bytes above zero, or with K, M, or G, such as 128M"
+/// );
+/// assert_eq!(
+///     parse_size("1G", MAX_BODY_BYTES).unwrap_err().to_string(),
+///     "128M or less"
+/// );
+/// ```
+pub fn parse_size(value: &str, maximum: NonZeroUsize) -> Result<NonZeroUsize, ValueError> {
+    let bytes = whole_number(value, |unit| match unit {
+        "" => Some(1),
+        "K" | "k" => Some(1 << 10),
+        "M" | "m" => Some(1 << 20),
+        "G" | "g" => Some(1 << 30),
+        _ => None,
+    })
+    .ok_or(ValueError::Invalid(
+        "a whole number of bytes above zero, or with K, M, or G, such as 128M",
+    ))?;
+
+    within(bytes, maximum, size_text(maximum))
+}
+
+/// Parses a duration above zero: a whole number with `ms`, `s`, `m`, or `h`, such
+/// as `"250ms"` or `"30s"`, up to `1000000h`.
+///
+/// # Errors
+///
+/// Returns [`ValueError::Invalid`] for any other text, and
+/// [`ValueError::TooLarge`] for a longer duration.
 ///
 /// # Examples
 ///
@@ -1823,50 +2016,68 @@ fn is_unknown_variable(name: &OsStr) -> bool {
 /// use std::time::Duration;
 /// use ripht_app::parse_duration;
 ///
-/// assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
-/// assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
-/// assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
-/// assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
-/// assert_eq!(parse_duration("30"), None);
+/// assert_eq!(parse_duration("500ms"), Ok(Duration::from_millis(500)));
+/// assert_eq!(parse_duration("2m"), Ok(Duration::from_secs(120)));
+/// assert_eq!(
+///     parse_duration("30").unwrap_err().to_string(),
+///     "a whole number above zero with ms, s, m, or h, such as 30s"
+/// );
 /// ```
-pub fn parse_duration(value: &str) -> Option<Duration> {
-    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
-    let (number, unit) = value.split_at(digits);
-    let number: u64 = number.parse().ok()?;
-    match unit {
-        "ms" => Some(Duration::from_millis(number)),
-        "s" => Some(Duration::from_secs(number)),
-        "m" => number.checked_mul(60).map(Duration::from_secs),
-        "h" => number.checked_mul(3600).map(Duration::from_secs),
+pub fn parse_duration(value: &str) -> Result<Duration, ValueError> {
+    let milliseconds = whole_number(value, |unit| match unit {
+        "ms" => Some(1),
+        "s" => Some(1000),
+        "m" => Some(60 * 1000),
+        "h" => Some(60 * 60 * 1000),
         _ => None,
-    }
+    })
+    .ok_or(ValueError::Invalid(
+        "a whole number above zero with ms, s, m, or h, such as 30s",
+    ))?;
+
+    no_longer_than_the_longest(Duration::from_millis(
+        u64::try_from(milliseconds.get()).unwrap_or(u64::MAX),
+    ))
 }
 
-/// Parses a size as `php.ini` writes it: a whole number of bytes above zero, or
-/// one with `K`, `M` or `G` in either case.
-///
-/// # Examples
-///
-/// ```rust
-/// use ripht_app::parse_size;
-///
-/// assert_eq!(parse_size("128M").map(|size| size.get()), Some(128 * 1024 * 1024));
-/// assert_eq!(parse_size("4096").map(|size| size.get()), Some(4096));
-/// assert_eq!(parse_size("0"), None);
-/// assert_eq!(parse_size("1.5G"), None);
-/// ```
-pub fn parse_size(value: &str) -> Option<NonZeroUsize> {
-    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
-    let (number, unit) = value.split_at(digits);
-    let unit: usize = match unit {
-        "" => 1,
-        "K" | "k" => 1 << 10,
-        "M" | "m" => 1 << 20,
-        "G" | "g" => 1 << 30,
-        _ => return None,
+/// The number above zero in `text`, times what `unit` makes of the text after it.
+/// One too large for the type is its maximum.
+fn whole_number(text: &str, unit: impl Fn(&str) -> Option<u128>) -> Option<NonZeroU128> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, rest) = text.split_at(digits);
+    let number = match number.parse::<u128>() {
+        Err(error) if *error.kind() == IntErrorKind::PosOverflow => u128::MAX,
+        number => number.ok()?,
     };
 
-    NonZeroUsize::new(number.parse::<usize>().ok()?.checked_mul(unit)?)
+    NonZeroU128::new(number.saturating_mul(unit(rest)?))
+}
+
+/// `number`, unless it is over `maximum`, which an error shows as `shown`.
+fn within<N>(number: NonZeroU128, maximum: N, shown: String) -> Result<N, ValueError>
+where
+    N: PartialOrd + TryFrom<NonZeroU128>,
+{
+    N::try_from(number)
+        .ok()
+        .filter(|number| *number <= maximum)
+        .ok_or(ValueError::TooLarge(shown))
+}
+
+fn no_longer_than_the_longest(duration: Duration) -> Result<Duration, ValueError> {
+    if duration > Duration::from_secs(LONGEST_HOURS * 60 * 60) {
+        return Err(ValueError::TooLarge(format!("{LONGEST_HOURS}h")));
+    }
+
+    Ok(duration)
+}
+
+/// `bytes` as a setting writes it, in whole mebibytes where it can be.
+fn size_text(bytes: NonZeroUsize) -> String {
+    match bytes.get() {
+        bytes if bytes.is_multiple_of(1 << 20) => format!("{}M", bytes >> 20),
+        bytes => bytes.to_string(),
+    }
 }
 
 /// Parses a network such as `10.0.0.0/8`, or a single IP address, into its
@@ -2026,13 +2237,5 @@ fn resolve_from(base: &Path, path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         base.join(path)
-    }
-}
-
-fn invalid(key: ConfigKey, refused: Written<'_>, site: &ConfigSourceSite) -> ConfigError {
-    ConfigError::InvalidValue {
-        key,
-        site: site.clone(),
-        value: key.shows_value().then(|| refused.to_string().into()),
     }
 }

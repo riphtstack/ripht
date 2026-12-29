@@ -7,6 +7,7 @@
 //! `names.toml` and `selection.toml` for Cargo's PHP prefix discovery.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use ripht_runtime_manifest::{
 use tempfile::NamedTempFile;
 use toml_edit::DocumentMut;
 
+use crate::problem::damaged_record;
 use crate::waiting::STORE_LOCK;
 
 const GENERATIONS: &str = "generations";
@@ -42,7 +44,7 @@ pub(crate) struct PrefixStore {
 impl PrefixStore {
     /// Opens the store at `root`, creating it. A store that holds builds made on
     /// macOS or Linux is refused: their generation ids are the digest of their
-    /// files, which a zip's digest isn't.
+    /// files, which a zip's digest is not.
     pub(crate) fn open(root: &Path, validate: Validator) -> io::Result<Self> {
         let generations = root.join(GENERATIONS);
         fs::create_dir_all(&generations)?;
@@ -77,7 +79,7 @@ impl PrefixStore {
 
     pub(crate) fn names(&self) -> io::Result<BuildNames> {
         match self.read_record(NAMES_FILE)? {
-            Some(doc) => parse_build_names(&doc),
+            Some(doc) => parse_build_names(&doc).map_err(|error| self.damaged(NAMES_FILE, &error)),
             None => Ok(BuildNames::new()),
         }
     }
@@ -86,11 +88,12 @@ impl PrefixStore {
         self.read_record(SELECTION_FILE)?
             .map(|doc| parse_build_selection(&doc))
             .transpose()
+            .map_err(|error| self.damaged(SELECTION_FILE, &error))
     }
 
     /// Unpacks the prefix zip `archive`, named `origin`, as the build `id`. A build
     /// already unpacked is kept when it still passes Cargo's checks and unpacked
-    /// again when it doesn't.
+    /// again when it does not.
     pub(crate) fn install(&self, archive: File, id: &BuildId, origin: &str) -> io::Result<()> {
         let _lock = self.lock()?;
         let generations = self.root.join(GENERATIONS);
@@ -123,7 +126,7 @@ impl PrefixStore {
             &self.prefix(id),
         )?;
         (self.validate)(&stage.path().join("prefix"))
-            .map_err(|reason| invalid(format!("the PHP build can't be linked: {reason}")))?;
+            .map_err(|reason| invalid(format!("the PHP build cannot be linked: {reason}")))?;
         fs::write(stage.path().join(ORIGIN), format!("{id}  {origin}\n"))?;
         let stage = stage.keep();
         rename(&stage, &generation)
@@ -182,13 +185,22 @@ impl PrefixStore {
             Err(error) => return Err(error),
         };
         let mut text = String::new();
-        file.take(RECORD_BYTE_LIMIT + 1).read_to_string(&mut text)?;
+        file.take(RECORD_BYTE_LIMIT + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidData => self.damaged(name, &error),
+                _ => error,
+            })?;
         if text.len() as u64 > RECORD_BYTE_LIMIT {
-            return Err(invalid(format!("{name} is too large")));
+            return Err(self.damaged(name, &"it is too large"));
         }
         text.parse::<DocumentMut>()
             .map(Some)
-            .map_err(|error| invalid(format!("{name} is invalid: {error}")))
+            .map_err(|error| self.damaged(name, &error))
+    }
+
+    fn damaged(&self, record: &str, reason: &impl fmt::Display) -> io::Error {
+        invalid(damaged_record(&self.root.join(record), reason))
     }
 
     fn write_record(&self, name: &str, text: &str) -> io::Result<()> {
@@ -244,7 +256,9 @@ fn unpack(archive: File, root: &str, destination: &Path, installed: &Path) -> io
         )?;
         let mut file = File::create_new(&output)?;
         if io::copy(&mut (&mut entry).take(size + 1), &mut file)? != size {
-            return Err(invalid("an archive file's size doesn't match its contents"));
+            return Err(invalid(
+                "an archive file's size does not match its contents",
+            ));
         }
     }
     Ok(())
@@ -524,6 +538,36 @@ mod tests {
         let error = store.install(zip, &id('a'), ORIGIN_ZIP).unwrap_err();
 
         assert!(error.to_string().contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn a_damaged_record_is_named() {
+        let root = tempfile::tempdir().unwrap();
+        let store = PrefixStore::open(root.path(), has_library).unwrap();
+
+        for (record, reason) in [
+            (
+                &b"'8.5.14' =\n"[..],
+                "TOML parse error at line 1, column 11: ",
+            ),
+            (b"'8.5.14' = 3\n", "expected a build ID. "),
+            (b"\xff", "stream did not contain valid UTF-8. "),
+        ] {
+            fs::write(root.path().join(NAMES_FILE), record).unwrap();
+            let error = store.names().unwrap_err().to_string();
+            let start = format!(
+                "The list of your PHP builds in '{}' is damaged: {reason}",
+                php_path(&root.path().join(NAMES_FILE)).display()
+            );
+            assert!(error.starts_with(&start), "{error}");
+        }
+
+        fs::write(root.path().join(SELECTION_FILE), "name = 3\n").unwrap();
+        let error = store.default_build().unwrap_err().to_string();
+        assert!(
+            error.starts_with("The record of your default PHP build in '"),
+            "{error}"
+        );
     }
 
     #[test]

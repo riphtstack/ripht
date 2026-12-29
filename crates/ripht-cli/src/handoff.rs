@@ -167,7 +167,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
         let descriptor = lease.descriptor_for_exec().map_err(|error| {
             Box::new(Problem::io(
                 CliProblemCode::PhpLeaseFailed,
-                "Ripht couldn't keep the PHP build open.",
+                "Ripht could not keep the PHP build open.",
                 &error,
             ))
         })?;
@@ -200,7 +200,7 @@ pub(crate) fn running_executable() -> Result<PathBuf, Box<Problem>> {
         .map_err(|error| {
             Box::new(Problem::io(
                 CliProblemCode::PhpExecutableMissing,
-                "Ripht couldn't find its running executable.",
+                "Ripht could not find its running executable.",
                 &error,
             ))
         })
@@ -414,7 +414,7 @@ pub(crate) fn php_entry(lease: &BuildLease) -> Result<PathBuf, Box<Problem>> {
     lease.php_entry().map_err(|error| {
         Problem::with_debug(
             CliProblemCode::PhpLinkFailed,
-            "Ripht couldn't open the PHP command for this build.",
+            "Ripht could not open the PHP command for this build.",
             &error,
         )
     })

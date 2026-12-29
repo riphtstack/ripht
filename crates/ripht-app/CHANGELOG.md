@@ -2,120 +2,122 @@
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `[runtime] store` in `ripht.toml` is `[build] store`, and
+  `RIPHT_RUNTIME_STORE` is `RIPHT_BUILD_STORE`. `Config::build_store` returns
+  `Option<&Path>`: `None` when no store is set.
+- `Config::address` returns a `SocketAddr` instead of a `&str`. It accepts an IP
+  address or `localhost` with a port and refuses other hostnames.
+- `parse_duration` returns `Result<Duration, ValueError>` and takes at most
+  `1000000h`.
+- `ConfigError` has new fields: `Directory.path`, `UnknownKey.name`,
+  `InvalidSection.name`, `DuplicateEnvironment.variable`,
+  `FrontControllerOutsidePublic.public_root`, and `InvalidValue.value`, `entry`
+  and `expected`. The `site` of `InvalidValue` is boxed. Its text shows the
+  refused value or list entry, except a path, a PHP build's name or a trace
+  pattern, and the maximum of a value that is too large.
+- `locate_composer_from` takes only the directory, and skips a directory named
+  `composer.json`.
+- `DiscoveryError::ResolveCurrentDirectory` holds the `io::Error` alone.
+- The text of `DiscoveryError` and `EnvVarsBuildError` holds the cause, and
+  `source()` returns only a cause the text leaves out. A program that prints the
+  whole chain prints each cause once.
+
+#### Renamed or replaced
+
+| Old | New |
+| --- | --- |
+| `App`, `ProjectDescriptor` | `Project`, which is what is on disk |
+| `RiphtConfig` | `Config` |
+| `RiphtConfig::runtime_store_path` | `Config::build_store` |
+| `RiphtConfig::write_timeout` | `Config::limits`, field `write_timeout` |
+| `ConfigOverrides::runtime_store` | `ConfigOverrides::build_store` |
+| `ConfigOverrides::entry_script` | `ConfigOverrides::front_controller`, relative to the application root |
+| `ConfigOverrides::write_timeout` | `ConfigOverrides::limits`, field `write_timeout` |
+| `PhpSelection::Builtin { explicit }` | `PhpSelection::ExplicitBuiltin`, `PhpSelection::FallbackBuiltin` |
+| `ApplicationPlan::new` | `Project::into_plan` |
+| `ApplicationPlan::descriptor` | `ApplicationPlan::project` |
+| `ApplicationPlan::require_console` | `ApplicationPlan::console_entrypoint` |
+| `ApplicationPlan::require_web` | `ApplicationPlan::web_entrypoint` |
+| `Psr0Root`, `Psr4Root` | `PsrRoot` |
+| `VarError::NotUnicode` | `VarError::NotUtf8` |
+| `EnvVarInputError::InvalidFileEncoding` | `EnvVarInputError::InvalidDotenvName`, `EnvVarInputError::InvalidDotenvValue` |
+
+#### Removed
+
+- `ConfigError::ConflictingScripts` with its code `config_scripts_conflict`.
+- `RiphtConfig::to_toml_string` and `ConfigError::NotPortable`. `Config::origin`
+  names the layer that set a value.
+- `discover_from`, `ProjectDiscovery`, `ProjectSelection`, `ProjectCandidate`,
+  `ComposerManifestMatch` and `DiscoveryError::CurrentDirectoryNotDirectory`.
+  `Project::discover` reads the Composer project at or above a directory,
+  `Project::at` reads the one in it, and `locate_composer_from` only finds it.
+- `ProjectRoot::try_from_path`. `Project::root` returns a project's root.
+- `ComposerProject::declares_requirement`. Search
+  `ComposerProject::requirements`.
+- `DotenvFile::source`, `DotenvFile::is_required`,
+  `EntrypointPolicy::console_candidates` and
+  `EntrypointPolicy::public_root_candidates`, which returned the values passed
+  to the constructor.
+- `SourceIdentity`, `ApplicationPlan::with_source`, `ApplicationPlan::source`
+  and four `PlanError` variants: `InvalidSourceFingerprint`,
+  `InvalidSourceGeneration`, `SourceRootMismatch` and `SourceAlreadyAttached`.
+- `EnvVars::history` and `EnvVars::histories`. `EnvVars::get` returns the value
+  in effect, and `EnvVar::source` the layer that set it.
+- `EnvVars::issues`, `EnvVarIssue`, `EnvVarIssueKind`, `EnvVarIssueSeverity`,
+  `EnvVarsBuilder::issue`, `EnvVarsBuilder::duplicate_keys` and
+  `DuplicateKeyPolicy`. A key set twice in a `.env` file keeps its later value.
+- `EnvVars::select`, `EnvVarSelection`, `EnvVarPattern`, `EnvVarsView` and
+  `EnvVarInputError::InvalidPattern`. Filter `EnvVars::entries` instead.
+
 ### Added
 
 - `[serve]` keys `connection_idle_timeout`, `max_connections`,
   `request_body_limit`, `request_body_budget`, `request_body_timeout`,
   `response_buffer_limit` and `response_buffer_budget`, and
-  `[serve.trusted_proxies]` with `networks` and `headers`. Each has a
-  `RIPHT_SERVE_*` variable and a `ConfigKey`.
+  `[serve.trusted_proxies]` with `networks` and `headers`. The two limits take
+  at most `128M` (`MAX_BODY_BYTES`). Each key has a `RIPHT_SERVE_*` variable and
+  a `ConfigKey`.
 - `Config::limits` returns them as `ServeLimits`, and
   `Config::trusted_proxy_networks` and `Config::trusted_proxy_headers` return
-  the proxies. `ConfigOverrides` has the same three as fields, and `parse_size`
-  and `parse_network` read a size and a network as `ripht.toml` does.
+  the proxies. `ConfigOverrides` has the same three as fields.
+- `parse_size`, `parse_count` and `parse_network` read a value as `ripht.toml`
+  does. `ValueError` (`Invalid`, `TooLarge`) says why one was refused.
 - `ConfigError::TrustedProxiesIncomplete` (`config_trusted_proxies_incomplete`)
   when only one of `networks` and `headers` is set.
-- `Config::unknown_variables` lists unrecognized `RIPHT_*` environment
-  variables.
+- `Config::unknown_variables` lists the `RIPHT_*` environment variables that
+  Ripht does not read.
 - `ProjectRoot::declared` returns the project directory as it was given, with
   its links. For a link such as `current`, it follows the link to a new release.
-- `ConfigSourceSite::described` says in words where a setting came from.
+- `ConfigSourceSite::described` says in words where a setting came from. The
+  site of a value set in Rust code is `code`.
 - `DotenvProblem` (`SpaceWithoutQuotes`, `TextAfterQuote`, `MissingQuote`,
   `UnknownEscape`, `NulByte`, `NotUtf8`) names what is wrong in a `.env` file.
 
 ### Changed
 
-- **Breaking:** Merged `ripht_app::App` and `ProjectDescriptor` into
-  `ripht_app::Project` (`ripht_app::Project` is what is on disk; `ripht::App`
-  is the application you configure and run).
-- **Breaking:** `RiphtConfig` -> `Config`; `[runtime] store` -> `[build] store`;
-  `RIPHT_RUNTIME_STORE` -> `RIPHT_BUILD_STORE`; `ConfigOverrides::runtime_store`
-  -> `build_store`. `Config::build_store` returns `Option<&Path>`: `None` when
-  no store is set.
-- **Breaking:** `PhpSelection::Builtin { explicit }` split into
-  `PhpSelection::ExplicitBuiltin` and `PhpSelection::FallbackBuiltin`.
-- **Breaking:** `ApplicationPlan::{require_console -> console_entrypoint,
-  require_web -> web_entrypoint, descriptor -> project}`.
-- **Breaking:** `VarError::NotUnicode` -> `VarError::NotUtf8`.
-- **Breaking:** `Config::address()` returns `SocketAddr` instead of `&str` and
-  accepts IP addresses or `localhost` with a port (other hostnames are
-  refused).
-- **Breaking:** `Config::write_timeout()` -> `Config::limits().write_timeout`;
-  `ConfigOverrides::write_timeout` -> `ConfigOverrides::limits.write_timeout`.
-- **Breaking:** `ConfigError` variants add structured fields (`Directory.path`,
-  `UnknownKey.name`, `InvalidSection.name`, `InvalidValue.value`,
-  `DuplicateEnvironment.variable`, `FrontControllerOutsidePublic.public_root`);
-  values set in Rust code report source `code`.
-- `ConfigError::InvalidValue` shows the refused value, except a path, a PHP
-  build's name or a trace pattern. A file with several mistakes reports the
-  first one in it.
-- **Breaking:** `PsrRoot` replaces `Psr0Root` and `Psr4Root`;
-  `EnvVarInputError::{InvalidDotenvName, InvalidDotenvValue}` replace
-  `EnvVarInputError::InvalidFileEncoding`.
-- **Breaking:** `locate_composer_from` takes only the directory, and skips a
-  directory named `composer.json`.
-- **Breaking:** `DiscoveryError::ResolveCurrentDirectory` holds the `io::Error`
-  alone.
-- **Breaking:** The text of `DiscoveryError` and `EnvVarsBuildError` holds the
-  cause, and `source()` returns only a cause the text leaves out. A program that
-  prints the whole chain prints each cause once.
-- `ConfigError` messages write keys, directories and lines as plain text.
+- When neither `[app] public` nor `[app] front_controller` is set, the public
+  directory is the first of `public`, `web`, `htdocs` and `www` that contains
+  `index.php`, or `public`.
+- `ripht.toml` can set one of `public` and `front_controller` and an environment
+  variable, a flag or Rust code the other, as long as the pair is valid.
+- `ripht.toml` sections can be inline tables. A file with several mistakes
+  reports the first one in it.
+- `.env` files can use `export`, comments, quotes and escapes, multi-line
+  values, `${NAME}` and a UTF-8 byte-order mark. An error names the file and
+  line and never prints a variable's name or value.
+- `Redactor` hides `PHP_AUTH_USER`, `PHP_AUTH_PW` and `PHP_AUTH_DIGEST` in full,
+  and treats names ending in `pw` as sensitive.
 - `Project::discover` takes a path of only spaces as a directory with that name.
   An empty path is the current directory.
-- When neither `[app] public` nor `[app] front_controller` is explicitly set,
-  `Config` defaults to the first of `public`, `web`, `htdocs`, and `www`
-  containing `index.php` (falling back to `public` / `public/index.php`).
-- `ripht.toml` and an environment variable, CLI flag, or code override can each
-  set one of `public` and `front_controller` as long as the resolved pair is
-  valid.
-- `ripht.toml` sections accept inline tables as well as standard TOML tables.
-- `.env` parsing supports `export`, comments, quotes and escapes, multi-line
-  values, `${NAME}` expansion, and UTF-8 byte-order marks, reporting file and
-  line without printing variable names or secret values.
-- `Redactor` hides `PHP_AUTH_USER`, `PHP_AUTH_PW`, and `PHP_AUTH_DIGEST` in
-  full, and treats names ending in `pw` as sensitive.
-
-### Removed
-
-- **Breaking:** `ConfigOverrides::entry_script`,
-  `ConfigError::ConflictingScripts` and `"config_scripts_conflict"`. Use
-  `front_controller`, relative to the application root.
-- **Breaking:** `ApplicationPlan::new`. Use `Project::into_plan`.
-- **Breaking:** `ProjectRoot::try_from_path`. `Project::discover` and
-  `Project::at` return the project, and `Project::root` its root.
-- **Breaking:** `ComposerProject::declares_requirement`. Search
-  `ComposerProject::requirements`.
-- **Breaking:** `DotenvFile::source`, `DotenvFile::is_required`,
-  `EntrypointPolicy::console_candidates` and
-  `EntrypointPolicy::public_root_candidates`, which returned the values passed
-  to the constructor.
-- **Breaking:** `discover_from`, `ProjectDiscovery`, `ProjectSelection` and
-  `ProjectCandidate`. `Project::discover` reads the Composer project at or above
-  a directory, and `Project::at` reads the one in it.
-- **Breaking:** `ComposerManifestMatch` and
-  `DiscoveryError::CurrentDirectoryNotDirectory`.
-- **Breaking:** `SourceIdentity`, `ApplicationPlan::with_source`,
-  `ApplicationPlan::source` and four `PlanError` variants:
-  `InvalidSourceFingerprint`, `InvalidSourceGeneration`, `SourceRootMismatch`
-  and `SourceAlreadyAttached`.
-- **Breaking:** `EnvVars::history` and `EnvVars::histories`. `EnvVars::get`
-  returns the value in effect, and `EnvVar::source` the layer that set it.
-- **Breaking:** `EnvVars::issues`, `EnvVarIssue`, `EnvVarIssueKind`,
-  `EnvVarIssueSeverity`, `EnvVarsBuilder::issue`,
-  `EnvVarsBuilder::duplicate_keys` and `DuplicateKeyPolicy`. A key set twice in
-  a `.env` file keeps its later value.
-- **Breaking:** `EnvVars::select`, `EnvVarSelection`, `EnvVarPattern`,
-  `EnvVarsView` and `EnvVarInputError::InvalidPattern`. Filter
-  `EnvVars::entries` instead.
-- **Breaking:** `RiphtConfig::to_toml_string` and `ConfigError::NotPortable`.
-  `Config::origin` names the layer that set a value.
 
 ### Fixed
 
-- Console script detection checks `.php` case-insensitively.
-- `[php.ini]` errors never print array values or sensitive directive values
-  (including in `Debug`).
-- Unclosed `${` sequences in `.env` files scan in linear time.
+- A console script is found by its `.php` extension in any letter case.
+- `[php.ini]` errors, `Debug` output included, never print array values or the
+  values of sensitive directives.
+- An unclosed `${` in a `.env` file no longer makes reading it slow.
 - On Windows, errors show a path as `C:\app` instead of `\\?\C:\app`.
 
 ## [0.4.0-beta.13] - 2026-12-28

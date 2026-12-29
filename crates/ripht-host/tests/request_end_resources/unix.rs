@@ -325,7 +325,7 @@ async fn cycle_once(
     let (status, body) = if end == "cancel" {
         let (hold, canceled) = tokio::join!(hold, served.cancel_when_ready(dir));
         canceled?;
-        // The answer shows the script met the cancel; only then may it end.
+        // The response shows the script met the cancel; only then may it end.
         std::fs::write(dir.join("release"), "")?;
         hold?
     } else {
@@ -363,7 +363,7 @@ async fn cycle_once(
     Ok(())
 }
 
-/// `fastcgi_finish_request()` answers the client while the script runs on, and
+/// `fastcgi_finish_request()` responds to the client while the script runs on, and
 /// the next request waits until the script ends.
 async fn early_finish_holds_the_worker(root: &Path, listener: &TcpListener) -> Outcome {
     let served = Served::start(root, u32::MAX, LIMIT).await?;
@@ -381,7 +381,7 @@ async fn early_finish_holds_the_worker(root: &Path, listener: &TcpListener) -> O
     assert_eq!((status, &*body), (200, "held"));
     assert!(
         !dir.join("shutdown").exists(),
-        "the script ended before its client was answered"
+        "the script ended before its client received a response"
     );
 
     let (probe, released) = tokio::join!(served.probe(dir), async {
@@ -424,7 +424,7 @@ fn assert_hold_ended(end: &str, status: u16, body: &[u8]) {
 
 /// The host's open descriptors as `fd=target`, read once they stop
 /// changing and are no more than `fewest`, or after [`LIMIT`]. A connection the host
-/// answered can still be open for a moment after its client reads the end of
+/// responded to can still be open for a moment after its client reads the end of
 /// the response.
 async fn settled_host_descriptors(fewest: Option<&[String]>) -> Outcome<Vec<String>> {
     let until = Instant::now() + LIMIT;

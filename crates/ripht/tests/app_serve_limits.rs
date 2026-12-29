@@ -9,7 +9,11 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ripht::{App, AppServer, HeldStreams, PhpBuild, ServeErrorKind, TrustedProxies};
+use ripht::advanced::serve::PhpBuildServer;
+use ripht::{
+    App, AppServer, Config, ForwardedHeader, HeldStreams, PhpBuild, ProxyNetwork, RunningServer,
+    ServeErrorKind, TrustedProxies,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -39,8 +43,8 @@ if (isset($_GET['bytes'])) {
 echo implode(' ', [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTPS'] ?? 'off', strlen(file_get_contents('php://input'))]);
 ";
 
-/// How long a client waits to see that it is not answered.
-const UNANSWERED: Duration = Duration::from_millis(500);
+/// How long a client waits to see that it receives no response.
+const NO_RESPONSE: Duration = Duration::from_millis(500);
 
 fn main() -> TestResult {
     if ripht::worker::dispatch()? {
@@ -61,12 +65,12 @@ fn main() -> TestResult {
 
     tokio::runtime::Runtime::new()?.block_on(async {
         for separate_build in [false, true] {
-            the_configuration_applies(server(root, separate_build)?).await?;
+            these_settings_apply(server(root, separate_build)?.start().await?).await?;
             a_method_overrides_the_configuration(server(root, separate_build)?).await?;
-            a_timeout_of_zero_is_an_invalid_setting(|| server(root, separate_build)).await?;
+            an_unusable_setting_is_refused(|| server(root, separate_build)).await?;
         }
 
-        Ok(())
+        a_setting_the_configuration_lacks_stays(root).await
     })
 }
 
@@ -84,20 +88,20 @@ fn server(root: &Path, separate_build: bool) -> TestResult<AppServer> {
     })
 }
 
-async fn the_configuration_applies(server: AppServer) -> TestResult {
-    let server = server.start().await?;
+/// The settings of [`SETTINGS`].
+async fn these_settings_apply(server: RunningServer) -> TestResult {
     let address = server.local_address();
 
-    let answer = post(address, 1024).await?;
-    assert!(answer.ends_with("203.0.113.9 on 1024"), "{answer}");
-    let answer = post(address, 1025).await?;
-    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+    let response = post(address, 1024).await?;
+    assert!(response.ends_with("203.0.113.9 on 1024"), "{response}");
+    let response = post(address, 1025).await?;
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
     for (bytes, status) in [(65_536, "200"), (65_537, "502")] {
-        let answer = exchange(address, &format!("GET /?bytes={bytes}"), "").await?;
+        let response = exchange(address, &format!("GET /?bytes={bytes}"), "").await?;
         assert!(
-            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            response.starts_with(&format!("HTTP/1.1 {status}")),
             "{bytes} bytes: {:?}",
-            answer.lines().next()
+            response.lines().next()
         );
     }
 
@@ -113,6 +117,26 @@ async fn the_configuration_applies(server: AppServer) -> TestResult {
     stop(server, control).await
 }
 
+async fn a_setting_the_configuration_lacks_stays(root: &Path) -> TestResult {
+    let bytes = |count| NonZeroUsize::new(count).ok_or("zero");
+    let proxies = TrustedProxies::new(
+        [ProxyNetwork::new([127, 0, 0, 0].into(), 8)?],
+        [ForwardedHeader::For, ForwardedHeader::Proto],
+    );
+    let server = PhpBuildServer::directory(root, PhpBuild::open(root.join("build"))?)
+        .bind(([127, 0, 0, 1], 0).into())
+        .connection_idle_timeout(Duration::from_secs(1))
+        .max_connections(bytes(2)?)
+        .request_body_limit(bytes(1024)?)
+        .response_buffer_limit(bytes(65_536)?)
+        .trusted_proxies(proxies)
+        .http_settings(&Config::builder(root.join("public")).build()?)
+        .start()
+        .await?;
+
+    these_settings_apply(server).await
+}
+
 async fn a_method_overrides_the_configuration(server: AppServer) -> TestResult {
     let server = server
         .request_body_limit(NonZeroUsize::new(2048).ok_or("zero")?)
@@ -122,26 +146,34 @@ async fn a_method_overrides_the_configuration(server: AppServer) -> TestResult {
         .await?;
     let address = server.local_address();
 
-    let answer = post(address, 1025).await?;
-    assert!(answer.ends_with("127.0.0.1 off 1025"), "{answer}");
+    let response = post(address, 1025).await?;
+    assert!(response.ends_with("127.0.0.1 off 1025"), "{response}");
     the_next_client_waits_for([upload(address).await?], address).await?;
 
     let control = server.control();
     stop(server, control).await
 }
 
-async fn a_timeout_of_zero_is_an_invalid_setting(
-    server: impl Fn() -> TestResult<AppServer>,
-) -> TestResult {
-    for refused in [
-        server()?.connection_idle_timeout(Duration::ZERO),
-        server()?.write_timeout(Duration::ZERO),
-        server()?.request_body_timeout(Duration::ZERO),
+async fn an_unusable_setting_is_refused(server: impl Fn() -> TestResult<AppServer>) -> TestResult {
+    let too_large = NonZeroUsize::new(129 << 20).ok_or("zero")?;
+
+    for (refused, reason) in [
+        (server()?.connection_idle_timeout(Duration::ZERO), "zero"),
+        (server()?.write_timeout(Duration::ZERO), "zero"),
+        (server()?.request_body_timeout(Duration::ZERO), "zero"),
+        (
+            server()?.request_body_limit(too_large),
+            "request body limit must be 128M or less, not 135266304",
+        ),
+        (
+            server()?.response_buffer_limit(too_large),
+            "response buffer limit must be 128M or less, not 135266304",
+        ),
     ] {
-        let error = refused.start().await.err().ok_or("a timeout of zero")?;
+        let error = refused.start().await.err().ok_or(reason)?;
 
         assert!(
-            error.to_string().contains("zero")
+            error.to_string().contains(reason)
                 && matches!(error, ripht::Error::Serve(ref error) if error.kind() == ServeErrorKind::Pool),
             "{error:?}"
         );
@@ -158,13 +190,13 @@ async fn the_next_client_waits_for<const COUNT: usize>(
     let mut next = std::pin::pin!(post(address, 1));
 
     assert!(
-        tokio::time::timeout(UNANSWERED, &mut next).await.is_err(),
+        tokio::time::timeout(NO_RESPONSE, &mut next).await.is_err(),
         "{COUNT} open connections left room for another"
     );
     drop(uploads);
 
-    let answer = tokio::time::timeout(Duration::from_secs(20), next).await??;
-    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let response = tokio::time::timeout(Duration::from_secs(20), next).await??;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
     Ok(())
 }
@@ -187,7 +219,7 @@ async fn post(address: SocketAddr, length: usize) -> TestResult<String> {
 
 async fn exchange(address: SocketAddr, request: &str, body: &str) -> TestResult<String> {
     let mut client = TcpStream::connect(address).await?;
-    let mut answer = String::new();
+    let mut response = String::new();
 
     client
         .write_all(
@@ -200,7 +232,7 @@ async fn exchange(address: SocketAddr, request: &str, body: &str) -> TestResult<
             .as_bytes(),
         )
         .await?;
-    client.read_to_string(&mut answer).await?;
+    client.read_to_string(&mut response).await?;
 
-    Ok(answer)
+    Ok(response)
 }

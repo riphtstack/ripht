@@ -218,7 +218,7 @@ impl Default for ProjectSourcePolicy {
 ///
 /// Name an attribute or interface in full, as in `App\Attributes\Inject`, to match that one
 /// however a file imports it. A name without a `\`, as in `Inject`, matches it in every namespace.
-/// Letter case doesn't matter, as in PHP. Write `\Inject` for a class outside any namespace.
+/// Letter case does not matter, as in PHP. Write `\Inject` for a class outside any namespace.
 ///
 /// # Example
 ///

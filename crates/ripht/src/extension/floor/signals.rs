@@ -976,7 +976,7 @@ pub fn exit_by_signal(signal: ObservedSignal) -> ! {
 
 /// Whether this process's watcher is reading the self-pipe. A process spawned
 /// by `ripht_process_run` never observed signals, and a `pcntl_fork` child
-/// inherits the flag but not the watcher thread, so both answer `false`.
+/// inherits the flag but not the watcher thread, so both return `false`.
 fn watcher_is_live() -> bool {
     // SAFETY: `getpid` has no preconditions.
     WATCHING.load(Ordering::Acquire)

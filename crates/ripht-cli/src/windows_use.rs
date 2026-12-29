@@ -27,7 +27,7 @@ use crate::locations::{
     settings_problem,
 };
 use crate::prefix_store::PrefixStore;
-use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source, printable};
 use crate::project::{cargo, project_build, project_file, set_project_build};
 use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
 use crate::unusable_build::use_here;
@@ -47,7 +47,7 @@ pub(crate) fn select(
     if args.global && args.options.build_store.is_some() {
         return Err(failed(Problem::reported(
             CliProblemCode::GlobalBuildStoreConflict,
-            "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+            "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute path to change where Ripht keeps its global builds.",
         )));
     }
     let (config, store_root) = if args.global {
@@ -70,7 +70,7 @@ pub(crate) fn select(
         failed(Problem::io(
             CliProblemCode::BuildStoreUnavailable,
             format!(
-                "Ripht couldn't open its PHP builds in '{}'.",
+                "Ripht could not open its PHP builds in '{}'.",
                 php_path(&store_root).display()
             ),
             &error,
@@ -104,17 +104,16 @@ struct UseCommand {
 
 impl UseCommand {
     fn choose(&self, requested: &str, global: bool) -> Result<(), Box<dyn Error>> {
-        let name = BuildName::parse(requested).map_err(|error| {
+        let name = BuildName::parse(requested).map_err(|_| {
             self.problem(
                 None,
                 Problem::reported(
                     CliProblemCode::SelectorInvalid,
                     format!(
-                        "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.",
-                        requested.escape_default()
+                        "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.",
+                        printable(requested)
                     ),
-                )
-                .debug(error),
+                ),
             )
         })?;
         let project = self.project.as_deref().filter(|_| !global);
@@ -167,7 +166,7 @@ impl UseCommand {
                 Some(ProblemPhase::Config),
                 Problem::io(
                     CliProblemCode::ConfigWriteFailed,
-                    format!("Ripht couldn't save '{}'.", file.display()),
+                    format!("Ripht could not save '{}'.", file.display()),
                     &error,
                 ),
             )
@@ -210,7 +209,7 @@ impl UseCommand {
         };
         let fail = |error: io::Error| {
             let code = CliProblemCode::PhpDownloadFailed;
-            let what = format!("Ripht couldn't download PHP {requested}.");
+            let what = format!("Ripht could not download PHP {requested}.");
             let problem = if error.kind() == io::ErrorKind::InvalidData {
                 Problem::reported(code, format!("{what} {error}"))
             } else {
@@ -318,7 +317,7 @@ impl UseCommand {
             Some(ProblemPhase::Config),
             Problem::reported(
                 CliProblemCode::ConfigWriteFailed,
-                format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
+                format!("Ripht could not connect Cargo to '{}'.", file.display()),
             )
             .external(Source::Cargo, error),
         )
@@ -341,7 +340,7 @@ impl UseCommand {
                     Some(ProblemPhase::Config),
                     Problem::io(
                         CliProblemCode::ConfigInvalid,
-                        format!("Ripht couldn't read '{}'.", file.display()),
+                        format!("Ripht could not read '{}'.", file.display()),
                         &error,
                     ),
                 )
@@ -448,14 +447,17 @@ impl UseCommand {
     }
 
     fn store_failed(&self, error: &io::Error) -> Box<dyn Error> {
-        self.problem(
-            None,
+        let code = CliProblemCode::BuildStoreUnavailable;
+        let problem = if error.kind() == io::ErrorKind::InvalidData {
+            Problem::reported(code, error.to_string())
+        } else {
             Problem::io(
-                CliProblemCode::BuildStoreUnavailable,
-                "Ripht couldn't read or update its PHP builds.",
+                code,
+                "Ripht could not read or update its PHP builds.",
                 error,
-            ),
-        )
+            )
+        };
+        self.problem(None, problem)
     }
 
     fn problem(&self, phase: Option<ProblemPhase>, problem: Problem) -> Box<dyn Error> {

@@ -90,7 +90,7 @@ async fn verify(app: App, root: &Path) -> Result<(), Box<dyn Error>> {
     let (pid, traced) = request(address, "/", true, &mut facts).await?;
     assert_ne!(
         pid, traced_pid,
-        "a sampled request doesn't wait for the busy traced worker"
+        "a sampled request does not wait for the busy traced worker"
     );
     assert!(!traced);
     assert_eq!(server.control().snapshot()?.trace_demoted(), 1);

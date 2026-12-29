@@ -2,7 +2,7 @@ use std::os::fd::AsRawFd;
 
 use super::*;
 
-fn generation() -> NonZeroU64 {
+fn run_id() -> NonZeroU64 {
     NonZeroU64::new(7).unwrap()
 }
 
@@ -22,7 +22,7 @@ async fn next(receiver: &FailureReceiver) -> FailureNotice {
 
 #[test]
 fn credentials_remain_private_and_socket_descriptors_do_not_survive_exec() {
-    let listener = FailureListener::bind(generation()).unwrap();
+    let listener = FailureListener::bind(run_id()).unwrap();
     let sender = FailureSender::connect(listener.credentials()).unwrap();
 
     assert_eq!(
@@ -51,7 +51,7 @@ fn credentials_remain_private_and_socket_descriptors_do_not_survive_exec() {
 
 #[test]
 fn authenticated_codes_and_saturated_reports_enable_shutdown() {
-    let listener = FailureListener::bind(generation()).unwrap();
+    let listener = FailureListener::bind(run_id()).unwrap();
     let sender = FailureSender::connect(listener.credentials()).unwrap();
     let mut pending = false;
 
@@ -77,7 +77,7 @@ fn authenticated_codes_and_saturated_reports_enable_shutdown() {
 
 #[test]
 fn saturated_unauthenticated_packets_are_integrity_failures_not_silent_drops() {
-    let listener = FailureListener::bind(generation()).unwrap();
+    let listener = FailureListener::bind(run_id()).unwrap();
     let invalid = UnixDatagram::unbound().unwrap();
 
     invalid.set_nonblocking(true).unwrap();
@@ -119,10 +119,10 @@ fn saturated_unauthenticated_packets_are_integrity_failures_not_silent_drops() {
 }
 
 #[test]
-fn stale_generations_tokens_and_oversized_packets_cannot_claim_a_reason() {
+fn stale_run_ids_tokens_and_oversized_packets_cannot_claim_a_reason() {
     runtime().block_on(async {
         for corruption in 0..4 {
-            let listener = FailureListener::bind(generation()).unwrap();
+            let listener = FailureListener::bind(run_id()).unwrap();
             let raw = UnixDatagram::unbound().unwrap();
 
             raw.connect(listener.credentials().path()).unwrap();
@@ -150,7 +150,7 @@ fn stale_generations_tokens_and_oversized_packets_cannot_claim_a_reason() {
 
 #[test]
 fn closed_peer_is_a_delivery_error_not_coalescing_or_eof() {
-    let listener = FailureListener::bind(generation()).unwrap();
+    let listener = FailureListener::bind(run_id()).unwrap();
     let sender = FailureSender::connect(listener.credentials()).unwrap();
 
     drop(listener);
@@ -160,7 +160,7 @@ fn closed_peer_is_a_delivery_error_not_coalescing_or_eof() {
 
 #[test]
 fn startup_credentials_round_trip_without_loss_or_relaxing_validation() {
-    let listener = FailureListener::bind(generation()).unwrap();
+    let listener = FailureListener::bind(run_id()).unwrap();
     let credentials = listener.credentials();
     let restored = FailureCredentials::from_transport(
         credentials.path().to_owned(),
@@ -174,7 +174,7 @@ fn startup_credentials_round_trip_without_loss_or_relaxing_validation() {
     assert!(
         FailureCredentials::from_transport(
             PathBuf::from("relative"),
-            generation(),
+            run_id(),
             &credentials.token_hex()
         )
         .is_err()
@@ -183,7 +183,7 @@ fn startup_credentials_round_trip_without_loss_or_relaxing_validation() {
     assert!(
         FailureCredentials::from_transport(
             credentials.path().to_owned(),
-            generation(),
+            run_id(),
             &"g".repeat(64)
         )
         .is_err()
@@ -192,7 +192,7 @@ fn startup_credentials_round_trip_without_loss_or_relaxing_validation() {
 
 #[test]
 fn sender_supports_other_threads_without_mutating_shared_state() {
-    let listener = FailureListener::bind(generation()).unwrap();
+    let listener = FailureListener::bind(run_id()).unwrap();
     let sender = std::sync::Arc::new(FailureSender::connect(listener.credentials()).unwrap());
     let thread_sender = sender.clone();
 
@@ -210,7 +210,7 @@ fn sender_supports_other_threads_without_mutating_shared_state() {
 
 #[test]
 fn final_receive_observes_queued_packet_without_reactor_poll() {
-    let listener = FailureListener::bind(generation()).unwrap();
+    let listener = FailureListener::bind(run_id()).unwrap();
     let sender = FailureSender::connect(listener.credentials()).unwrap();
 
     runtime().block_on(async {

@@ -9,10 +9,10 @@ use axum::body::Bytes;
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use ripht_host::{
-    DynamicRequest, FrameBytes, HostCall, HostCalls, HostFact, HostRouterConfig, MountPrefix,
-    PhpResponseEvent, PoolConfig, ProcessModel, ResolverConfig, RouteMount, RouteMountError,
-    RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase,
-    ShutdownRequest, TracePatterns, WorkerCommand, WorkerCount, WorkerState,
+    DynamicRequest, FrameBytes, HostCall, HostCalls, HostFact, HostRouterConfig, MAX_BODY_BYTES,
+    MountPrefix, PhpResponseEvent, PoolConfig, ProcessModel, ResolverConfig, RouteMount,
+    RouteMountError, RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder,
+    ShutdownPhase, ShutdownRequest, TracePatterns, WorkerCommand, WorkerCount, WorkerState,
 };
 use ripht_php_worker::HostDecision;
 use serde::Serialize;
@@ -193,29 +193,46 @@ async fn an_unusable_write_timeout_is_refused_before_binding_or_starting_workers
 }
 
 #[tokio::test]
-async fn a_zero_request_body_timeout_is_refused_before_binding_or_starting_workers() {
+async fn an_unusable_body_limit_is_refused_before_binding_or_starting_workers() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("occupied listener");
-    let builder = || {
-        ServerBuilder::unbound(
-            config(),
-            vec![command(&marker)],
-            init(),
-            resolver(&temp),
-            || TestAdapter,
-            router().request_body_timeout(Duration::ZERO),
-        )
-    };
+    let too_large = MAX_BODY_BYTES.checked_add(1).expect("a larger body");
     let address = occupied.local_addr().expect("occupied address");
 
-    let server = builder().bind(address).start().await;
-    assert!(matches!(server, Err(ServeError::RequestBodyTimeout)));
+    for (router, refusal) in [
+        (
+            router().request_body_timeout(Duration::ZERO),
+            "request body timeout must be greater than zero",
+        ),
+        (
+            router().request_body_limit(too_large),
+            "request body limit must be 128M or less, not 134217729",
+        ),
+        (
+            router().response_buffer_limit(too_large),
+            "response buffer limit must be 128M or less, not 134217729",
+        ),
+    ] {
+        let builder = || {
+            ServerBuilder::unbound(
+                config(),
+                vec![command(&marker)],
+                init(),
+                resolver(&temp),
+                || TestAdapter,
+                router.clone(),
+            )
+        };
 
-    let pool = builder().start_pool().await;
-    assert!(matches!(pool, Err(ServeError::RequestBodyTimeout)));
+        let server = builder().bind(address).start().await.err();
+        assert_eq!(server.expect(refusal).to_string(), refusal);
+
+        let pool = builder().start_pool().await.err();
+        assert_eq!(pool.expect(refusal).to_string(), refusal);
+    }
     assert!(marker_pids(&marker).is_empty());
 }
 
@@ -342,7 +359,7 @@ async fn control_stops_listener_and_reaps_workers() {
 }
 
 /// PHP asks the host to drain twice inside one request. The first starts the
-/// graceful shutdown, the second is answered with the first outcome, the
+/// graceful shutdown, the second receives the first outcome, the
 /// request itself finishes, and then the listener is gone and every worker is
 /// reaped.
 #[tokio::test]
@@ -485,7 +502,7 @@ async fn a_worker_flooding_host_requests_is_bounded_by_the_request_deadline() {
             serde_json::from_str::<Vec<HostDecision>>(&body).as_deref(),
             Ok([HostDecision::Status(_)])
         ),
-        "the other worker answered its own host request: {body}"
+        "the other worker responded to its own host request: {body}"
     );
     assert!(
         !flooded.is_finished(),
@@ -524,7 +541,7 @@ impl Drop for DropFlag {
     }
 }
 
-/// One worker serves three host calls in turn. The first handler answers while
+/// One worker serves three host calls in turn. The first handler responds while
 /// the host's read of the worker's next frame is half done, and the read
 /// finishes intact. The second call's client leaves mid-call: the worker learns
 /// it from the host, stops waiting, and its next frame makes the host drop the
@@ -1000,13 +1017,78 @@ async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
     assert_all_reaped(&marker);
 }
 
+/// The body is taken off the connection, which is ready for the next request.
+#[tokio::test]
+async fn the_status_path_of_a_transformed_router_refuses_an_upload() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        config(),
+        vec![command(&temp.path().join("pids"))],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router().with_status_path("/status").expect("status path"),
+    )
+    .router_transform(|router| router)
+    .start()
+    .await
+    .expect("running server");
+    let mut facts = server.control().subscribe_facts();
+    let mut client = tokio::net::TcpStream::connect(server.local_address())
+        .await
+        .expect("client connection");
+    let body = vec![b'x'; 4 * 1024 * 1024];
+    let head = format!(
+        "POST /status HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+
+    client.write_all(head.as_bytes()).await.expect("request");
+    client.write_all(&body).await.expect("the whole upload");
+    client
+        .write_all(b"GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("the next request");
+    let mut responses = String::new();
+    tokio::time::timeout(LIMIT, client.read_to_string(&mut responses))
+        .await
+        .expect("response deadline")
+        .expect("responses");
+
+    assert!(
+        responses.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+        "{responses}"
+    );
+    assert!(
+        responses.contains("\r\nallow: GET, HEAD\r\n"),
+        "{responses}"
+    );
+    assert!(responses.ends_with(":/next"), "{responses}");
+
+    server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("shutdown");
+    let refusals = std::iter::from_fn(|| facts.try_receive().ok())
+        .filter(|fact| {
+            matches!(
+                fact,
+                HostFact::RequestCompleted(request)
+                    if request.path == "/status" && request.status_code == 405
+            )
+        })
+        .count();
+    assert_eq!(refusals, 1);
+}
+
 /// A mounted router that carries its own `.fallback` is nested beside the
-/// host's PHP fallback, and each answers only its own paths.
+/// host's PHP fallback, and each responds only to its own paths.
 ///
-/// The smoke worker answers a PHP request with `generation-<n>:<path>`, so a
+/// The smoke worker responds to a PHP request with `generation-<n>:<path>`, so a
 /// body in that shape proves the request reached the worker and not a mount.
 #[tokio::test]
-async fn a_mount_with_its_own_fallback_and_the_php_application_answer_their_own_paths() {
+async fn a_mount_with_its_own_fallback_and_the_php_application_respond_to_their_own_paths() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let mounted = Router::new()

@@ -132,7 +132,9 @@ fn ensure_own_release(
         ),
     );
     #[cfg(windows)]
-    let problem = problem.advice("Get that one from https://github.com/riphtstack/ripht/releases.");
+    let problem = problem.advice(
+        "Download the matching Ripht release from https://github.com/riphtstack/ripht/releases.",
+    );
     #[cfg(unix)]
     let problem = {
         let source = source.display().to_string();
@@ -539,7 +541,7 @@ fn file_problem(json: bool, path: &Path, error: &io::Error) -> Box<dyn Error> {
         Some(ProblemPhase::Link),
         Problem::io(
             CliProblemCode::LinkFailed,
-            format!("Ripht couldn't set up '{}'.", path.display()),
+            format!("Ripht could not set up '{}'.", path.display()),
             error,
         ),
     )

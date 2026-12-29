@@ -458,7 +458,7 @@ impl ProjectIndex {
     }
 
     /// Reads the indexed files again for the tokens matching `query`, with an error for each file
-    /// whose tokens can't be those of this index.
+    /// whose tokens cannot be those of this index.
     pub(crate) fn read_tokens(
         &self,
         query: &TokenQuery,
@@ -568,7 +568,7 @@ impl ProjectSources {
                 Ok(path) => paths.push(path),
                 Err(path) => errors.push(file_error(
                     Path::new(&path),
-                    "the file name isn't UTF-8".to_string(),
+                    "the file name is not UTF-8".to_string(),
                 )),
             }
         }
@@ -799,7 +799,7 @@ fn normalize_root(root: &Path) -> Result<CanonicalRoot, SourceError> {
 
 /// Lists all PHP source files under `root` allowed by `policy`, sorted by path.
 ///
-/// Symlinks are never followed and never listed. A directory that can't be read is left out;
+/// Symlinks are never followed and never listed. A directory that cannot be read is left out;
 /// [`SourceEngine::index`](crate::SourceEngine::index) lists it in [`ProjectIndex::errors`].
 /// Traversal uses `policy` explicitly and ignores `.gitignore`.
 ///
@@ -808,7 +808,7 @@ fn normalize_root(root: &Path) -> Result<CanonicalRoot, SourceError> {
 /// # Errors
 ///
 /// Returns [`SourceError::InvalidRoot`] if `root` is empty, missing, or not a directory, or
-/// [`SourceError::Io`] if it can't be read.
+/// [`SourceError::Io`] if it cannot be read.
 pub fn project_php_files(
     root: &Path,
     vendor_scope: VendorScope,

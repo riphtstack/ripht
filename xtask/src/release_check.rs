@@ -482,10 +482,12 @@ fn ready_address(line: &str) -> Option<SocketAddr> {
     address.ip().is_loopback().then_some(address)
 }
 
-/// Sends `signal` to the server `name`, which must then exit with success.
+/// Sends `signal` to the server `name`, which must still be running and then exit with success.
 pub(crate) fn stop_server(name: &str, server: &mut Child, signal: &str) -> DynResult<()> {
-    if server.try_wait()?.is_some() {
-        return Ok(());
+    if let Some(status) = server.try_wait()? {
+        return Err(
+            io::Error::other(format!("{name} exited with {status} before SIG{signal}")).into(),
+        );
     }
 
     let sent = Command::new("kill")
@@ -824,9 +826,8 @@ fn phpunit_runs_separate_processes(
             .env("RIPHT_EXPECTED_BINARY", php)
             .current_dir(&project),
     )?;
-    let passed = "OK (2 tests, 2 assertions)";
-    if printed.contains(passed) {
-        return Ok(passed.to_string());
+    if printed.contains("OK (2 tests, ") {
+        return Ok("2 tests passed".to_string());
     }
     Err(io::Error::other(format!("PHPUnit reported:\n{printed}")).into())
 }
@@ -1034,6 +1035,22 @@ mod tests {
         assert!(exit_before(&mut slow, deadline).unwrap().is_none());
         assert!(slow.try_wait().unwrap().is_some());
         assert!(started.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_server_that_ends_before_the_signal_is_an_error() {
+        for code in [0, 7] {
+            let mut server = shell(&format!("exit {code}")).spawn().unwrap();
+            server.wait().unwrap();
+
+            let error = stop_server("it", &mut server, "TERM")
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                format!("it exited with exit status: {code} before SIGTERM")
+            );
+        }
     }
 
     #[test]

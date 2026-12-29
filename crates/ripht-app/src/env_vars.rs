@@ -835,7 +835,7 @@ impl DotenvValue {
 /// The `NAME` of a `${NAME}` that `text` starts with.
 fn reference_name(text: &[u8]) -> Option<&str> {
     let text = text.strip_prefix(b"${")?;
-    // Stops at `$` too, so a long row of unclosed `${` isn't searched to its end for each one.
+    // Stops at `$` too, so a long row of unclosed `${` is not searched to its end for each one.
     let length = text.iter().position(|byte| matches!(byte, b'}' | b'$'))?;
     if text[length] == b'$' {
         return None;
@@ -961,7 +961,7 @@ pub enum EnvVarInputError {
         /// One-based line number.
         line: u32,
     },
-    /// A value in a `.env` file can't be read.
+    /// A value in a `.env` file cannot be read.
     ///
     /// The message leaves the name out, because a line of an unquoted secret
     /// that contains `=` reads as a name too.
@@ -973,12 +973,12 @@ pub enum EnvVarInputError {
         line: u32,
         /// The variable's name.
         key: EnvVarKey,
-        /// Why its value can't be read.
+        /// Why its value cannot be read.
         problem: DotenvProblem,
     },
 }
 
-/// Why a value in a `.env` file can't be read.
+/// Why a value in a `.env` file cannot be read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DotenvProblem {

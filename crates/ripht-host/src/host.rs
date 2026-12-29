@@ -298,13 +298,6 @@ impl PhpTrace {
         }
     }
 
-    /// The trace with its functions' argument and return types.
-    #[must_use]
-    pub fn with_types(mut self, types: Vec<TraceFunctionTypes>) -> Self {
-        self.types = types;
-        self
-    }
-
     /// The name of a node, or `"<unknown>"` if its index is out of range.
     #[must_use]
     pub fn name_of(&self, node: &PhpTraceNode) -> &str {
@@ -1277,7 +1270,7 @@ impl HostControl {
         &self.drain
     }
 
-    /// Builds the port that answers this host's worker-initiated requests.
+    /// Builds the port that responds to this host's worker-initiated requests.
     ///
     /// The port holds only weak handles to the control channel and the
     /// listener stop. A strong sender in a port would keep the supervisor's
@@ -1336,9 +1329,12 @@ impl HostControl {
     ///
     /// - [`RollError::NotRunning`](crate::RollError::NotRunning) — the host
     ///   is draining or stopped, or begins to during the roll.
+    /// - [`RollError::PublicRoot`](crate::RollError::PublicRoot) — the
+    ///   configured public root cannot be served. No worker stops.
     /// - [`RollError::ReplacementFailed`](crate::RollError::ReplacementFailed)
-    ///   — a new template or replacement failed to start, or templates were
-    ///   lost during the roll. No further worker stops.
+    ///   — a new template or replacement failed to start, a replacement ended
+    ///   before its first request, or templates were lost during the roll. No
+    ///   further worker stops.
     /// - [`RollError::Runtime`](crate::RollError::Runtime) — the supervisor is
     ///   gone.
     pub async fn roll_workers(
@@ -1681,7 +1677,7 @@ struct Work<P> {
     canceled: watch::Receiver<Option<WorkerStopReason>>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
     worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
-    /// Answers the worker's host requests; a request without one is refused
+    /// Responds to the worker's host requests; a request without one is refused
     /// with `NotSupported`.
     host_port: Option<HostRequestPort>,
     observer: ObserverLease,

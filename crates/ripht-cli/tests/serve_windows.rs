@@ -93,11 +93,11 @@ if (isset($_GET['hold'])) {
 }
 if (isset($_GET['child'])) {
     $run = ripht_process_run();
-    $answer = '';
+    $response = '';
     while (($read = ripht_fd_read($run['handle'], 1024))['ok'] && $read['data'] !== '') {
-        $answer .= $read['data'];
+        $response .= $read['data'];
     }
-    echo $answer, '|', json_encode(ripht_process_reap($run['pid']));
+    echo $response, '|', json_encode(ripht_process_reap($run['pid']));
     return;
 }
 echo file_exists('index.php') ? 'ready' : 'no index.php in ' . getcwd();
@@ -981,7 +981,7 @@ fn closing_the_console_lets_the_children_of_a_request_finish() {
 }
 
 /// Stops a server while a page waits for its PHP child, which waits for a child of
-/// its own. Both are on the server's console, and the page gets their whole answer.
+/// its own. Both are on the server's console, and the page gets their whole response.
 /// `stop` returns `false` when this console cannot run the scenario.
 fn assert_children_finish(flags: u32, stop: impl FnOnce(&Server) -> bool) {
     let release = Release::new();
@@ -1269,18 +1269,18 @@ impl Server {
 
     fn wait_until_ready(&mut self) {
         let deadline = Instant::now() + DEADLINE;
-        let mut answer = Err("no request sent".to_owned());
-        while answer.as_deref() != Ok("ready") {
+        let mut response = Err("no request sent".to_owned());
+        while response.as_deref() != Ok("ready") {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("the server ended with {status}\n{}", self.log());
             }
             assert!(
                 Instant::now() < deadline,
-                "the server never served: {answer:?}\n{}",
+                "the server never served: {response:?}\n{}",
                 self.log()
             );
             thread::sleep(Duration::from_millis(50));
-            answer = get_within(self.address, "/", Duration::from_secs(2));
+            response = get_within(self.address, "/", Duration::from_secs(2));
         }
     }
 

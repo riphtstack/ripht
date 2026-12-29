@@ -32,7 +32,7 @@ use super::{Session, StoreError, add::extract_release_source, download::source_a
 use crate::build_args::BuildArgs;
 use crate::bundled::{Validator, ensure_php_build};
 use crate::locations::{home_problem, ripht_home};
-use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source, printable};
 
 const SPACE_BYTES: u128 = 4 * 1024 * 1024 * 1024;
 const CRAFT_LIMIT: u64 = 256 * 1024;
@@ -66,7 +66,7 @@ impl Session {
         let craft = read_craft(&args.craft).map_err(|error| {
             inputs(Problem::io(
                 CliProblemCode::CraftUnreadable,
-                format!("Ripht couldn't read '{}'.", args.craft.display()),
+                format!("Ripht could not read '{}'.", args.craft.display()),
                 &error,
             ))
         })?;
@@ -135,7 +135,7 @@ impl Session {
         let launcher = env::current_exe().map_err(|error| {
             inputs(Problem::io(
                 CliProblemCode::PhpExecutableMissing,
-                "Ripht couldn't find its running executable.",
+                "Ripht could not find its running executable.",
                 &error,
             ))
         })?;
@@ -154,7 +154,7 @@ impl Session {
             .map_err(|error| {
                 inputs(Problem::io(
                     CliProblemCode::PhpBuildFailed,
-                    "Ripht couldn't start the PHP build.",
+                    "Ripht could not start the PHP build.",
                     &error,
                 ))
             })?;
@@ -205,7 +205,7 @@ impl Session {
         }
 
         let archive = source_archive(&home, !self.json).map_err(|error| {
-            let message = "Ripht couldn't download its Rust source.";
+            let message = "Ripht could not download its Rust source.";
             let problem = if error.kind() == io::ErrorKind::InvalidData {
                 Problem::reported(
                     CliProblemCode::SourceDownloadFailed,
@@ -221,9 +221,8 @@ impl Session {
                 Some(crate::problem::ProblemPhase::Download),
                 Problem::reported(
                     CliProblemCode::SourceArchiveInvalid,
-                    "Ripht couldn't open the downloaded Rust source.",
-                )
-                .debug(error),
+                    format!("Ripht could not open the downloaded Rust source: {error}."),
+                ),
             )
         })?;
         let artifact = scratch.path().join("artifact");
@@ -244,7 +243,7 @@ impl Session {
                         Some(crate::problem::ProblemPhase::Tools),
                         Problem::reported(
                             CliProblemCode::CompilerUnavailable,
-                            "Ripht couldn't use the native C build tools.",
+                            "Ripht could not use the native C build tools.",
                         )
                         .external(Source::Os, error),
                     )
@@ -340,7 +339,7 @@ impl Session {
                 Some(crate::problem::ProblemPhase::Inputs),
                 Problem::io(
                     CliProblemCode::PhpBuildFailed,
-                    format!("Ripht couldn't open '{}'.", home.display()),
+                    format!("Ripht could not open '{}'.", home.display()),
                     &error,
                 ),
             )
@@ -402,7 +401,7 @@ impl Session {
             let mut problem = Problem::reported(
                 CliProblemCode::WorkerBuildFailed,
                 format!(
-                    "Cargo couldn't link Ripht with the new PHP build. See '{}'.",
+                    "Cargo could not link Ripht with the new PHP build. See '{}'.",
                     log.display()
                 ),
             );
@@ -459,7 +458,7 @@ impl Session {
             Some(crate::problem::ProblemPhase::Build),
             Problem::reported(
                 CliProblemCode::PhpBuildFailed,
-                format!("Ripht couldn't {operation}. See '{}'.", log.display()),
+                format!("Ripht could not {operation}. See '{}'.", log.display()),
             )
             .debug(error),
         )
@@ -470,11 +469,11 @@ impl Session {
         log: &Path,
         error: static_php_cli::SourceBuildError,
     ) -> Box<dyn Error> {
-        let message = format!("Ripht couldn't build PHP. See '{}'.", log.display());
+        let message = format!("Ripht could not build PHP. See '{}'.", log.display());
         let problem = match error {
             static_php_cli::SourceBuildError::Probe { operation, detail } => Problem::reported(
                 CliProblemCode::PhpBuildFailed,
-                format!("Ripht couldn't {operation}. See '{}'.", log.display()),
+                format!("Ripht could not {operation}. See '{}'.", log.display()),
             )
             .external(Source::Spc, detail),
             static_php_cli::SourceBuildError::Php(_)
@@ -563,10 +562,7 @@ fn source_problem(
     found: Option<&str>,
 ) -> Problem {
     let message = match found {
-        Some(version) => format!(
-            "{error} It reports static-php-cli {}.",
-            version.escape_default()
-        ),
+        Some(version) => format!("{error} It reports static-php-cli {}.", printable(version)),
         None => error.to_string(),
     };
     let mut problem = Problem::reported(CliProblemCode::SpcSourceInvalid, message);
@@ -640,7 +636,7 @@ async fn ensure_cargo_version(cargo: &Path) -> Result<(), Box<Problem>> {
         Problem::reported(
             CliProblemCode::CargoVersionUnavailable,
             format!(
-                "Ripht couldn't check the version of Cargo at '{}'. Run that executable with --version.",
+                "Ripht could not check the version of Cargo at '{}'. Run that executable with --version.",
                 cargo.display()
             ),
         )
@@ -680,7 +676,7 @@ async fn ensure_cargo_version(cargo: &Path) -> Result<(), Box<Problem>> {
             "Ripht needs Cargo {} or later. The Cargo at '{}' reported '{}'.",
             env!("CARGO_PKG_RUST_VERSION"),
             cargo.display(),
-            found.escape_default()
+            printable(found)
         ),
     )))
 }
@@ -823,7 +819,7 @@ mod tests {
                 if let Some(status) = self.child.try_wait().unwrap() {
                     return status;
                 }
-                assert!(Instant::now() < deadline, "Ctrl-C didn't end the process");
+                assert!(Instant::now() < deadline, "Ctrl-C did not end the process");
                 thread::sleep(Duration::from_millis(20));
             }
         }
@@ -913,7 +909,7 @@ mod tests {
 
         let selection = store.select_named(&name, lease.build_id());
 
-        panic!("Ctrl-C didn't end the selection: {selection:?}");
+        panic!("Ctrl-C did not end the selection: {selection:?}");
     }
 
     #[tokio::test]

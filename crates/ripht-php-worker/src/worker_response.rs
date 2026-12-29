@@ -172,7 +172,7 @@ where
         self.complete_report(completed, trace, worker_report(report))
     }
 
-    /// Emits `RequestDone` for a request answered before PHP ran (for example,
+    /// Emits `RequestDone` for a request that returned a response before PHP ran (for example,
     /// a `400` or `500` mapping error).
     ///
     /// The caller must finish or abort the [`WorkerResponseSink`] and call
@@ -553,7 +553,7 @@ where
         }
     }
 
-    /// Drops what the router buffered and tells the host it answers the
+    /// Drops what the router buffered and tells the host it will respond to the
     /// request. A streamed head is already sent, and the response stands.
     fn decline(&mut self) {
         let mut state = match lock(&self.shared.state) {

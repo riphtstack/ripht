@@ -131,7 +131,7 @@ impl ShutdownRequest {
     ///
     /// It does not wait for WebSockets or other event streams, whose clients
     /// have to connect again anyway. They close within a second, or with the
-    /// last answer under way on the same HTTP/2 connection. A PHP script that
+    /// last response under way on the same HTTP/2 connection. A PHP script that
     /// writes one learns of it as if its client had left.
     pub fn graceful() -> ShutdownRequestBuilder {
         ShutdownRequestBuilder {

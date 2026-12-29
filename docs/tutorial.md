@@ -183,7 +183,7 @@ mkdir deploy && cp target/release/hello-host deploy/ && cp -R hello deploy/
 cd deploy && ./hello-host
 ```
 
-Then `curl 'http://127.0.0.1:8747/hello?name=Rust'` answers `{"hello":"Rust"}` again. The `deploy/` directory runs on another machine of the same platform with no PHP installed there. [Shipping](shipping.md) covers what changes for a real server and how to build PHP with your own extensions.
+Then `curl 'http://127.0.0.1:8747/hello?name=Rust'` returns `{"hello":"Rust"}` again. The `deploy/` directory runs on another machine of the same platform with no PHP installed there. [Shipping](shipping.md) covers what changes for a real server and how to build PHP with your own extensions.
 
 ## Where next
 

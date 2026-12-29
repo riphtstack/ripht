@@ -64,15 +64,17 @@ fn an_unreadable_application_names_the_os_error() {
     assert_eq!(report["error"]["code"], "application_unavailable");
     assert_eq!(report["error"]["source"], "os");
     assert!(report["error"]["detail"].is_string());
-    assert_eq!(report["error"]["message"], "Ripht couldn't open 'missing'.");
+    assert_eq!(
+        report["error"]["message"],
+        "Ripht could not open 'missing'."
+    );
 }
 
 #[test]
 fn an_error_that_leaves_out_its_cause_says_how_to_see_it() {
     let temp = tempdir().unwrap();
     let home = temp.path().join("home");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "[spc").unwrap();
+    fs::create_dir_all(home.join("builds/names.toml")).unwrap();
     let command = |arguments: &[&str], debug: &str| {
         let output = ripht_command(temp.path())
             .env("RIPHT_HOME", &home)
@@ -85,17 +87,80 @@ fn an_error_that_leaves_out_its_cause_says_how_to_see_it() {
     };
     let hint = "Set RIPHT_DEBUG=1 and run the command again to see the cause.";
 
-    let hidden = command(&["spc", "--version"], "0");
+    let hidden = command(&["builds"], "0");
     assert!(hidden.contains(hint), "{hidden}");
-    assert!(!hidden.contains("TOML parse error"), "{hidden}");
-    let shown = command(&["spc", "--version"], "1");
-    assert!(shown.contains("TOML parse error"), "{shown}");
+    assert!(!hidden.contains("names.toml"), "{hidden}");
+    let shown = command(&["builds"], "1");
+    assert!(shown.contains("names.toml"), "{shown}");
     assert!(!shown.contains(hint), "{shown}");
 
     let explained = command(&["--config", "missing.toml", "builds"], "0");
     assert!(!explained.contains(hint), "{explained}");
     let usage = command(&["serve", "--bogus"], "0");
     assert!(!usage.contains(hint), "{usage}");
+}
+
+#[test]
+fn invalid_settings_are_named_with_their_file_and_line() {
+    let temp = tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    fs::write(&config, "[spc]\npath =\n").unwrap();
+    let output = ripht_command(temp.path())
+        .env("RIPHT_HOME", temp.path())
+        .args(["spc", "--version"])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "error: Your Ripht settings contain invalid TOML. Check '{}'.\n  TOML parse error at line 2, column 7: string values must be quoted, expected literal string\n",
+            config.display()
+        )
+    );
+}
+
+#[test]
+fn a_damaged_build_record_is_named_with_the_way_out() {
+    let temp = tempdir().unwrap();
+    let builds = temp.path().canonicalize().unwrap().join("builds");
+    fs::create_dir(&builds).unwrap();
+    let refused = |arguments: &[&str]| {
+        let output = ripht_command(temp.path())
+            .env("RIPHT_HOME", temp.path())
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    for (record, reason) in [
+        (
+            "'8.5.14' =\n",
+            "TOML parse error at line 1, column 11: string values must be quoted, expected literal string",
+        ),
+        ("'8.5.14' = 3\n", "expected a build ID"),
+    ] {
+        fs::write(builds.join("names.toml"), record).unwrap();
+        assert_eq!(
+            refused(&["builds"]),
+            format!(
+                "error: The list of your PHP builds in '{}' is damaged: {reason}. Correct the file, or delete it and install your builds again with `ripht use` or `ripht add`.\n",
+                builds.join("names.toml").display()
+            )
+        );
+    }
+
+    fs::remove_file(builds.join("names.toml")).unwrap();
+    fs::write(builds.join("selection.toml"), "name = 3\n").unwrap();
+    assert_eq!(
+        refused(&["use"]),
+        format!(
+            "error: The record of your default PHP build in '{}' is damaged: expected a build name. Delete the file and choose your default again with `ripht use <version> --global`.\n",
+            builds.join("selection.toml").display()
+        )
+    );
 }
 
 #[test]
@@ -112,6 +177,20 @@ fn a_store_that_cannot_be_read_is_named() {
     assert_eq!(report["error"]["code"], "store_failed");
     let message = report["error"]["message"].as_str().unwrap();
     assert!(message.contains("not-a-directory/builds"), "{message}");
+}
+
+#[test]
+fn a_refused_build_name_comes_with_the_whole_rule() {
+    let temp = tempdir().unwrap();
+    let output = ripht_command(temp.path())
+        .args(["use", "builtin"])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "error: 'builtin' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.\n"
+    );
 }
 
 #[test]
@@ -191,7 +270,7 @@ fn a_failed_start_is_reported_whatever_the_log_level() {
         assert_eq!(output.status.code(), Some(1), "{arguments:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            "error: Ripht couldn't open 'missing'.\n  [os] No such file or directory (os error 2)\n",
+            "error: Ripht could not open 'missing'.\n  [os] No such file or directory (os error 2)\n",
             "{arguments:?}"
         );
     }
@@ -242,6 +321,7 @@ fn a_failed_start_is_logged_in_the_format_that_was_asked_for() {
         let text = start("compact");
         assert!(text.contains("ripht serve failed"), "{text}");
         assert!(text.contains(reason), "{text}");
+        assert!(!text.contains("RIPHT_DEBUG"), "{text}");
     }
 }
 

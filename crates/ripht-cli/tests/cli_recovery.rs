@@ -126,7 +126,7 @@ fn global_selection_uses_home_or_the_environment_store() {
         report["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("absolute directory")
+            .contains("absolute path")
     );
 }
 
@@ -175,6 +175,31 @@ fn every_command_that_needs_the_home_refuses_a_relative_one_alike() {
         .unwrap();
     let report = json_report(&download, "use", false);
     assert_eq!(report["error"]["code"], "php_home_unavailable");
+}
+
+#[test]
+fn a_home_directory_needs_an_absolute_path() {
+    let root = tempdir().unwrap();
+    let ripht = |arguments: &[&str]| {
+        ripht_command(root.path())
+            .env_remove("RIPHT_HOME")
+            .env("HOME", "home")
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    for arguments in [&["builds"][..], &["use", "8.5"], &["setup"]] {
+        let output = ripht(arguments);
+
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            "error: Ripht cannot find your home directory. Set RIPHT_HOME to an absolute path.\n",
+            "{arguments:?}"
+        );
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+    }
+    assert_eq!(ripht(&["run", "-r", "echo 'ran';"]).stdout, b"ran");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -292,6 +317,21 @@ fn cargo_doctor_uses_the_invocation_directory_without_loading_an_app() {
     let report = json_report(&output, "doctor", false);
     assert_eq!(report["error"]["code"], "cargo_check_inconclusive");
     assert_eq!(report["error"]["next"], json!(["cargo", "check"]));
+
+    let settings = workspace.join(".cargo/config.toml");
+    fs::write(&settings, "[env]\nRIPHT_PHP_PROJECT =\n").unwrap();
+    let output = ripht_command(&app)
+        .args(["doctor", "--cargo", "--json"])
+        .output()
+        .unwrap();
+    let report = json_report(&output, "doctor", false);
+    assert_eq!(
+        report["error"]["message"],
+        format!(
+            "Cargo check inconclusive ({}: TOML parse error at line 2, column 20: string values must be quoted, expected literal string)",
+            settings.canonicalize().unwrap().display()
+        )
+    );
 }
 
 #[test]

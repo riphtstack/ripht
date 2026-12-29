@@ -32,7 +32,7 @@ mod activity;
 mod open_files;
 mod write_deadline;
 
-use activity::{Activity, AnswerBody, LAST_BYTES, Next, OpenRequest};
+use activity::{Activity, LAST_BYTES, Next, OpenRequest, ResponseBody};
 use write_deadline::{Returned, WriteDeadline, log_write_timeout};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -346,7 +346,7 @@ impl ConnectionService {
         let service = service_fn(|request: Request<Incoming>| {
             let open = OpenRequest::begin(&activity, request.version());
 
-            self.answer(request, connection, open)
+            self.respond(request, connection, open)
         });
         let mut builder = Builder::new(TokioExecutor::new());
 
@@ -383,21 +383,21 @@ impl ConnectionService {
             }
         }
 
-        if let Some(answered_at) = activity.http2_answered_at()
+        if let Some(responded_at) = activity.http2_responded_at()
             && let Ok(returned) = returned.try_recv()
             && let Ok(_lingering) = self.lingering.try_acquire()
         {
             activity.close();
-            linger(returned, answered_at).await;
+            linger(returned, responded_at).await;
         }
     }
 
-    fn answer(
+    fn respond(
         &self,
         mut request: Request<Incoming>,
         connection: Connection,
         mut open: OpenRequest,
-    ) -> impl Future<Output = Result<Response<AnswerBody>, Infallible>> + Send + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Infallible>> + Send + 'static {
         let tunnels = request.method() == Method::CONNECT && request.version() == Version::HTTP_2;
 
         request.extensions_mut().insert(ConnectInfo(connection));
@@ -414,34 +414,43 @@ impl ConnectionService {
                 open.becomes_event_stream();
             }
 
-            Ok(response.map(|body| AnswerBody::new(body, open)))
+            Ok(response.map(|body| ResponseBody::new(body, open)))
         }
     }
 }
 
-/// Reads on for [`LINGER`], or until the client closes the connection or has
-/// been silent for [`LAST_BYTES`] since its last answer ended at `answered_at`.
+/// Shuts `returned` down and reads on for [`LINGER`], or until the client closes
+/// the connection or has been silent for [`LAST_BYTES`] since its last response
+/// ended at `responded_at`.
 ///
-/// A client sends HTTP/2 frames while it reads. A closed socket answers them with
-/// a reset, and the system drops what it has not sent of the last answer.
-async fn linger<S>(returned: Returned<S>, answered_at: Instant)
+/// A client sends HTTP/2 frames while it reads. A closed socket responds to them
+/// with a reset, and the system drops what it has not sent of the last response.
+async fn linger<S>(returned: Returned<S>, responded_at: Instant)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut stream = returned.stream;
-    let mut heard_at = returned.heard_at.max(answered_at);
+    let (mut reader, mut writer) = tokio::io::split(returned.stream);
+    let mut heard_at = returned.heard_at.max(responded_at);
     let mut discarded = vec![0; 4096];
-
-    let _ = tokio::time::timeout(LINGER, async {
-        let _ = stream.shutdown().await;
-
+    let silence = async {
         while let Ok(Ok(1..)) =
-            tokio::time::timeout_at(heard_at + LAST_BYTES, stream.read(&mut discarded)).await
+            tokio::time::timeout_at(heard_at + LAST_BYTES, reader.read(&mut discarded)).await
         {
             heard_at = Instant::now();
         }
-    })
-    .await;
+    };
+    // Over TLS this waits until the client has taken what is still to be sent.
+    let shutdown = async {
+        let _ = writer.shutdown().await;
+        std::future::pending::<()>().await
+    };
+
+    tokio::select! {
+        biased;
+        () = shutdown => {}
+        () = silence => {}
+        () = tokio::time::sleep(LINGER) => {}
+    }
 }
 
 fn is_event_stream(headers: &HeaderMap) -> bool {
@@ -465,6 +474,8 @@ fn is_out_of_files(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::BufWriter;
+
     use super::*;
 
     fn connections() -> Connections {
@@ -504,7 +515,7 @@ mod tests {
             Closes,
         }
 
-        for (client, answered, lingers) in [
+        for (client, responded, lingers) in [
             (Client::Silent, SECOND, LAST_BYTES - SECOND),
             (Client::Silent, LAST_BYTES * 2, Duration::ZERO),
             (Client::SendsEverySecond, SECOND, LINGER),
@@ -513,7 +524,7 @@ mod tests {
             let connected_at = Instant::now();
             let (stream, mut other) = tokio::io::duplex(64);
 
-            tokio::time::advance(answered + SECOND).await;
+            tokio::time::advance(responded + SECOND).await;
 
             let returned = Returned {
                 stream,
@@ -543,7 +554,115 @@ mod tests {
 
             assert!(
                 (lingers..=lingers + Duration::from_millis(1)).contains(&lingered),
-                "{client:?} {answered:?} after its answer: {lingered:?}"
+                "{client:?} {responded:?} after its response: {lingered:?}"
+            );
+        }
+    }
+
+    /// The client goes on sending, so nothing else ends the lingering before its limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_lingers_only_while_there_is_room_for_it() {
+        const SETTINGS: [u8; 9] = [0, 0, 0, 0x4, 0, 0, 0, 0, 0];
+        const GET_ROOT: [u8; 12] = [0, 0, 3, 0x1, 0x5, 0, 0, 0, 1, 0x82, 0x84, 0x86];
+        const PING: [u8; 17] = [0, 0, 8, 0x6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        for (others, lasts) in [(0, LAST_BYTES + LINGER), (1, LAST_BYTES)] {
+            let mut connections = connections();
+            let service = Arc::clone(&connections.service);
+            let _others = service.lingering.try_acquire_many(others).expect("room");
+            let place = connections.place().await;
+            let activity = Arc::new(Activity::new());
+            let connection = Connection::from_socket(([127, 0, 0, 1], 80).into(), None, false);
+            let (stream, mut client) = tokio::io::duplex(64 * 1024);
+            let started = Instant::now();
+
+            client
+                .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                .await
+                .expect("preface");
+            client
+                .write_all(&[&SETTINGS[..], &GET_ROOT].concat())
+                .await
+                .expect("request");
+            activity.close();
+
+            let sends = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = client.write_all(&PING).await;
+                }
+            };
+
+            tokio::select! {
+                () = service.serve_http(stream, connection, place, activity) => {}
+                () = sends => {}
+            }
+
+            let lasted = started.elapsed();
+
+            assert!(
+                (lasts..lasts + Duration::from_secs(1)).contains(&lasted),
+                "beside {others}: {lasted:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_asks_every_open_connection_to_end() {
+        let mut connections = connections();
+        let idle = Arc::new(Activity::new());
+        let task = connections.tasks.spawn({
+            let idle = Arc::clone(&idle);
+
+            async move { idle.closing().await }
+        });
+
+        connections.open.insert(task.id(), idle);
+        tokio::time::timeout(Duration::from_secs(1), connections.finish())
+            .await
+            .expect("the connection was not asked to end");
+    }
+
+    /// As TLS does, the stream sends what it still holds before it shuts down.
+    #[tokio::test(start_paused = true)]
+    async fn a_lingering_connection_sends_its_end_only_to_a_client_that_is_heard() {
+        const RESPONSE: [u8; 100] = [b'x'; 100];
+        const READS_AFTER: Duration = Duration::from_secs(8);
+
+        for sends in [false, true] {
+            let (stream, mut client) = tokio::io::duplex(64);
+            let mut stream = BufWriter::new(stream);
+            let ended_at = Instant::now();
+
+            stream.write_all(&RESPONSE).await.expect("buffered");
+
+            let lingering = tokio::spawn(linger(
+                Returned {
+                    stream,
+                    heard_at: ended_at,
+                },
+                ended_at,
+            ));
+
+            while sends && ended_at.elapsed() < READS_AFTER {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                client.write_all(b"frame").await.expect("frame");
+            }
+            if sends {
+                let mut received = Vec::new();
+
+                client.read_to_end(&mut received).await.expect("response");
+                assert_eq!(received, RESPONSE);
+                drop(client);
+            }
+            lingering.await.expect("connection");
+
+            let lingered = ended_at.elapsed();
+            let expected = if sends { READS_AFTER } else { LAST_BYTES };
+
+            assert!(
+                (expected..=expected + Duration::from_millis(1)).contains(&lingered),
+                "{lingered:?}"
             );
         }
     }

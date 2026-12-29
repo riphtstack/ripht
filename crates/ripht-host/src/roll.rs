@@ -71,7 +71,7 @@ impl RollRequest {
     /// its handshake. Whenever two or more workers can serve, the roll always
     /// keeps at least one serving worker in service regardless of this value.
     /// On a single-worker server, incoming requests queue while that worker
-    /// restarts (answering `503` if the queue fills).
+    /// restarts (returning `503` if the queue fills).
     pub fn max_unavailable(mut self, workers: NonZeroU32) -> Self {
         self.max_unavailable = workers;
         self
@@ -115,7 +115,8 @@ pub enum RollError {
     ///
     /// No worker is stopped, and requests still go to the earlier root.
     PublicRoot(Arc<ResolverBuildError>),
-    /// A replacement worker or fresh fork template failed to start.
+    /// A replacement worker or fresh fork template failed to start, or a
+    /// replacement ended before its first request.
     ///
     /// No further workers are stopped; remaining healthy workers keep serving.
     /// Requests keep going to the earlier public root unless a new worker was
@@ -129,7 +130,7 @@ pub enum RollError {
         /// callers receive its message in [`RuntimeError::WorkerStartupFailed`].
         source: RuntimeError,
     },
-    /// The host supervisor closed before answering the roll request.
+    /// The host supervisor closed before responding to the roll request.
     Runtime(RuntimeError),
 }
 

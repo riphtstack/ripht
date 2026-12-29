@@ -155,10 +155,10 @@ mod tests {
         ])
     }
 
-    /// A native whose mechanism the platform lacks answers with a refusal value,
+    /// A native whose mechanism the platform lacks returns a refusal value,
     /// never a throw: the same shape every other refusal has.
     #[test]
-    fn an_unsupported_platform_answers_with_the_refusal_value() {
+    fn an_unsupported_platform_returns_the_refusal_value() {
         assert_eq!(unsupported_platform(), refusal("unsupported_platform"));
         assert_eq!(
             unsupported_platform(),

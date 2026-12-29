@@ -420,6 +420,13 @@ fn emit_link_plan(
     for directive in link_owner.directives(prefix.plan()) {
         println!("cargo:{directive}");
     }
+    // PHP 8.6 calls `TransmitFile`, whose library its link plan leaves out.
+    if target_os == "windows"
+        && php_version_id(prefix.path())
+            .is_some_and(|version| version >= PHP_8_6_VERSION_ID)
+    {
+        println!("cargo:rustc-link-lib=dylib=mswsock");
+    }
 }
 
 fn compile_sapi_shim(php_prefix: &Path) {

@@ -319,7 +319,7 @@ fn apply_frame<T>(
     requests: &SyncSender<Result<WorkerExecution<T>, WorkerInputError>>,
 ) -> Result<(), WorkerInputError> {
     // A host reply is the one kind of frame whose identity is not checked
-    // here. A reply that names another generation is a late answer to a call
+    // here. A reply that names another generation is a late response to a call
     // that already ended, which the reply arms drop; failing the reader over it
     // would cancel a healthy request.
     if !matches!(
@@ -431,7 +431,7 @@ fn apply_frame<T>(
         // other case without failing the reader: a reply for a request that
         // completed, for a request other than the active one, for another
         // worker generation, or for a call that is not the one pending is a
-        // late answer, and a timeout on the worker side makes late answers
+        // late response, and a timeout on the worker side makes late responses
         // routine.
         WorkerInputFrame::HostReply {
             request_id,
@@ -711,7 +711,7 @@ mod tests {
         input.join().expect("join reader");
     }
 
-    /// A reply nobody is waiting for is a late answer, not a protocol fault.
+    /// A reply nobody is waiting for is a late response, not a protocol fault.
     ///
     /// The frame after it proves the reader is still running: a `Control` is
     /// applied, and the request is neither failed nor canceled.

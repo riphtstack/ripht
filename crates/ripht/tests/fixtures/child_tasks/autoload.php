@@ -6,7 +6,7 @@ namespace TestChild;
 
 use function chdir, count, getcwd, getenv, ripht_fd_read, ripht_fd_write, ripht_process_run, sys_get_temp_dir;
 
-/** A child entry that does the task its parent names and answers with text. */
+/** A child entry that does the task its parent names and responds with text. */
 final class Tasks
 {
     public static function main(): int

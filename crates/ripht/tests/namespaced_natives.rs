@@ -5,7 +5,7 @@ use std::fs;
 use ripht::{App, PhpFunction};
 
 #[test]
-fn a_namespaced_native_answers_from_global_and_namespaced_code()
+fn a_namespaced_native_returns_from_global_and_namespaced_code()
 -> Result<(), Box<dyn std::error::Error>> {
     let project = tempfile::tempdir()?;
     fs::write(project.path().join("composer.json"), "{}")?;

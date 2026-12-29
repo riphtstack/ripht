@@ -137,7 +137,7 @@ async fn observe(address: SocketAddr, data: &Path) -> Result<Observed, Box<dyn E
     .map_err(|_| "the stream did not stop within the deadline")?;
 
     // The worker takes the probe once the stream's request has ended, so the
-    // record is complete by the time the probe answers.
+    // record is complete by the time the probe responds.
     let probe = timeout(
         DEADLINE,
         get(address, &format!("/probe?dir={}", data.display())),

@@ -354,7 +354,7 @@ async fn reports_the_typed_status_array(address: SocketAddr) -> Result<(), Box<d
 /// anything being sent, once 50 milliseconds or less of its limit remains, and
 /// the worker outlives the limit.
 ///
-/// The polling native never parks: a status call answers from a snapshot in
+/// The polling native never parks: a status call responds from a snapshot in
 /// microseconds, so PHP's own timeout can only end the script with an error,
 /// never the process. The same script then asks for a recycle and a drain inside
 /// the refusal window. If either were sent, the worker would be replaced or the
@@ -748,7 +748,7 @@ async fn get_json(address: SocketAddr, path: &str) -> Result<Value, Box<dyn Erro
 
     if !response.starts_with(b"HTTP/1.1 200") {
         return Err(format!(
-            "{path} did not answer 200: {}",
+            "{path} did not return 200: {}",
             String::from_utf8_lossy(&response)
         )
         .into());
@@ -825,7 +825,7 @@ fn write_application(root: &Path) -> io::Result<()> {
 ///
 /// The `clamp` case sets a one-second limit, polls the host until a call is
 /// refused for lack of time, asks for a recycle and a drain inside that window,
-/// and lifts the limit before it answers. The loop ends by itself at four
+/// and lifts the limit before it responds. The loop ends by itself at four
 /// seconds, so a platform where the limit is not measured in wall time still
 /// finishes.
 const APPLICATION: &str = r#"<?php

@@ -7,7 +7,7 @@
 //! template reports each exit and kills on request, and only a worker it has
 //! not yet reaped, so a PID the system reused is never signaled. When the
 //! template is lost, every worker it forked ends with it, and the next fork
-//! starts a new template. One that answers nothing for [`ANSWER_WAIT`] is
+//! starts a new template. One that sends no response for [`RESPONSE_WAIT`] is
 //! killed and counts as lost. A roll starts a new template and publishes it;
 //! the one it replaces lives until the last worker forked from it exits.
 
@@ -40,11 +40,11 @@ use ripht_php_protocol::{
     TemplateInit, WORKER_TEMPLATE_ENV, encode_frame_start,
 };
 
-/// How long a template may leave a fork or a kill unanswered while it sends
-/// nothing else either. It answers both within milliseconds.
-const ANSWER_WAIT: Duration = Duration::from_secs(2);
+/// How long a template may leave a fork or a kill without a response while it
+/// sends nothing else either. It responds to both within milliseconds.
+const RESPONSE_WAIT: Duration = Duration::from_secs(2);
 
-/// How much longer a template may take once [`ANSWER_WAIT`] is over. When a
+/// How much longer a template may take once [`RESPONSE_WAIT`] is over. When a
 /// paused container or virtual machine resumes, that wait can be over before
 /// the template has had a chance to run.
 const RESUME_WAIT: Duration = Duration::from_millis(100);
@@ -183,8 +183,8 @@ struct TemplateState {
 }
 
 impl TemplateState {
-    /// Since when the template owes an answer and sends nothing. A fork whose
-    /// caller gave up counts until the template answers it.
+    /// Since when the template owes a response and sends nothing. A fork whose
+    /// caller gave up counts until the template responds to it.
     fn silent_since(&self) -> Instant {
         self.pending
             .values()
@@ -239,15 +239,15 @@ impl TemplateProcess {
         host.set_nonblocking(true)?;
         let (mut events, mut writer) = tokio::net::UnixStream::from_std(host)?.into_split();
 
-        let answer = async {
+        let response = async {
             write_versioned_frame(&mut writer, &TemplateInit::new(payload)).await?;
             read_versioned_json(&mut events).await
         };
-        let answer = match answer.await {
-            Ok(answer) => answer,
+        let response = match response.await {
+            Ok(response) => response,
             Err(error) => return Err(exited_before_ready(error, child.wait()).await),
         };
-        match ripht_php_protocol::decode_versioned_frame::<TemplateEvent>(&answer)
+        match ripht_php_protocol::decode_versioned_frame::<TemplateEvent>(&response)
             .map_err(RuntimeError::from_wire_protocol)?
         {
             TemplateEvent::Ready { .. } => {}
@@ -331,7 +331,7 @@ impl TemplateProcess {
             })
             .map_err(|_| RuntimeError::WorkerTemplateLost)?;
         let (pid, exit) = self
-            .answer(forked)
+            .wait_for_response(forked)
             .await
             .map_err(|_| RuntimeError::WorkerTemplateLost)??;
 
@@ -346,31 +346,31 @@ impl TemplateProcess {
         })
     }
 
-    /// Waits for the template to answer. One that hangs is killed, which
-    /// answers every caller as for any lost template.
-    async fn answer<T>(&self, answer: impl Future<Output = T>) -> T {
-        tokio::pin!(answer);
+    /// Waits for the template to respond. One that hangs is killed, which
+    /// resolves every caller as for any lost template.
+    async fn wait_for_response<T>(&self, response: impl Future<Output = T>) -> T {
+        tokio::pin!(response);
         let mut silent_since = lock(&self.state).silent_since();
         loop {
-            let limit = silent_since + ANSWER_WAIT;
-            if let Ok(answer) = tokio::time::timeout_at(limit, &mut answer).await {
-                return answer;
+            let limit = silent_since + RESPONSE_WAIT;
+            if let Ok(response) = tokio::time::timeout_at(limit, &mut response).await {
+                return response;
             }
-            if let Ok(answer) = tokio::time::timeout(RESUME_WAIT, &mut answer).await {
-                return answer;
+            if let Ok(response) = tokio::time::timeout(RESUME_WAIT, &mut response).await {
+                return response;
             }
             let last_event = lock(&self.state).last_event;
             if last_event <= silent_since {
                 self.hung.notify_one();
 
-                return answer.await;
+                return response.await;
             }
             silent_since = last_event;
         }
     }
 
     /// Asks the template to kill `pid`. A template that is gone has already
-    /// taken its workers with it, so a refused send needs no answer.
+    /// taken its workers with it, so a refused send needs no response.
     fn kill(&self, pid: NonZeroU32) {
         let _ = self.commands.send(Outgoing {
             command: TemplateCommand::Kill { pid },
@@ -396,6 +396,11 @@ impl ForkedWorker {
         self.template.epoch
     }
 
+    /// Whether the template is gone, which ends every worker it forked.
+    pub(crate) fn has_lost_template(&self) -> bool {
+        self.template.is_lost()
+    }
+
     pub(crate) fn try_wait(&self) -> Option<ExitStatus> {
         *self.exit.borrow()
     }
@@ -414,7 +419,7 @@ impl ForkedWorker {
         }
         let template = Arc::clone(&self.template);
         template.kill(self.pid);
-        template.answer(self.wait()).await;
+        template.wait_for_response(self.wait()).await;
     }
 }
 
@@ -686,34 +691,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_template_that_answers_as_a_pause_of_the_machine_ends_is_kept() {
+    async fn a_template_that_responds_as_a_pause_of_the_machine_ends_is_kept() {
         let template = template();
-        let (reply, answer) = oneshot::channel();
+        let (reply, response) = oneshot::channel();
 
-        let (answer, ()) = tokio::join!(template.answer(answer), async {
-            tokio::time::advance(ANSWER_WAIT * 2).await;
+        let (response, ()) = tokio::join!(template.wait_for_response(response), async {
+            tokio::time::advance(RESPONSE_WAIT * 2).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
             reply.send(()).expect("a waiting caller");
         });
 
-        assert_eq!(answer, Ok(()));
+        assert_eq!(response, Ok(()));
         assert_kept(&template).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_template_that_answers_other_requests_is_kept() {
+    async fn a_template_that_responds_to_other_requests_is_kept() {
         let template = template();
-        let (reply, answer) = oneshot::channel();
+        let (reply, response) = oneshot::channel();
 
-        let (answer, ()) = tokio::join!(template.answer(answer), async {
+        let (response, ()) = tokio::join!(template.wait_for_response(response), async {
             for _ in 0..3 {
-                tokio::time::sleep(ANSWER_WAIT).await;
+                tokio::time::sleep(RESPONSE_WAIT).await;
                 lock(&template.state).last_event = Instant::now();
             }
             reply.send(()).expect("a waiting caller");
         });
 
-        assert_eq!(answer, Ok(()));
+        assert_eq!(response, Ok(()));
         assert_kept(&template).await;
     }
 }

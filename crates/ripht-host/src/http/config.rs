@@ -36,10 +36,10 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 /// ```
 #[derive(Clone)]
 pub struct HostRouterConfig {
-    pub(super) request_body_limit: NonZeroUsize,
+    pub(crate) request_body_limit: NonZeroUsize,
     request_body_budget: Option<NonZeroUsize>,
     pub(crate) request_body_timeout: Duration,
-    pub(super) response_buffer_limit: NonZeroUsize,
+    pub(crate) response_buffer_limit: NonZeroUsize,
     response_buffer_budget: Option<NonZeroUsize>,
     pub(super) status_path: Option<String>,
     pub(super) status_body: Option<StatusBody>,
@@ -68,13 +68,16 @@ impl HostRouterConfig {
     /// Creates router settings with a maximum request-body size (`request_body_limit`)
     /// and the default of every other setting. A larger body gets
     /// `413 Content Too Large`.
+    ///
+    /// Starting a [`ServerBuilder`](crate::ServerBuilder) refuses a size over
+    /// [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES) (128 MiB) with
+    /// [`ServeError::RequestBodyLimit`](crate::ServeError::RequestBodyLimit).
     pub fn new(request_body_limit: NonZeroUsize) -> Self {
         Self {
             request_body_limit,
             request_body_budget: None,
             request_body_timeout: Duration::from_secs(60),
-            response_buffer_limit: NonZeroUsize::new(DEFAULT_RESPONSE_BUFFER_LIMIT)
-                .expect("default response buffer limit"),
+            response_buffer_limit: MAX_BODY_BYTES,
             response_buffer_budget: None,
             status_path: None,
             status_body: None,
@@ -83,7 +86,8 @@ impl HostRouterConfig {
         }
     }
 
-    /// Replaces the maximum request-body size given to [`Self::new`].
+    /// Replaces the maximum request-body size given to [`Self::new`], which has the
+    /// same maximum.
     #[must_use]
     pub fn request_body_limit(mut self, limit: NonZeroUsize) -> Self {
         self.request_body_limit = limit;
@@ -94,9 +98,9 @@ impl HostRouterConfig {
     /// until a worker has it (default: four times the size limit).
     ///
     /// A request is read whole before it takes a worker or a place in the
-    /// queue. One whose next bytes don't fit gets `503 Service Unavailable` with
+    /// queue. One whose next bytes do not fit gets `503 Service Unavailable` with
     /// `Retry-After`, so the uploads already here can finish. Each such refusal
-    /// also ends every upload that hasn't received another hundredth of the size
+    /// also ends every upload that has not received another hundredth of the size
     /// limit within five times [`Self::request_body_timeout`] with
     /// `408 Request Timeout`, so the next one finds room. A budget under the size
     /// limit counts as the size limit.
@@ -107,11 +111,11 @@ impl HostRouterConfig {
     }
 
     /// Sets how long the server waits for the next bytes of a request body
-    /// (default 60 seconds) before it answers `408 Request Timeout`.
+    /// (default 60 seconds) before it returns `408 Request Timeout`.
     ///
     /// An upload that keeps sending may take any time while
     /// [`Self::request_body_budget`] has room. When another upload is refused for
-    /// lack of budget, one that hasn't received another hundredth of the size
+    /// lack of budget, one that has not received another hundredth of the size
     /// limit within five times this timeout ends with `408`.
     ///
     /// The time PHP takes counts from the end of the body, against
@@ -140,10 +144,10 @@ impl HostRouterConfig {
     }
 
     pub(super) fn response_budget(&self) -> Arc<ByteBudget> {
-        let budget = self.response_buffer_budget.map_or(
-            self.response_buffer_limit.get().saturating_mul(4),
-            NonZeroUsize::get,
-        );
+        let limit = self.response_buffer_limit.get();
+        let budget = self
+            .response_buffer_budget
+            .map_or(limit.saturating_mul(4), |budget| budget.get().max(limit));
 
         Arc::new(ByteBudget::new(budget))
     }
@@ -153,6 +157,10 @@ impl HostRouterConfig {
     ///
     /// Responses with `Content-Type: text/event-stream` stream directly and are
     /// not buffered against this limit.
+    ///
+    /// Starting a [`ServerBuilder`](crate::ServerBuilder) refuses a size over
+    /// [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES) (128 MiB) with
+    /// [`ServeError::ResponseBufferLimit`](crate::ServeError::ResponseBufferLimit).
     pub fn response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
         self.response_buffer_limit = limit;
         self
@@ -163,7 +171,8 @@ impl HostRouterConfig {
     ///
     /// Defaults to four times [`Self::response_buffer_limit`]. Does not
     /// count SSE streams or memory inside PHP worker processes. Requests that
-    /// exceed the budget receive `503 Service Unavailable`.
+    /// exceed the budget receive `503 Service Unavailable`. A budget under the
+    /// size limit counts as the size limit.
     pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
         self.response_buffer_budget = Some(budget);
         self
@@ -205,7 +214,7 @@ impl HostRouterConfig {
     ///
     /// For a request from one of them, PHP sees the client the headers name in
     /// `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` instead of the
-    /// proxy. A header that can't be read, such as `X-Forwarded-Proto: gopher`,
+    /// proxy. A header that cannot be read, such as `X-Forwarded-Proto: gopher`,
     /// gets `400 Bad Request`, because the request would otherwise count as the
     /// proxy's own.
     #[must_use]
@@ -222,7 +231,7 @@ impl HostRouterConfig {
 
     /// Exposes a JSON health/status endpoint at `path` (for example `"/_ripht/status"`).
     ///
-    /// Answered directly by the host without taking a worker slot or queue
+    /// Handled directly by the host without taking a worker slot or queue
     /// permit, so monitoring still gets a response when the PHP pool is busy.
     ///
     /// # Errors

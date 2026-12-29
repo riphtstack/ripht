@@ -949,6 +949,26 @@ fn a_first_use_says_that_it_waits_for_another_command() {
 }
 
 #[test]
+fn a_first_use_that_cannot_install_php_says_why() {
+    let release = Release::new(true);
+    let builds = release.home.canonicalize().unwrap().join(".ripht/builds");
+    fs::create_dir_all(&builds).unwrap();
+    fs::write(builds.join("names.toml"), "'8.5.14' = 3\n").unwrap();
+
+    let failed = json_report(&release.run(&["ext", "list", "--json"]), "ext.list", false);
+
+    assert_eq!(failed["error"]["code"], "bundled_php_failed");
+    let message = failed["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!(
+            "The list of your PHP builds in '{}' is damaged: expected a build ID.",
+            builds.join("names.toml").display()
+        )),
+        "{message}"
+    );
+}
+
+#[test]
 fn first_use_refuses_a_php_build_for_a_different_launcher() {
     let release = Release::new(false);
     let failed = release.run(&["ext", "list", "--json"]);

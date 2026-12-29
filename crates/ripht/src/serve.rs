@@ -15,12 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ripht_app::{ApplicationPlan, Config, PlanError, ServeLimits, WebEntrypoint};
+use ripht_app::{
+    ApplicationPlan, Config, ConfigKey, ConfigSource, PlanError, ServeLimits, WebEntrypoint,
+};
 use ripht_host::{
-    DynamicRequest, ForwardedHeader, HeldStreams, HostCalls, HostRouterConfig, PhpBuild,
-    PhpBuildError, PhpRequestPayload, PhpResponseEvent, PoolConfig, ProxyNetwork, ResolverConfig,
-    RouteMount, RuntimeAdapter, RuntimeError, ServeResolver, ServerListener, TracePatterns,
-    TrustedProxies, WorkerCount, project_request,
+    DynamicRequest, ForwardedHeader, HeldStreams, HostCalls, HostRouterConfig, MAX_BODY_BYTES,
+    PhpBuild, PhpBuildError, PhpRequestPayload, PhpResponseEvent, PoolConfig, ProxyNetwork,
+    ResolverConfig, RouteMount, RuntimeAdapter, RuntimeError, ServeResolver, ServerListener,
+    TracePatterns, TrustedProxies, WorkerCount, project_request,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +45,8 @@ use ripht_host::{Acceptor, ListenerSource, TransportAcceptor};
 
 type RouterTransform = Box<dyn FnOnce(axum::Router) -> axum::Router + Send + 'static>;
 
-const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
+// A size the configuration takes is one the host takes.
+const _: () = assert!(ripht_app::MAX_BODY_BYTES.get() == MAX_BODY_BYTES.get());
 
 /// Starts configuring an HTTP server for a validated [`ApplicationPlan`] using
 /// a standalone [`PhpBuild`].
@@ -70,8 +73,13 @@ fn configured_trace_patterns(config: &Config) -> Option<TracePatterns> {
         .then(|| TracePatterns::from_lists(includes.to_vec(), excludes.to_vec()))
 }
 
-/// The reverse proxies `[serve.trusted_proxies]` in `config` names.
-fn configured_trusted_proxies(config: &Config) -> TrustedProxies {
+/// Trusts the reverse proxies of `[serve.trusted_proxies]` in `config`, if it has
+/// that section.
+fn trust_proxies(router: HostRouterConfig, config: &Config) -> HostRouterConfig {
+    let is_default = |key| config.origin(key).winner().source == ConfigSource::Default;
+    if is_default(ConfigKey::TrustedProxyNetworks) && is_default(ConfigKey::TrustedProxyHeaders) {
+        return router;
+    }
     let networks = config
         .trusted_proxy_networks()
         .iter()
@@ -87,18 +95,15 @@ fn configured_trusted_proxies(config: &Config) -> TrustedProxies {
     .into_iter()
     .filter(|header| config.trusted_proxy_headers().contains(&header.name()));
 
-    TrustedProxies::new(networks, headers)
+    router.trusted_proxies(TrustedProxies::new(networks, headers))
 }
 
 /// The router settings of a server that follows `config`.
 fn configured_router(config: Option<&Config>) -> HostRouterConfig {
-    let router = HostRouterConfig::new(
-        NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
-    );
+    let router = HostRouterConfig::new(MAX_BODY_BYTES);
 
     match config {
-        Some(config) => limit_bodies(router, config.limits())
-            .trusted_proxies(configured_trusted_proxies(config)),
+        Some(config) => trust_proxies(limit_bodies(router, config.limits()), config),
         None => router,
     }
 }
@@ -263,14 +268,13 @@ impl PhpBuildServer {
     }
 
     /// Applies the limits ([`Config::limits`]) and the trusted reverse proxies of
-    /// `[serve]` in `config`, but not its workers or address.
+    /// `[serve]` in `config`, but not its workers or address. A setting that
+    /// `config` lacks keeps its value.
     ///
     /// [`new`](Self::new) does this with the configuration of its application plan.
     #[must_use]
     pub fn http_settings(mut self, config: &Config) -> Self {
-        self.router = self
-            .router
-            .trusted_proxies(configured_trusted_proxies(config));
+        self.router = trust_proxies(self.router, config);
         self.set_limits(config.limits())
     }
 
@@ -431,7 +435,7 @@ impl PhpBuildServer {
         self
     }
 
-    /// Sets the largest request body in bytes (default: 128 MiB). See
+    /// Sets the largest request body in bytes, at most 128 MiB (the default). See
     /// [`AppServer::request_body_limit`].
     #[must_use]
     pub fn request_body_limit(mut self, limit: NonZeroUsize) -> Self {
@@ -455,7 +459,7 @@ impl PhpBuildServer {
         self
     }
 
-    /// Sets the largest buffered response in bytes (default: 128 MiB). See
+    /// Sets the largest buffered response in bytes, at most 128 MiB (the default). See
     /// [`HostRouterConfig::response_buffer_limit`].
     #[must_use]
     pub fn response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
@@ -896,7 +900,7 @@ impl DevelopmentServer {
 
     /// Requires workers to link the worker-side extensions in `registered`.
     ///
-    /// The development server runs no routes and answers no host calls, so an
+    /// The development server runs no routes and responds to no host calls, so an
     /// extension that declares [`Capability::Host`] or [`Capability::HostCall`]
     /// fails [`start`](Self::start).
     #[must_use]
@@ -1072,7 +1076,7 @@ impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
                 let _ = std::io::Write::write_fmt(
                     &mut stderr,
                     format_args!(
-                        "[{time}] {} messages between the first and the last ones are left out\n",
+                        "[{time}] {} messages between the first and last were left out\n",
                         report.messages_left_out
                     ),
                 );
@@ -1872,18 +1876,14 @@ fn ensure_runtime_identity_values(
     actual_fingerprint: &str,
 ) -> Result<(), ServeError> {
     if expected_version != actual_version {
-        return Err(ServeError::runtime_identity_mismatch(
-            "PHP version",
-            expected_version,
-            actual_version,
-        ));
+        return Err(ServeError::runtime_identity_mismatch(format!(
+            "application PHP version {expected_version} does not match PHP build version {actual_version}"
+        )));
     }
     if !expected_fingerprint.eq_ignore_ascii_case(actual_fingerprint) {
-        return Err(ServeError::runtime_identity_mismatch(
-            "runtime fingerprint",
-            expected_fingerprint,
-            actual_fingerprint,
-        ));
+        return Err(ServeError::runtime_identity_mismatch(format!(
+            "application runtime fingerprint {expected_fingerprint} does not match PHP build fingerprint {actual_fingerprint}"
+        )));
     }
 
     Ok(())
@@ -2024,11 +2024,8 @@ impl ServeError {
         )
     }
 
-    fn runtime_identity_mismatch(field: &'static str, expected: &str, actual: &str) -> Self {
-        Self::without_source(
-            ServeErrorKind::RuntimeIdentityMismatch,
-            format!("application {field} {expected} does not match the PHP build's {actual}"),
-        )
+    fn runtime_identity_mismatch(message: String) -> Self {
+        Self::without_source(ServeErrorKind::RuntimeIdentityMismatch, message)
     }
 
     fn php_version_mismatch(error: PhpVersionMismatch) -> Self {
@@ -2095,7 +2092,9 @@ impl ServeError {
             }
             ripht_host::ServeError::ConnectionIdleTimeout(_)
             | ripht_host::ServeError::WriteTimeout(_)
-            | ripht_host::ServeError::RequestBodyTimeout => ServeErrorKind::Pool,
+            | ripht_host::ServeError::RequestBodyTimeout
+            | ripht_host::ServeError::RequestBodyLimit(_)
+            | ripht_host::ServeError::ResponseBufferLimit(_) => ServeErrorKind::Pool,
             _ => ServeErrorKind::Host,
         };
 
@@ -2179,7 +2178,8 @@ pub enum ServeErrorKind {
     /// [`AppServer::start`] instead).
     NestedRuntime,
     /// A setting of the server or its worker pool is invalid, such as zero
-    /// workers, `trace_sample` without trace patterns, or a timeout of zero.
+    /// workers, `trace_sample` without trace patterns, a timeout of zero, or a body
+    /// limit over 128 MiB.
     Pool,
     /// The application plan is missing a required serving input (such as a web entrypoint).
     Application,
@@ -2398,7 +2398,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::EngineProcess(error) => write!(formatter, "starting the engine process: {error}"),
             Self::ExecutableMismatch { expected, actual } => write!(
                 formatter,
-                "worker executable {} does not match runtime artifact {}",
+                "worker executable {} does not match PHP build file {}",
                 ripht_php_sapi::php_path(actual).display(),
                 ripht_php_sapi::php_path(expected).display()
             ),
@@ -2544,8 +2544,11 @@ mod tests {
         ];
 
         assert_eq!(
-            format!("{:?}", configured_trusted_proxies(&config)),
-            format!("{:?}", TrustedProxies::new(networks, headers))
+            format!("{:?}", configured_router(Some(&config))),
+            format!(
+                "{:?}",
+                configured_router(None).trusted_proxies(TrustedProxies::new(networks, headers))
+            )
         );
     }
 
@@ -2584,7 +2587,7 @@ mod tests {
                 console.to_string()
             ],
             [
-                r"worker executable C:\app\other.exe does not match runtime artifact C:\app\worker.exe",
+                r"worker executable C:\app\other.exe does not match PHP build file C:\app\worker.exe",
                 r"C:\app\index.php: the disk is full",
                 r"no PHP console script found in C:\app\shop",
             ]
@@ -2789,7 +2792,7 @@ mod tests {
         assert_eq!(mismatch.kind(), ServeErrorKind::RuntimeIdentityMismatch);
         assert_eq!(
             mismatch.to_string(),
-            "application PHP version 8.5.0 does not match the PHP build's 8.6.0"
+            "application PHP version 8.5.0 does not match PHP build version 8.6.0"
         );
 
         let mismatch = ensure_runtime_identity_values("8.5.0", "sha256:one", "8.5.0", "sha256:two")
@@ -2797,7 +2800,7 @@ mod tests {
         assert_eq!(mismatch.kind(), ServeErrorKind::RuntimeIdentityMismatch);
         assert_eq!(
             mismatch.to_string(),
-            "application runtime fingerprint sha256:one does not match the PHP build's sha256:two"
+            "application runtime fingerprint sha256:one does not match PHP build fingerprint sha256:two"
         );
     }
 

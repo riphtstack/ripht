@@ -34,6 +34,7 @@ pub(super) struct RequestBody {
 /// Why a request's body was not read to its end.
 #[derive(Debug)]
 pub(super) enum RequestBodyError {
+    TransferCoding,
     Trailers,
     TooLarge,
     BudgetExhausted,
@@ -43,7 +44,7 @@ pub(super) enum RequestBodyError {
 }
 
 impl From<axum::Error> for RequestBodyError {
-    /// Hyper gives a body it can't decode, such as a broken chunk, one of these
+    /// Hyper gives a body it cannot decode, such as a broken chunk, one of these
     /// two kinds. Any other error is the connection's end.
     fn from(error: axum::Error) -> Self {
         let malformed = successors(error.source(), |&error| error.source())
@@ -64,9 +65,29 @@ impl From<axum::Error> for RequestBodyError {
 }
 
 impl RequestBodyError {
+    /// Why the server does not read the body these `headers` declare, if it does
+    /// not. Hyper decodes the transfer coding `chunked`, and accepts others before it.
+    pub(super) fn declared(headers: &HeaderMap) -> Option<Self> {
+        let mut codings = headers.get_all(TRANSFER_ENCODING).iter();
+        let decoded = codings
+            .next()
+            .is_none_or(|coding| coding.as_bytes().eq_ignore_ascii_case(b"chunked"))
+            && codings.next().is_none();
+
+        if !decoded {
+            Some(Self::TransferCoding)
+        } else if headers.contains_key(TRAILER) {
+            Some(Self::Trailers)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn outcome(&self) -> RequestOutcome {
         match self {
-            Self::Trailers | Self::TooLarge | Self::Malformed => RequestOutcome::Rejected,
+            Self::TransferCoding | Self::Trailers | Self::TooLarge | Self::Malformed => {
+                RequestOutcome::Rejected
+            }
             Self::ClientLeft => RequestOutcome::ClientClosed,
             Self::BudgetExhausted => RequestOutcome::RequestBodyBudgetExhausted,
             Self::TimedOut => RequestOutcome::Timeout,
@@ -75,6 +96,10 @@ impl RequestBodyError {
 
     pub(super) fn response(&self) -> Response {
         let (status, message) = match self {
+            Self::TransferCoding => (
+                StatusCode::NOT_IMPLEMENTED,
+                "request transfer coding is not supported\n",
+            ),
             Self::Trailers => (
                 StatusCode::BAD_REQUEST,
                 "request trailers are not supported\n",

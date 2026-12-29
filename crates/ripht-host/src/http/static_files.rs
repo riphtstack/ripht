@@ -6,7 +6,7 @@ use super::*;
 pub enum StaticFileError {
     /// Opening the selected file failed (for example missing or permission denied).
     Open(io::Error),
-    /// The blocking thread-pool task that opened the file panicked or was cancelled.
+    /// The blocking thread-pool task that opened the file panicked or was canceled.
     OpenTask(tokio::task::JoinError),
     /// Reading file metadata (size and modification time) failed.
     Metadata(io::Error),
@@ -57,7 +57,8 @@ impl StaticFileError {
 /// conditional checks (`304 Not Modified`, `412 Precondition Failed`), single
 /// byte ranges (`206 Partial Content`, `416 Range Not Satisfiable`), and
 /// `Content-Encoding` / `Vary: Accept-Encoding` headers for precompressed
-/// `.br`, `.gz`, and `.zst` siblings. Opens the file the resolver checked, below
+/// `.br`, `.gz`, and `.zst` siblings. A file dated before 1970 or after 9999 is
+/// sent without `ETag` and `Last-Modified`. Opens the file the resolver checked, below
 /// the `public/` directory handle and through no symlink. Only
 /// [`ServeMode::DevelopmentServer`](crate::ServeMode::DevelopmentServer) with
 /// [`SymlinkPolicy::Allow`](crate::SymlinkPolicy::Allow) opens the requested
@@ -180,7 +181,7 @@ pub(super) fn redirect_response(status: u16, location: &str) -> Response {
     response
 }
 
-/// A request a router declined, which the host answers as php's development
+/// A request a router declined, which the host responds to as php's development
 /// server does: the file, or php's 404 page.
 pub(super) struct DeclinedRequest {
     pub(super) decline: RouterDecline,
@@ -328,8 +329,8 @@ fn open_without_symlinks(public_dir: &Dir, relative_path: &Path) -> io::Result<c
 }
 
 /// Platforms report an unfollowed link with different errors.
-fn link_refusal(folder: &Dir, name: &OsStr, error: io::Error) -> io::Error {
-    if folder
+fn link_refusal(directory: &Dir, name: &OsStr, error: io::Error) -> io::Error {
+    if directory
         .symlink_metadata(name)
         .is_ok_and(|metadata| metadata.is_symlink())
     {
@@ -346,19 +347,20 @@ struct Representation<'a> {
     plan: &'a StaticPlan,
     length: u64,
     etag: Option<String>,
-    modified: Option<SystemTime>,
+    /// When the file last changed, as [`since_1970`] gives it.
+    modified: Option<Duration>,
     last_modified: Option<String>,
 }
 
 impl<'a> Representation<'a> {
     fn from_metadata(plan: &'a StaticPlan, metadata: &Metadata) -> Self {
-        let modified = metadata.modified().ok();
+        let modified = metadata.modified().ok().and_then(since_1970);
 
         Self {
             plan,
             length: metadata.len(),
             etag: modified.map(|modified| etag(metadata.len(), modified)),
-            last_modified: modified.map(httpdate::fmt_http_date),
+            last_modified: modified.map(|modified| httpdate::fmt_http_date(UNIX_EPOCH + modified)),
             modified,
         }
     }
@@ -551,13 +553,22 @@ enum SelectedRange {
     Unsatisfiable,
 }
 
-fn etag(length: u64, modified: SystemTime) -> String {
-    let elapsed = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+/// The time from 1970 to `modified`, if an HTTP date can state it: one before 1970
+/// or after 9999 leaves its file without a tag or a date to compare.
+pub(super) fn since_1970(modified: SystemTime) -> Option<Duration> {
+    const YEAR_10000: Duration = Duration::from_secs(253_402_300_800);
 
+    modified
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .filter(|since_1970| *since_1970 < YEAR_10000)
+}
+
+fn etag(length: u64, modified: Duration) -> String {
     format!(
         "W/\"{length:x}-{:x}-{:x}\"",
-        elapsed.as_secs(),
-        elapsed.subsec_nanos()
+        modified.as_secs(),
+        modified.subsec_nanos()
     )
 }
 
@@ -585,24 +596,13 @@ fn weak_entity_tag_eq(left: &str, right: &str) -> bool {
     left.strip_prefix("W/").unwrap_or(left) == right.strip_prefix("W/").unwrap_or(right)
 }
 
-fn modified_after_date(value: &str, modified: SystemTime) -> Option<bool> {
-    let Ok(date) = httpdate::parse_http_date(value) else {
-        return None;
-    };
+fn modified_after_date(value: &str, modified: Duration) -> Option<bool> {
+    let date = since_1970(httpdate::parse_http_date(value).ok()?)?;
 
-    let modified_seconds = modified
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let date_seconds = date
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    Some(modified_seconds > date_seconds)
+    Some(modified.as_secs() > date.as_secs())
 }
 
-fn date_allows_range(value: &str, modified: SystemTime) -> bool {
+fn date_allows_range(value: &str, modified: Duration) -> bool {
     modified_after_date(value, modified).is_some_and(|after| !after)
 }
 

@@ -53,7 +53,7 @@ pub(super) fn run(argv0: &OsStr, arguments: &[OsString]) -> Result<ExitCode, Box
     let result = match command.action {
         CommandAction::Lint { paths } if !paths.is_empty() => lint_each(paths),
         action => match action.prepare() {
-            Ok(prepared) => prepared.execute_to_stdout(),
+            Ok(prepared) => prepared.execute_to_stdout_without_limit(),
             Err(CommandExecutionError::Request(CliRequestError::ScriptNotFound(path))) => {
                 return Ok(could_not_open(path.as_os_str()));
             }
@@ -167,7 +167,7 @@ pub fn stop_before_action(interactive: bool, checked_script: Option<&OsStr>) -> 
         }
     }
     checked_script
-        .filter(|path| !opens(path))
+        .filter(|path| !can_open(path))
         .map(could_not_open)
 }
 
@@ -182,7 +182,7 @@ pub fn lint_each(paths: Vec<OsString>) -> Result<ExecutionResult, CommandExecuti
         };
         match lint
             .prepare()
-            .and_then(|prepared| prepared.execute_to_stdout())
+            .and_then(|prepared| prepared.execute_to_stdout_without_limit())
         {
             Ok(result) => {
                 if result.exit_status() != 0 {
@@ -247,7 +247,7 @@ pub fn could_not_open(name: &OsStr) -> ExitCode {
 
 /// Whether PHP can open the script `path`. A pipe is not tried: its writer
 /// would lose its reader.
-fn opens(path: &OsStr) -> bool {
+fn can_open(path: &OsStr) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|file| !(file.is_file() || file.is_dir()) || std::fs::File::open(path).is_ok())
 }

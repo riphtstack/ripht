@@ -106,7 +106,7 @@ impl SourceEngine {
     ///
     /// The source is parsed on the calling thread. One expression of more than about 10,000
     /// operators, such as `1 . 1 . 1`, needs more than the 2 MiB of stack a Rust thread gets by
-    /// default, and a stack overflow ends the process. Parse source you don't trust on a thread
+    /// default, and a stack overflow ends the process. Parse source you do not trust on a thread
     /// with a larger stack. Project indexing uses its own threads of 16 MiB.
     ///
     /// # Example
@@ -565,13 +565,13 @@ impl ProjectIndex {
     /// tokens matching `query`. The index itself keeps no tokens, because they take several times
     /// the memory of everything else in it.
     ///
-    /// A file that changed after it was indexed, or can't be read any more, is listed in
+    /// A file that changed after it was indexed, or cannot be read any more, is listed in
     /// [`TokenQueryPayload::errors`] and contributes no tokens. [`TokenQuery::file`] limits the
     /// reading to one file.
     ///
     /// # Errors
     ///
-    /// Returns [`SourceError::Io`] if the project root can't be opened.
+    /// Returns [`SourceError::Io`] if the project root cannot be opened.
     pub fn query_tokens(&self, query: &TokenQuery) -> Result<TokenQueryPayload, SourceError> {
         let (tokens, unread) = self.read_tokens(query)?;
 

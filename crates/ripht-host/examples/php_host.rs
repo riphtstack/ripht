@@ -8,7 +8,7 @@
 //! reachable as a file. Beside them sits one classic single-file endpoint, the
 //! classic shape the same host also serves.
 //!
-//! Static files never reach PHP; the host answers them in-process, before
+//! Static files never reach PHP; the host serves them in-process, before
 //! reserving a worker.
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
@@ -36,15 +36,16 @@
 //! the remainder over as `PATH_INFO`, which suits one-file-per-endpoint code
 //! and cannot reach a controller that is not a file under the public root.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RuntimeAdapter, RuntimeError, ServeMode, ServeResolver, ShutdownRequest,
-    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    DynamicRequest, HostRouterConfig, HostRuntime, MAX_BODY_BYTES, PhpRequestPayload,
+    PhpResponseEvent, PoolConfig, ResolverConfig, RuntimeAdapter, RuntimeError, ServeMode,
+    ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, host_router, project_request,
+    serve_router,
 };
 use serde::{Deserialize, Serialize};
 
@@ -225,7 +226,7 @@ async fn serve(
     let router = host_router(
         Arc::clone(&runtime),
         || PhpAdapter,
-        HostRouterConfig::new(NonZeroUsize::new(128 * 1024 * 1024).ok_or("body limit")?),
+        HostRouterConfig::new(MAX_BODY_BYTES),
     );
     let listener = tokio::net::TcpListener::bind(&address).await?;
     let mode = match mode {

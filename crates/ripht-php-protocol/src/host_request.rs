@@ -131,13 +131,13 @@ pub struct HostStatusFacts {
     pub background_failures: u32,
 }
 
-/// Transient reason the host could not answer a [`HostRequestKind`] right now.
+/// Transient reason the host could not respond to a [`HostRequestKind`] right now.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostDeferral {
     /// The host hit a temporary capacity limit; retrying later may succeed.
     Busy,
-    /// The host's internal wait limit expired before an answer was ready.
+    /// The host's internal wait limit expired before a response was ready.
     TimedOut,
 }
 
@@ -185,7 +185,7 @@ impl HostRefusal {
 pub enum HostDecision {
     /// The host accepted and applied the requested action.
     Accepted,
-    /// The host could not answer in time; retrying later may succeed.
+    /// The host could not respond in time; retrying later may succeed.
     Deferred {
         /// Why the host deferred the request.
         reason: HostDeferral,
@@ -195,7 +195,7 @@ pub enum HostDecision {
         /// Why the host refused the request.
         reason: HostRefusal,
     },
-    /// Snapshot of host health answering [`HostRequestKind::Status`].
+    /// Snapshot of host health responding to [`HostRequestKind::Status`].
     Status(HostStatusFacts),
 }
 

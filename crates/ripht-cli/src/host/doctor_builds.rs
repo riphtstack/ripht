@@ -28,7 +28,7 @@ use toml_edit::DocumentMut;
 
 use crate::handoff::{self, LeasedBuild};
 use crate::locations::store_without_option;
-use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, toml_reason};
 use crate::unusable_build::store_from_option;
 use crate::{JsonAlreadyRendered, emit_json_response, write_stdout};
 
@@ -159,13 +159,13 @@ impl DoctorBuilds {
 
     /// Why `ripht run`, `ripht serve` and Cargo do not use the same PHP, if they
     /// do not.
-    pub(super) fn disagreement(&self) -> Option<String> {
+    pub(super) fn mismatch(&self) -> Option<String> {
         match self.agreement {
             BuildAgreement::Match
             | BuildAgreement::VersionMatch
             | BuildAgreement::CargoNotConfigured => None,
             BuildAgreement::Different => Some(
-                "`ripht run`, `ripht serve` and Cargo do not use the same PHP build.".to_owned(),
+                "`ripht run`, `ripht serve`, and Cargo do not use the same PHP build.".to_owned(),
             ),
             BuildAgreement::Unavailable => {
                 let [run, cargo] = [("`ripht run`", &self.run), ("Cargo", &self.cargo)]
@@ -277,7 +277,7 @@ pub(super) fn cargo_doctor(
             Some(ProblemPhase::Cargo),
             Problem::io(
                 CliProblemCode::CargoCheckUnavailable,
-                "Ripht couldn't read the working directory.",
+                "Ripht could not read the working directory.",
                 &error,
             ),
         )
@@ -539,9 +539,9 @@ fn cargo_settings(project: &Path) -> io::Result<CargoSettings> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let content: DocumentMut = contents
-            .parse()
-            .map_err(|error| io::Error::other(format!("{}: {error}", file.display())))?;
+        let content = contents.parse::<DocumentMut>().map_err(|error| {
+            io::Error::other(format!("{}: {}", file.display(), toml_reason(&error)))
+        })?;
         if content.contains_key("include") {
             return Err(io::Error::other(format!(
                 "{} includes other Cargo configuration files. Run `cargo check` to check that configuration.",
