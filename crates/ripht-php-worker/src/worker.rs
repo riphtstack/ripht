@@ -50,6 +50,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError};
+#[cfg(unix)]
+use ripht_php_sapi::{ExecutionError, ExecutionReport};
 use serde::de::DeserializeOwned;
 
 use crate::worker_input::WorkerInputError;
@@ -522,6 +524,9 @@ impl RequestLoop {
             });
         }
 
+        #[cfg(unix)]
+        let worker = std::process::id();
+
         while let Some(request) = input.next_request().map_err(WorkerError::Input)? {
             // Before the request, because the engine re-reads its selection at
             // every request boundary and not within one.
@@ -583,8 +588,12 @@ impl RequestLoop {
                             "RIPHT_WORKER_GENERATION",
                             request_identity.generation().get().to_string(),
                         );
-                    let report = Engine::execute_with_sink_and_options(context, sink, options)
-                        .map_err(WorkerError::Execution)?;
+                    let executed = Engine::execute_with_sink_and_options(context, sink, options);
+                    #[cfg(unix)]
+                    if std::process::id() != worker {
+                        end_forked_copy(executed, self.after_request.as_deref());
+                    }
+                    let report = executed.map_err(WorkerError::Execution)?;
 
                     run_after_request(self.after_request.as_deref())?;
 
@@ -628,6 +637,22 @@ impl RequestLoop {
 
         Ok(())
     }
+}
+
+/// Ends a copy of the worker that `pcntl_fork` made, once PHP returned in it: the
+/// request and the host's pipes are its parent's. What the copy started ends with it,
+/// as at the end of a request.
+#[cfg(unix)]
+fn end_forked_copy(
+    executed: Result<ExecutionReport, ExecutionError>,
+    after_request: Option<&(dyn Fn() + Send + Sync)>,
+) -> ! {
+    let _ = run_after_request(after_request);
+    let status = executed.map_or(255, |report| report.exit_status);
+
+    // SAFETY: `_exit` takes no pointer. It runs none of the worker's exit handlers and
+    // writes nothing that the worker had buffered.
+    unsafe { libc::_exit(status) }
 }
 
 /// Runs the configured after-request hook, catching any panic so it becomes

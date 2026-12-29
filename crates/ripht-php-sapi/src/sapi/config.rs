@@ -872,7 +872,7 @@ mod tests {
     use std::ffi::CStr;
     use std::os::raw::c_void;
 
-    use super::super::native::ReturnValue;
+    use super::super::native::{ArgInfo, NativeType, PhpValue, ReturnValue};
 
     unsafe extern "C" fn fake_handler(
         _execute_data: *mut c_void,
@@ -1312,6 +1312,26 @@ mod tests {
         assert!(matches!(
             result,
             Err(SapiError::InvalidNativeFunction { name, .. }) if name == "Acme\\"
+        ));
+    }
+
+    #[test]
+    fn resolve_rejects_a_function_named_by_a_keyword() {
+        static NO_ARGS: [ArgInfo; 1] =
+            [ArgInfo::return_type(NativeType::Void, 0)];
+        // SAFETY: `NO_ARGS` is a static holding one `ArgInfo::return_type` row.
+        let list = unsafe {
+            OwnedFunction::new(c"list", &NO_ARGS, 0, |_| Ok(PhpValue::Null))
+        }
+        .expect("a method name");
+
+        let result = SapiConfig::new()
+            .with_owned_functions(vec![list])
+            .resolve();
+
+        assert!(matches!(
+            result,
+            Err(SapiError::InvalidNativeFunction { name, .. }) if name == "list"
         ));
     }
 

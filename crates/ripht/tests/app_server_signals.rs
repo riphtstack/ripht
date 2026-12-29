@@ -1,5 +1,5 @@
-//! The signals `AppServer::run` handles on macOS and Linux: `SIGHUP` replaces
-//! its workers, and stops it when its terminal closed.
+//! The signals `AppServer::run` handles on macOS and Linux, also while its workers
+//! start: `SIGHUP` replaces its workers, and stops it when its terminal closed.
 //!
 //! The binary is its own linked worker. `--run-server <root> <address>` serves
 //! in a session of its own and logs to its terminal, which the test closes.
@@ -30,12 +30,16 @@ mod unix {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use ripht::{App, ShutdownRequest};
+    use ripht::{App, ProcessModel, ShutdownRequest};
 
     type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
     const LIMIT: Duration = Duration::from_secs(30);
     const RUN_SERVER: &str = "--run-server";
+    /// Set for a server with the [`PRELOAD`] script, to how it starts its workers.
+    const SLOW_START: &str = "RIPHT_TEST_SLOW_START";
+    const FORK: &str = "fork";
+    const EXEC: &str = "exec";
     /// Keeps the server from writing to its terminal, which would stop it in
     /// `tostop` mode, and waits for it.
     const LOG_TO_A_FILE: &str =
@@ -55,17 +59,41 @@ if (isset($_GET['hold'])) {
 echo getmypid();
 "#;
 
+    /// A `opcache.preload` script. Every run adds a line to `preloads`, and those after
+    /// the first `run-to-end` ones wait while that file exists.
+    const PRELOAD: &str = r#"<?php
+$root = __DIR__;
+file_put_contents($root . '/preloads', getmypid() . "\n", FILE_APPEND | LOCK_EX);
+$mine = count(file($root . '/preloads'));
+while (is_file($root . '/run-to-end') && $mine > (int) file_get_contents($root . '/run-to-end')) {
+    usleep(5000);
+    clearstatcache();
+}
+"#;
+
     /// A page of its own: malware scanners refuse to open a script that calls
     /// `shell_exec` after reading `$_GET`.
     const PROGRAM: &str = "<?php echo shell_exec('kill -HUP $$; echo survived');";
 
     pub fn main() -> Outcome {
+        let slow_start = std::env::var(SLOW_START).ok();
+        if slow_start.is_some() && ripht::worker::dispatch_with(&app_with_preload()?)? {
+            return Ok(());
+        }
         let args = std::env::args().collect::<Vec<_>>();
         if args.get(1).is_some_and(|arg| arg == RUN_SERVER) {
             tracing_subscriber::fmt().with_writer(io::stderr).init();
-            App::discover(&args[2])?
-                .serve(args[3].as_str())
+            let app = match slow_start {
+                Some(_) => app_with_preload()?,
+                None => App::discover(&args[2])?,
+            };
+            let model = match slow_start.as_deref() {
+                Some(EXEC) => ProcessModel::Exec,
+                _ => ProcessModel::Fork,
+            };
+            app.serve(args[3].as_str())
                 .workers(2)
+                .process_model(model)
                 .run()?;
             return Ok(());
         }
@@ -79,7 +107,14 @@ echo getmypid();
         fs::write(root.join("composer.json"), "{}")?;
         fs::write(root.join("public/index.php"), INDEX)?;
         fs::write(root.join("public/program.php"), PROGRAM)?;
+        fs::write(root.join("preload.php"), PRELOAD)?;
+        fs::write(
+            root.join("child.php"),
+            "<?php touch(__DIR__ . '/spare'); class Child { static function main(): int { return 0; } }",
+        )?;
 
+        every_stop_ends_a_start(root)?;
+        a_sighup_during_a_start_replaces_the_workers_after_it(root)?;
         sighup_replaces_the_workers_and_never_hastens_a_sigterm(root)?;
         a_closed_terminal_drains_the_server_once(root)?;
         a_terminal_that_closes_during_a_drain_changes_nothing(root)?;
@@ -92,6 +127,69 @@ echo getmypid();
         eprintln!("app_server_signals: passed");
 
         Ok(())
+    }
+
+    /// The project this process runs in, with the [`PRELOAD`] script. Each of its workers
+    /// keeps one PHP child ready.
+    fn app_with_preload() -> Outcome<App> {
+        let root = std::env::current_dir()?;
+        let app = App::discover(&root)?.php_ini(
+            "opcache.preload",
+            root.join("preload.php").display().to_string(),
+        );
+        #[cfg(feature = "native")]
+        let app = {
+            use ripht::advanced::extension::{ChildBoot, RuntimeFloorExtension};
+            use ripht::extension::ExtensionSet;
+
+            app.extensions(|| ExtensionSet::default().add(RuntimeFloorExtension).build())
+                .children(ChildBoot::new("child.php", "Child::main").prespawn(1))
+        };
+        Ok(app)
+    }
+
+    /// The process that forks the workers runs the preload script, or each worker does.
+    /// Of those, the first is ready, with a PHP child of its own, and the other waits.
+    fn every_stop_ends_a_start(root: &Path) -> Outcome {
+        for (model, ready) in [(FORK, 0), (EXEC, 1)] {
+            for stop in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                let (window, terminal) = open_terminal()?;
+                let mut server = Server::start_slowly(root, terminal, model, ready)?;
+
+                let asked = Instant::now();
+                match stop {
+                    // Ctrl-C reaches every process, and so does what a closed terminal sends.
+                    libc::SIGINT => server.signal_group(stop)?,
+                    libc::SIGTERM => server.signal(stop)?,
+                    _ => {
+                        drop(window);
+                        server.signal_group(stop)?;
+                    }
+                }
+                server.assert_stopped_cleanly()?;
+                assert!(
+                    asked.elapsed() < Duration::from_secs(5),
+                    "signal {stop} stopped a {model} start after {:?}",
+                    asked.elapsed()
+                );
+                wait_until("its processes end", || Ok(server.is_gone()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn a_sighup_during_a_start_replaces_the_workers_after_it(root: &Path) -> Outcome {
+        let (_window, terminal) = open_terminal()?;
+        let mut server = Server::start_slowly(root, terminal, FORK, 0)?;
+
+        server.signal(libc::SIGHUP)?;
+        thread::sleep(Duration::from_millis(300));
+        fs::remove_file(root.join("run-to-end"))?;
+        server.wait_until_responding()?;
+        wait_until("new workers start", || Ok(preloads(root) == 2))?;
+
+        server.signal(libc::SIGTERM)?;
+        server.assert_stopped_cleanly()
     }
 
     fn sighup_replaces_the_workers_and_never_hastens_a_sigterm(root: &Path) -> Outcome {
@@ -288,6 +386,29 @@ echo getmypid();
             Ok(server)
         }
 
+        /// Starts a server whose PHP waits in its preload script, once `ready` processes
+        /// have run it to its end.
+        fn start_slowly(
+            root: &Path,
+            terminal: OwnedFd,
+            model: &str,
+            ready: usize,
+        ) -> Outcome<Self> {
+            for file in ["preloads", "spare"] {
+                let _ = fs::remove_file(root.join(file));
+            }
+            fs::write(root.join("run-to-end"), ready.to_string())?;
+            let mut command = Command::new(std::env::current_exe()?);
+            command.env(SLOW_START, model).current_dir(root);
+            let server = Self::spawn(command, root, terminal, libc::SIG_DFL)?;
+            wait_until("a worker waits in its preload script", || {
+                let child_is_ready =
+                    ready == 0 || cfg!(not(feature = "native")) || root.join("spare").is_file();
+                Ok(preloads(root) > ready && child_is_ready)
+            })?;
+            Ok(server)
+        }
+
         /// Starts the server as a background job, which has a process group of
         /// its own, with a `script` that writes the job's process ID to `$0`.
         fn start_in_background(root: &Path, terminal: OwnedFd, script: &str) -> Outcome<Self> {
@@ -400,6 +521,11 @@ echo getmypid();
             assert!(status.success(), "{status}");
             Ok(())
         }
+    }
+
+    /// How often the [`PRELOAD`] script ran.
+    fn preloads(root: &Path) -> usize {
+        fs::read_to_string(root.join("preloads")).map_or(0, |runs| runs.lines().count())
     }
 
     fn send(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
