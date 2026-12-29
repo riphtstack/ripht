@@ -13,12 +13,17 @@ use std::time::Duration;
 
 use ripht_host::ShutdownRequest;
 #[cfg(unix)]
-use tokio::time::Instant;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 /// How long a terminal may take to close after its `SIGHUP`: a shell passes the
 /// signal on before it ends.
 #[cfg(unix)]
 const HANGUP_SETTLES: Duration = Duration::from_millis(100);
+
+/// How often to look whether the terminal closed without a `SIGHUP`, as it does
+/// for a background server whose shell has already left.
+#[cfg(unix)]
+const TERMINAL_LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// An OS signal asking a running HTTP server to stop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,7 +75,8 @@ pub enum ServerSignal {
 /// `SIGHUP` asks for a reload, and is also what closing the server's terminal
 /// sends. A closed terminal stops the server once, however many `SIGHUP`s it
 /// causes, and never ends a drain early. A server that started without a
-/// terminal, or with `SIGHUP` ignored as `nohup` leaves it, always reloads.
+/// terminal or with `SIGHUP` ignored, as `nohup` leaves it, always reloads, and
+/// so does one that outlived its shell and terminal.
 /// What the program writes to a closed terminal goes to `/dev/null`.
 pub struct ServerSignals {
     #[cfg(unix)]
@@ -85,6 +91,12 @@ pub struct ServerSignals {
     /// When to decide what an unanswered `SIGHUP` means.
     #[cfg(unix)]
     hangup_settles: Option<Instant>,
+    #[cfg(unix)]
+    terminal_looks: Interval,
+    /// Whether the last look found the terminal closed. A `SIGHUP` that it sent
+    /// arrives before the next look.
+    #[cfg(unix)]
+    looked_closed: bool,
     #[cfg(windows)]
     ctrl_c: tokio::signal::windows::CtrlC,
     #[cfg(windows)]
@@ -112,6 +124,8 @@ impl ServerSignals {
         // Asked first: tokio's handler takes the place of an ignored signal.
         let hangup = ripht_php_sapi::signal_action(libc::SIGHUP)?;
         let hangup_may_stop = hangup.sa_sigaction != libc::SIG_IGN && !terminal_is_closed();
+        let mut terminal_looks = tokio::time::interval(TERMINAL_LOOK_INTERVAL);
+        terminal_looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         Ok(Self {
             interrupt: signal(SignalKind::interrupt())?,
@@ -119,6 +133,8 @@ impl ServerSignals {
             hangup: signal(SignalKind::hangup())?,
             hangup_may_stop,
             hangup_settles: None,
+            terminal_looks,
+            looked_closed: false,
             terminal_closed: false,
         })
     }
@@ -174,6 +190,11 @@ impl ServerSignals {
                     self.terminal_closed = true;
                     return ServerSignal::Stop(StopSignal::TerminalClosed);
                 }
+                _ = self.terminal_looks.tick(), if self.hangup_may_stop && self.hangup_settles.is_none() => {
+                    let closed = leave_closed_terminal();
+                    self.hangup_may_stop = !(closed && self.looked_closed);
+                    self.looked_closed = closed;
+                }
             }
         }
     }
@@ -199,6 +220,11 @@ impl ServerSignals {
     /// stops it at once: its second interrupt or `SIGTERM`. A closing terminal
     /// is not one, before or during the drain.
     pub async fn second_stop(&mut self, first: StopSignal) {
+        // A drain asks nothing more of the terminal.
+        #[cfg(unix)]
+        {
+            self.hangup_may_stop = false;
+        }
         let mut requested = first != StopSignal::TerminalClosed;
         loop {
             match self.next().await {

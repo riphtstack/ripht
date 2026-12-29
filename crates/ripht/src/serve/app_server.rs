@@ -572,7 +572,8 @@ impl AppServer {
     ///   `SIGINT` or `SIGTERM` during a roll still drains normally.
     /// - **Outliving the terminal:** A closing terminal sends `SIGHUP` too. Start
     ///   the server with `nohup` or from a service manager to keep it running;
-    ///   `SIGHUP` then always reloads.
+    ///   `SIGHUP` then always reloads. What the program writes to a closed
+    ///   terminal goes to `/dev/null`.
     ///
     /// # Errors
     ///

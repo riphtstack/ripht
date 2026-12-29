@@ -40,6 +40,8 @@ mod unix {
     /// `tostop` mode, and waits for it.
     const LOG_TO_A_FILE: &str =
         r#"stty tostop; set -m; "$@" > "$0.log" 2>&1 & echo $! > "$0"; wait $!"#;
+    /// What `server &` and `exit` do; the terminal's next line is the `exit`.
+    const LEAVE_ON_ENTER: &str = r#"set -m; "$@" & echo $! > "$0"; read"#;
 
     const INDEX: &str = r#"<?php
 $root = dirname(__DIR__);
@@ -83,6 +85,7 @@ echo getmypid();
         a_terminal_that_closes_during_a_drain_changes_nothing(root)?;
         a_second_sigterm_ends_the_drain_of_a_closed_terminal(root)?;
         a_terminal_that_closes_after_sighup_stops_the_server(root)?;
+        a_server_that_outlived_its_shell_and_terminal_reloads(root)?;
         a_server_started_with_hangups_ignored_outlives_its_terminal(root)?;
         sighup_replaces_the_workers_of_a_background_server(root)?;
         a_program_php_starts_treats_sighup_as_the_server_was_started(root)?;
@@ -185,6 +188,23 @@ echo getmypid();
         let log = fs::read_to_string(root.join("job.log"))?;
         assert!(log.contains("stopping on TerminalClosed"), "{log}");
         Ok(())
+    }
+
+    /// The system sends no `SIGHUP` when a terminal closes whose shell has left.
+    fn a_server_that_outlived_its_shell_and_terminal_reloads(root: &Path) -> Outcome {
+        let (mut window, terminal) = open_terminal()?;
+        let mut server = Server::start_in_background(root, terminal, LEAVE_ON_ENTER)?;
+        let old = server.workers()?;
+
+        window.end.write_all(b"\n")?;
+        server.leader.wait()?;
+        drop(window);
+        thread::sleep(Duration::from_millis(2_500));
+        server.signal(libc::SIGHUP)?;
+        server.wait_until_replaced(&old)?;
+
+        server.signal(libc::SIGTERM)?;
+        wait_until("the server exits", || Ok(server.is_gone()))
     }
 
     /// `nohup` starts a program this way.
@@ -397,28 +417,31 @@ echo getmypid();
     /// The end of a pseudo-terminal that a terminal program holds. It reads what
     /// the programs there write, and dropping it closes the terminal.
     struct Window {
+        end: File,
         closed: Arc<AtomicBool>,
         reader: Option<thread::JoinHandle<()>>,
     }
 
     impl Window {
-        fn open(end: OwnedFd) -> Self {
-            let mut end = File::from(end);
+        fn open(end: OwnedFd) -> io::Result<Self> {
+            let end = File::from(end);
             let closed = Arc::new(AtomicBool::new(false));
+            let mut shown = end.try_clone()?;
             let reader = thread::spawn({
                 let closed = Arc::clone(&closed);
                 move || {
                     while !closed.load(Ordering::Relaxed) {
-                        if !matches!(end.read(&mut [0; 4096]), Ok(1..)) {
+                        if !matches!(shown.read(&mut [0; 4096]), Ok(1..)) {
                             thread::sleep(Duration::from_millis(2));
                         }
                     }
                 }
             });
-            Self {
+            Ok(Self {
+                end,
                 closed,
                 reader: Some(reader),
-            }
+            })
         }
     }
 
@@ -458,7 +481,7 @@ echo getmypid();
         if !kept {
             return Err(io::Error::last_os_error());
         }
-        Ok((Window::open(window), terminal))
+        Ok((Window::open(window)?, terminal))
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> Outcome<bool>) -> Outcome {
