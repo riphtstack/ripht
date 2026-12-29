@@ -69,4 +69,4 @@ curl -> HTTP -> hello-host :8747 -> 4 PHP workers
 
 ## Deploying the app
 
-Copy the executable and the app directory together: `public/` with `index.php`, your source, and `vendor/` after `composer install --no-dev`. [Shipping](shipping.md) has the steps.
+Copy the executable and the app directory together: `public/` with `index.php`, your source, and `vendor/` after `ripht composer install --no-dev`. [Shipping](shipping.md) has the steps.

@@ -26,7 +26,7 @@ mkdir deploy && cp target/release/hello-host deploy/ && cp -R hello deploy/
 `deploy/` is what goes to the server:
 
 - the executable (87 MB for the `hello` server with PHP 8.4.29 on Apple Silicon, linked only against system libraries)
-- the app directory: `public/`, your source, and `vendor/` after `composer install --no-dev`
+- the app directory: `public/`, your source, and `vendor/` after `ripht composer install --no-dev`
 
 Run the executable from the directory that holds the app, since `App::discover("hello")` resolves against the working directory.
 
@@ -38,6 +38,14 @@ A PHP security release reaches you as a Ripht release with new PHP builds. Insta
 
 After you update Ripht, replace every PHP build an older Ripht made. `ripht builds` marks those builds, and selecting one fails with the `ripht use` command that replaces it (add `--global` for your default build). A build made by a newer Ripht needs a Ripht update. `ripht setup`, `ripht use` and `ripht add` replace an older build with the same name on their own, and move the default along with it.
 
+A Composer security release reaches you the same way, because `composer self-update` is off in Ripht. A program that [has Composer inside](php-command.md#composer-in-your-own-program) gets it when you update the `ripht` crate and rebuild.
+
+## A read-only Ripht home
+
+`ripht setup` writes everything that `ripht serve` and `ripht composer` need into the Ripht home (`~/.ripht`, or `$RIPHT_HOME`), so the home can be read-only afterwards, in a container image for example. If the app uses another PHP build than the one `ripht setup` installed, run `ripht composer --version` on that build once before you make the home read-only.
+
+`ripht composer` also needs `HOME` or `COMPOSER_HOME` for its settings and its cache. Where `HOME` isn't set, set `COMPOSER_HOME` to a writable directory. If `HOME` can't be written, Composer works without a cache, and `COMPOSER_HOME` gives it one.
+
 ## PHP with your own extensions
 
 Ripht drives [static-php-cli](https://github.com/crazywhalecc/static-php-cli) to compile PHP with the extensions you choose:
@@ -46,7 +54,7 @@ Ripht drives [static-php-cli](https://github.com/crazywhalecc/static-php-cli) to
 
    ```sh
    tag='v<release>'
-   git clone https://github.com/crazywhalecc/static-php-cli && git -C static-php-cli checkout "$(curl -fsSL https://raw.githubusercontent.com/riphtstack/ripht/$tag/crates/ripht-build/src/spc-sha)" && composer --working-dir=static-php-cli install --no-dev
+   git clone https://github.com/crazywhalecc/static-php-cli && git -C static-php-cli checkout "$(curl -fsSL https://raw.githubusercontent.com/riphtstack/ripht/$tag/crates/ripht-build/src/spc-sha)" && ripht composer --working-dir=static-php-cli install --no-dev
    ```
 2. Build from static-php-cli's `craft.yml` and select the result:
 
@@ -55,7 +63,7 @@ Ripht drives [static-php-cli](https://github.com/crazywhalecc/static-php-cli) to
    cargo build --release
    ```
 
-Ripht adds the `cli` and `embed` SAPIs it needs and builds against the new PHP. `ripht spc …` passes its arguments to an installed static-php-cli 3.x.
+Ripht adds the `cli` and `embed` SAPIs it needs and builds against the new PHP. Keep `phar`, `filter` and `mbstring` or `iconv` among the extensions: Composer needs them, both for `ripht composer` and for the check that `ripht serve` makes. `ripht spc …` passes its arguments to an installed static-php-cli 3.x.
 
 ## One file with the app inside
 
