@@ -166,3 +166,96 @@ fn pack_leaves_git_out() {
         "`.git` changes nothing in the archive"
     );
 }
+
+/// Runs `ripht` where it must fail, and returns what it wrote to stderr.
+fn failure(root: &Path, args: &[&str]) -> String {
+    let output = ripht(root, args);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    String::from_utf8(output.stderr).expect("UTF-8 stderr")
+}
+
+#[test]
+fn pack_names_the_file_it_refuses() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let root = temp.path();
+    write_application(root, &[]);
+    let pack = ["app", "pack", "app", "--output", "app.tar"];
+
+    let entrypoint = ["--entrypoint", "public/start.php"];
+    assert_eq!(
+        failure(root, &[&pack[..], &entrypoint].concat()),
+        "error: Ripht could not pack 'app': entrypoint \"public/start.php\" is not a regular file in the application tree. Name a PHP file inside the application with --entrypoint.\n"
+    );
+
+    std::os::unix::fs::symlink("index.php", root.join("app/public/link.php")).expect("symlink");
+    assert_eq!(
+        failure(root, &pack),
+        "error: Ripht could not pack 'app': unsupported symbolic link at \"public/link.php\".\n"
+    );
+}
+
+#[test]
+fn unpack_says_what_is_wrong_with_the_archive() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let root = temp.path();
+    write_application(root, &[]);
+    success(ripht(root, &["app", "pack", "app", "--output", "app.tar"]));
+    let archive = fs::read(root.join("app.tar")).expect("archive");
+
+    for (length, cause) in [
+        (archive.len() - 1024, "archive has no end-of-archive marker"),
+        (
+            700,
+            "archive ends inside the content of \"ripht-bundle.json\"",
+        ),
+        (100, "cannot read archive: failed to read entire block"),
+        (
+            0,
+            "archive does not start with the member \"ripht-bundle.json\"",
+        ),
+    ] {
+        fs::write(root.join("cut.tar"), &archive[..length]).expect("cut archive");
+        assert_eq!(
+            failure(root, &["app", "unpack", "cut.tar", "--cache", "cache"]),
+            format!(
+                "error: Ripht could not unpack 'cut.tar': {cause}. Check that the file is a complete archive from `ripht app pack`.\n"
+            ),
+            "{length} bytes"
+        );
+    }
+}
+
+#[test]
+fn unpack_says_what_is_wrong_with_the_cache() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let root = temp.path().canonicalize().expect("real path");
+    write_application(&root, &[]);
+    success(ripht(&root, &["app", "pack", "app", "--output", "app.tar"]));
+    let unpack = ["app", "unpack", "app.tar", "--cache", "cache"];
+
+    let report = success(ripht(&root, &unpack));
+    let unpacked = report.lines().next().unwrap().strip_prefix("root: ");
+    let unpacked = Path::new(unpacked.unwrap());
+    fs::write(unpacked.join("public/index.php"), "changed").expect("change a file");
+    assert_eq!(
+        failure(&root, &unpack),
+        format!(
+            "error: The files in '{}' are not the ones Ripht unpacked. Choose a fresh directory with --cache.\n",
+            unpacked.display()
+        )
+    );
+
+    fs::set_permissions(root.join("cache"), fs::Permissions::from_mode(0o777)).unwrap();
+    let shared = failure(&root, &unpack);
+    assert!(
+        shared.starts_with(&format!(
+            "error: Ripht could not unpack 'app.tar': cache root {}/cache is owned by uid ",
+            root.display()
+        )) && shared.ends_with(
+            " and not writable by group or others. Choose a private directory you can write to with --cache.\n"
+        ),
+        "{shared}"
+    );
+}

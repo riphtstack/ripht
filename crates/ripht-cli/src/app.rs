@@ -21,7 +21,10 @@ use clap::{Args, Subcommand};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::{
     advanced::build::{ApplicationCache, ExtractionDisposition},
-    build::{ApplicationBundleBuilder, ApplicationBundleError, ApplicationBundleLimits},
+    build::{
+        ApplicationBundleBuilder, ApplicationBundleError, ApplicationBundleLimits,
+        TreeIdentityError,
+    },
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use tempfile::NamedTempFile;
@@ -117,6 +120,7 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
         .unwrap_or(Path::new("."));
     let output_parent = fs::canonicalize(output_parent)
         .map_err(|error| open_problem("open", output_parent, &error))?;
+    let refused = |error| bundle_problem("pack", &args.app, &error);
 
     let inside_app = output_parent.starts_with(&app);
     let NoticedFiles { git, secrets } = NoticedFiles::in_application(&app)?;
@@ -130,7 +134,7 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
             tempfile::tempfile().map_err(|error| open_problem("create", &args.output, &error))?;
         let bundle = builder
             .write_to(BufWriter::new(&mut scratch))
-            .map_err(archive_problem)?;
+            .map_err(refused)?;
         scratch
             .rewind()
             .map_err(|error| open_problem("read", &args.output, &error))?;
@@ -148,7 +152,7 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
     } else {
         builder
             .write_to(BufWriter::new(staged.as_file_mut()))
-            .map_err(archive_problem)?
+            .map_err(refused)?
     };
     staged
         .as_file()
@@ -239,23 +243,16 @@ fn unpack(args: UnpackArgs) -> Result<(), Box<Problem>> {
         File::open(&args.file).map_err(|error| open_problem("open", &args.file, &error))?;
     let cache_root =
         path::absolute(&args.cache).map_err(|error| open_problem("open", &args.cache, &error))?;
-    let cache = ApplicationCache::open(cache_root, BUNDLE_LIMITS).map_err(archive_problem)?;
+    let refused = |error| bundle_problem("unpack", &args.file, &error);
+    let cache = ApplicationCache::open(cache_root, BUNDLE_LIMITS).map_err(refused)?;
     let (application, manifest) = cache
         .extract_with_manifest(BufReader::new(archive))
-        .map_err(archive_problem)?;
+        .map_err(refused)?;
 
     if application.disposition() == ExtractionDisposition::Reused {
         cache
             .ensure_valid(application.id(), &manifest)
-            .map_err(|error| {
-                Box::new(
-                    Problem::reported(
-                        CliProblemCode::AppFailed,
-                        "The unpacked files have changed. Choose a fresh directory with --cache.",
-                    )
-                    .debug(error),
-                )
-            })?;
+            .map_err(|error| changed_problem(application.root(), &error))?;
     }
 
     crate::write_stdout(|stdout| {
@@ -284,24 +281,60 @@ fn open_problem(action: &str, path: &Path, error: &io::Error) -> Box<Problem> {
     ))
 }
 
+/// Reports why Ripht could not `action` the application or archive at `path`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn archive_problem(error: ApplicationBundleError) -> Box<Problem> {
-    let message = match &error {
-        ApplicationBundleError::Io { path, source, .. }
-        | ApplicationBundleError::CacheRoot { path, source } => {
+fn bundle_problem(action: &str, path: &Path, error: &ApplicationBundleError) -> Box<Problem> {
+    let advice = match error {
+        ApplicationBundleError::Io {
+            operation,
+            path,
+            source,
+        } => return open_problem(operation, path, source),
+        ApplicationBundleError::CacheRoot { path, source } => {
             return open_problem("open", path, source);
         }
-        ApplicationBundleError::InvalidEntrypoint { entrypoint, .. }
-        | ApplicationBundleError::EntrypointMissing { entrypoint } => format!(
-            "Check that '{}' names a PHP file inside the application.",
-            entrypoint.escape_default()
-        ),
+        ApplicationBundleError::InvalidEntrypoint { .. }
+        | ApplicationBundleError::EntrypointMissing { .. }
+            if action == "pack" =>
+        {
+            " Name a PHP file inside the application with --entrypoint."
+        }
         ApplicationBundleError::CacheRootUntrusted { .. }
         | ApplicationBundleError::CacheEntryUntrusted { .. }
         | ApplicationBundleError::NoUsableCacheRoot { .. } => {
-            "Choose a private directory you can write to with --cache.".into()
+            " Choose a private directory you can write to with --cache."
         }
-        _ => "Ripht could not package or unpack those application files.".into(),
+        ApplicationBundleError::Tree(
+            TreeIdentityError::ArchiveRead(_)
+            | TreeIdentityError::TruncatedEntry { .. }
+            | TreeIdentityError::MissingTerminator
+            | TreeIdentityError::LeadingMemberMissing { .. },
+        ) => " Check that the file is a complete archive from `ripht app pack`.",
+        _ => "",
     };
-    Box::new(Problem::reported(CliProblemCode::AppFailed, message).debug(error))
+
+    Box::new(Problem::reported(
+        CliProblemCode::AppFailed,
+        format!(
+            "Ripht could not {action} '{}': {error}.{advice}",
+            path.display()
+        ),
+    ))
+}
+
+/// Reports that the application unpacked in `root` is not the archive's any more.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn changed_problem(root: &Path, error: &ApplicationBundleError) -> Box<Problem> {
+    let cause = match error {
+        ApplicationBundleError::Tree(TreeIdentityError::DigestMismatch { .. }) => String::new(),
+        error => format!(": {error}"),
+    };
+
+    Box::new(Problem::reported(
+        CliProblemCode::AppFailed,
+        format!(
+            "The files in '{}' are not the ones Ripht unpacked{cause}. Choose a fresh directory with --cache.",
+            root.display()
+        ),
+    ))
 }
