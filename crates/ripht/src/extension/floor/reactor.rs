@@ -14,10 +14,11 @@
 //!
 //! # Per-request reset
 //!
-//! [`Reactor::reset`] wakes any parked poll, deregisters and closes every open
-//! handle, and restores original open-file flags on standard streams
-//! ([`sys::std_reset`]). Handle IDs increase monotonically and are never reused
-//! across resets, so stale IDs always fail with `unknown_handle`.
+//! [`Reactor::end_request`] deregisters and closes every open handle, and restores
+//! original open-file flags on standard streams ([`sys::std_reset`]).
+//! [`Reactor::reset`] wakes any parked poll before that. Handle IDs increase
+//! monotonically and are never reused, so stale IDs always fail with
+//! `unknown_handle`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -198,10 +199,16 @@ pub const READ_CAP: usize = 1 << 20;
 
 /// Wakes any parked [`Reactor::poll`] and closes every handle; see
 /// [`Reactor::reset`].
+fn wake_and_close(slot: &mut Option<Handles>) {
+    if let Some(reactor) = slot.as_ref() {
+        let _ = reactor.poller.notify();
+    }
+
+    close_all(slot);
+}
+
 fn close_all(slot: &mut Option<Handles>) {
     if let Some(reactor) = slot.as_mut() {
-        let _ = reactor.poller.notify();
-
         for (id, _) in reactor.armed.drain() {
             if let Some(fd) = reactor.fds.get(&id) {
                 let _ = reactor.poller.delete(fd);
@@ -259,16 +266,25 @@ impl Reactor {
         body(reactor)
     }
 
-    /// Wakes any thread parked in [`poll`](Self::poll), then closes every handle — deregistering
-    /// each armed one from the poller, then dropping every `OwnedFd` — and restores
-    /// the standard descriptors' original flags. The poller and the id counter
-    /// survive, so handle ids are never reused. The wake comes first so no wait is
-    /// left parked on descriptors the reset is about to close; a notify that lands
-    /// before any wait begins stays pending and ends the next wait at once with
-    /// nothing ready, an empty return every caller already loops over. Idempotent,
-    /// and safe before the reactor was ever opened.
-    pub(crate) fn reset(&self) {
+    /// Closes every handle — deregistering each armed one from the poller, then
+    /// dropping every `OwnedFd` — and restores the standard descriptors' original
+    /// flags. The poller and the id counter survive, so handle ids are never reused.
+    /// Runs on the thread that ran PHP, so no wait is parked. Idempotent, and safe
+    /// before the reactor was ever opened.
+    #[cfg(feature = "serve")]
+    pub(crate) fn end_request(&self) {
         close_all(&mut self.handles());
+        sys::std_reset();
+    }
+
+    /// Wakes any thread parked in [`poll`](Self::poll), then closes every handle and
+    /// restores the standard descriptors' original flags. The wake comes first so no
+    /// wait is left parked on descriptors the reset is about to close. A wake that
+    /// lands before any wait begins ends the next wait at once with nothing ready, so
+    /// the reset is for a process that is about to end. Idempotent, and safe before
+    /// the reactor was ever opened.
+    pub(crate) fn reset(&self) {
+        wake_and_close(&mut self.handles());
         sys::std_reset();
     }
 
@@ -281,12 +297,12 @@ impl Reactor {
         let closed = loop {
             match self.handles.try_lock() {
                 Ok(mut slot) => {
-                    close_all(&mut slot);
+                    wake_and_close(&mut slot);
 
                     break true;
                 }
                 Err(TryLockError::Poisoned(poisoned)) => {
-                    close_all(&mut poisoned.into_inner());
+                    wake_and_close(&mut poisoned.into_inner());
 
                     break true;
                 }
@@ -619,8 +635,8 @@ impl Reactor {
     /// NOTE: a `dup` shares the open-file description, so the `O_NONBLOCK` set here also
     /// applies to the original 0/1/2 — and, under a terminal, to the shell's own
     /// description. The original flags are therefore recorded BEFORE the change, and
-    /// [`sys::std_reset`] (run by [`reset`](Self::reset), and so at every request end and at
-    /// shutdown) puts them back. Closing the handle alone does not restore them.
+    /// [`sys::std_reset`] puts them back when the request ends and at shutdown. Closing the
+    /// handle alone does not restore them.
     ///
     /// On Windows the handle is instead one end of a loopback pair whose other end a
     /// relay thread bridges to the stream, so no descriptor flag changes; a `write`

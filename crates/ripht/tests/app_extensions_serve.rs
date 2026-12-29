@@ -322,6 +322,13 @@ final class Task
     );
     assert_eq!(get(&address, "/duplex", &mut server.0)?, "echo:ping");
     assert_eq!(get(&address, "/healthz", &mut server.0)?, "ok from rust");
+    for _ in 0..2 {
+        let waited = get(&address, "/poll?ms=200", &mut server.0)?;
+        assert!(
+            waited.parse::<u64>()? >= 150,
+            "a poll for 200 ms ended after {waited} ms"
+        );
+    }
     let leaked = get(&address, "/leak", &mut server.0)?;
     let (leak_pid, handle) = leaked.split_once(' ').expect("pid and handle");
     assert!(
@@ -794,6 +801,14 @@ if ($path === '/duplex') {
     ripht_fd_shutdown_write($open['handle']);
     echo read_reply($open['handle']);
     ripht_fd_close($open['handle']);
+    exit;
+}
+
+if ($path === '/poll') {
+    ripht_fd_open();
+    $start = hrtime(true);
+    ripht_fd_poll(isset($_GET['ms']) ? (int) $_GET['ms'] * 1_000_000 : null);
+    echo intdiv(hrtime(true) - $start, 1_000_000);
     exit;
 }
 

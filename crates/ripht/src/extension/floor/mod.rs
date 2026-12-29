@@ -157,8 +157,8 @@ impl Floor {
 
     /// Ends the request-scoped floor state: wakes any thread parked in the
     /// reactor's poll, closes every reactor handle, and restores the standard
-    /// descriptors' original flags. Idempotent. Runs at shutdown, before a PHP
-    /// child exits, and after every request a serve worker runs.
+    /// descriptors' original flags. Idempotent. Runs at shutdown and before a PHP
+    /// child exits.
     pub(crate) fn reset(&self) {
         #[cfg(feature = "serve")]
         fork::shutdown(&self.facts.fork);
@@ -194,7 +194,7 @@ impl Floor {
 
         move || {
             children::end_request();
-            reactor.reset();
+            reactor.end_request();
             fork::refill(&facts);
         }
     }
