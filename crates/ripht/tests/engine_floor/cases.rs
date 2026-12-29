@@ -3,9 +3,8 @@
 //! This binary runs without the libtest harness. With no case selected it is the
 //! driver: it runs every case in a fresh subprocess of itself, because the engine
 //! starts once per process, and exits nonzero when any case fails. A case process
-//! calls `EngineProcess::enter` first — except the one case that proves what an
-//! unwired process does — so a PHP child it spawns (this same binary) boots from
-//! inside `enter` and never reaches the case code.
+//! calls `EngineProcess::enter` first, so a PHP child it spawns (this same binary)
+//! boots from inside `enter` and never reaches the case code.
 
 use std::env;
 use std::error::Error;
@@ -24,7 +23,6 @@ use std::time::{Duration, Instant};
 
 use ripht::Engine;
 use ripht::PhpValue;
-use ripht::advanced::execution::native;
 use ripht::advanced::execution::native::{ArgInfo, NativeType};
 use ripht::advanced::execution::{
     BufferedResponseSink, CompileTransform, Compiled, ExecutionControl, ExecutionOptions,
@@ -32,7 +30,7 @@ use ripht::advanced::execution::{
 };
 use ripht::advanced::extension::{
     ChildBoot, DuplexSocket, EngineProcess, EngineProcessError, FingerprintSecret,
-    RuntimeFloorExtension, native_functions, owned_native_functions,
+    RuntimeFloorExtension,
 };
 use ripht::execution::{CliRequest, WebRequest};
 use ripht::extension::{
@@ -246,9 +244,6 @@ const CASES: &[Case] = &[
     ),
 ];
 
-/// The one case that must run without `EngineProcess::enter`.
-const UNWIRED_CASE: &str = "process_run_refuses_when_the_entry_is_not_wired";
-
 /// Writes the marker file once its peer closes the channel.
 fn mark_on_eof(endpoint: DuplexSocket) {
     let mut sink = Vec::new();
@@ -356,10 +351,6 @@ fn extensions() -> RegisteredExtensions {
 pub(super) fn main() -> ExitCode {
     let case = env::var(CASE_ENV).ok();
 
-    if case.as_deref() == Some(UNWIRED_CASE) {
-        return report(process_run_refuses_when_the_entry_is_not_wired());
-    }
-
     let process = match EngineProcess::enter(extensions()) {
         Ok(process) => process,
         Err(error) => {
@@ -397,10 +388,9 @@ fn report(result: CaseResult) -> ExitCode {
 
 /// Runs every case in its own subprocess and reports each by name.
 fn drive() -> ExitCode {
-    let names = std::iter::once(UNWIRED_CASE).chain(CASES.iter().map(|(name, _)| *name));
     let mut failed = 0;
 
-    for name in names {
+    for (name, _) in CASES {
         match run_case_process(name) {
             Ok(()) => println!("test {name} ... ok"),
             Err(error) => {
@@ -623,41 +613,16 @@ fn ensure(condition: bool, message: impl FnOnce() -> String) -> CaseResult {
 // Cases
 // ---------------------------------------------------------------------------
 
-/// A process that starts the engine with the floor's natives but never entered
-/// `EngineProcess` starts no PHP child.
-fn process_run_refuses_when_the_entry_is_not_wired() -> CaseResult {
-    let set = extensions();
-
-    native::Registrations::new()
-        .functions(native_functions(&set))
-        .owned_functions(owned_native_functions(&set))
-        .configure(cli_config())?;
-    Engine::start()?;
-
-    let value = run_json("echo json_encode(ripht_process_run());")?;
-
-    refused_naming_the_way_out(&value, "child_entry_unwired")
-}
-
 /// Without a child boot, the refusal says how to name the method a child runs.
 fn process_run_refuses_without_a_child_boot(process: EngineProcess) -> CaseResult {
     process.start(cli_config())?;
 
-    let value = run_json("echo json_encode(ripht_process_run());")?;
-
-    refused_naming_the_way_out(&value, "child_boot_unavailable")
-}
-
-/// `refusal` has this `reason`, and its message says how to name a child's method.
-fn refused_naming_the_way_out(refusal: &Value, reason: &str) -> CaseResult {
-    ensure(refusal["reason"] == reason, || {
-        format!("expected {reason}, got {refusal}")
-    })?;
-    let message = refusal["message"].as_str().unwrap_or_default();
+    let refusal = run_json("echo json_encode(ripht_process_run());")?;
+    let message = "no method is set for PHP children to run: pass --child-entry 'Namespace\\Class::method' to ripht, or pass ChildBoot::new(autoload, \"Namespace\\\\Class::method\") to App::children() or EngineProcess::child_boot()";
 
     ensure(
-        message.contains("--child-entry") && message.contains("App::children()"),
-        || format!("the refusal doesn't say how to name an entry: {refusal}"),
+        refusal["reason"] == "child_boot_unavailable" && refusal["message"] == message,
+        || format!("unexpected refusal: {refusal}"),
     )
 }
 

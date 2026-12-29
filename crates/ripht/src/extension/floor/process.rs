@@ -92,26 +92,20 @@ impl EngineProcess {
     /// the child script and exits the process without returning. The child
     /// removes its `RIPHT_CHILD_*` variables from the process environment here, and with
     /// another thread already running it refuses to boot and exits. Otherwise it
-    /// installs the duplex endpoints and offload jobs from `registered` and
-    /// enables `ripht_process_run`.
+    /// installs the duplex endpoints and offload jobs from `registered`.
     ///
     /// # Errors
     ///
     /// Returns [`EngineProcessError::AlreadyEntered`] if called a second time
     /// in the same process.
     pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
-        Self::enter_with(registered, true)
+        if fork::is_php_child() {
+            Self::enter_child(registered, SapiConfig::new(), Vec::new(), Vec::new());
+        }
+
+        Self::enter_parent(registered)
     }
 
-    /// Only an app with an explicit child program wires the linked worker entry.
-    #[cfg(feature = "serve")]
-    pub(crate) fn enter_linked_worker(
-        registered: RegisteredExtensions,
-    ) -> Result<Self, EngineProcessError> {
-        Self::enter_with(registered, false)
-    }
-
-    #[cfg(feature = "serve")]
     pub(crate) fn enter_child(
         mut registered: RegisteredExtensions,
         config: SapiConfig,
@@ -122,9 +116,9 @@ impl EngineProcess {
         fork::run_child(registered, floor, config, functions, classes)
     }
 
-    fn enter_with(
+    /// [`enter`](Self::enter) for a process that is not a PHP child.
+    pub(crate) fn enter_parent(
         mut registered: RegisteredExtensions,
-        wire_children: bool,
     ) -> Result<Self, EngineProcessError> {
         let floor = registered.take_floor();
         let facts = floor
@@ -136,20 +130,12 @@ impl EngineProcess {
             .take_signal_subscribers()
             .unwrap_or_else(|| Arc::new(SignalSubscribers::default()));
 
-        if wire_children && fork::is_php_child() {
-            fork::run_child(registered, floor, SapiConfig::new(), Vec::new(), Vec::new());
-        }
-
         if ENTERED.swap(true, Ordering::AcqRel) {
             return Err(EngineProcessError::AlreadyEntered);
         }
 
         if let Some(floor) = &floor {
             floor.install(&registered);
-        }
-
-        if wire_children {
-            fork::wire_entry(&facts.fork);
         }
 
         Ok(Self {

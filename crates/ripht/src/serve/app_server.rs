@@ -1313,7 +1313,7 @@ fn extension_worker(
     settings: super::WorkerSettings,
     registration: LinkedRegistration,
 ) -> Result<()> {
-    let process = crate::extension::floor::EngineProcess::enter_linked_worker(registered)
+    let process = crate::extension::floor::EngineProcess::enter_parent(registered)
         .map_err(ApplicationWorkerError::configure)?;
     let functions = app.map_or(&[][..], |app| &app.functions);
     let typed =

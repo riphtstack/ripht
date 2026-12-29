@@ -285,10 +285,10 @@ final class Task
     let missing = output(project, "without-floor", &address)?;
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("RuntimeFloorExtension"));
-    let mut plain = spawn(project, "unwired", &address)?;
+    let mut plain = spawn(project, "childless", &address)?;
     assert_eq!(
         get(&address, "/refused", &mut plain.0)?,
-        "child_entry_unwired"
+        "child_boot_unavailable"
     );
     plain.stop()?;
     for kind in ["child-limit", "child-program", "children-mismatch"] {
@@ -584,7 +584,7 @@ fn extensions_for(kind: &str) -> Result<RegisteredExtensions, ExtensionError> {
         "parent-build-error" => set.add(Broken).build(),
         "worker-build-error" if worker => set.add(Broken).build(),
         #[cfg(feature = "native")]
-        "floor" | "spares" | "pool" | "unwired" | "request-timeout" | "children-mismatch"
+        "floor" | "spares" | "pool" | "childless" | "request-timeout" | "children-mismatch"
         | "child-limit" | "child-program" => set
             .add(ripht::advanced::extension::RuntimeFloorExtension)
             .add(worker_extensions::Jobs)

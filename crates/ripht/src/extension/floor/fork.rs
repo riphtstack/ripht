@@ -28,7 +28,6 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::native::{class_name_problem, is_php_identifier};
@@ -163,9 +162,6 @@ const EXECUTION_FAILED: i32 = 97;
 pub(crate) struct ForkState {
     environment: OnceLock<std::sync::Arc<Environment>>,
     embedded_cache: OnceLock<PathBuf>,
-    /// Set once `EngineProcess::enter` has installed the endpoint table. Until
-    /// then `ripht_process_run` refuses `child_entry_unwired`.
-    entry_wired: AtomicBool,
     boot: OnceLock<Program>,
     /// Where every child starts, whatever directory a script has moved this
     /// process to.
@@ -216,11 +212,6 @@ fn set_directory(state: &ForkState) {
     }
 }
 
-/// Marks this process's engine entry as wired.
-pub(crate) fn wire_entry(state: &ForkState) {
-    state.entry_wired.store(true, Ordering::Release);
-}
-
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 struct Program {
     autoload: Vec<u8>,
@@ -252,8 +243,6 @@ pub(super) fn checked_entry(entry: &str) -> Result<&str, &'static str> {
 /// Why `ripht_process_run` started no child.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ChildRefusal {
-    /// The process never called `EngineProcess::enter` and set no child boot.
-    EntryUnwired,
     /// No [`ChildBoot`](process::ChildBoot) names what a child runs.
     BootUnavailable,
     /// The limit of running children is reached.
@@ -272,7 +261,6 @@ impl ChildRefusal {
     /// The `reason` PHP reads.
     pub(crate) fn reason(&self) -> &str {
         match self {
-            Self::EntryUnwired => "child_entry_unwired",
             Self::BootUnavailable => "child_boot_unavailable",
             Self::Capacity => "child_capacity",
             Self::Failed(reason) => reason,
@@ -282,8 +270,8 @@ impl ChildRefusal {
     /// What the program's author can do about it, where the reason doesn't say.
     pub(crate) fn message(&self) -> Option<&'static str> {
         match self {
-            Self::EntryUnwired | Self::BootUnavailable => Some(
-                "no method is named for PHP children to run: pass --child-entry 'Namespace\\Class::method' to the ripht command, or give ChildBoot::new(autoload, \"Namespace\\\\Class::method\") to App::children() or EngineProcess::child_boot()",
+            Self::BootUnavailable => Some(
+                "no method is set for PHP children to run: pass --child-entry 'Namespace\\Class::method' to ripht, or pass ChildBoot::new(autoload, \"Namespace\\\\Class::method\") to App::children() or EngineProcess::child_boot()",
             ),
             Self::Capacity | Self::Failed(_) => None,
         }
@@ -310,7 +298,6 @@ pub(crate) fn set_boot(state: &ForkState, boot: process::ChildBoot) -> bool {
     if boot.prespawn > 0 {
         let _ = state.spares.set(spares::Pool::new(boot.prespawn));
     }
-    wire_entry(state);
     true
 }
 
@@ -322,9 +309,8 @@ pub(crate) fn is_php_child() -> bool {
 /// Spawns the child behind `ripht_process_run` and returns its parent-end handle
 /// and pid, or a refusal reason.
 ///
-/// Refuses `child_entry_unwired` until `EngineProcess::enter` ran,
-/// `child_boot_unavailable` until a child boot is set, and `child_capacity` while
-/// the limit of children runs. The child is this same executable, so it links the
+/// Refuses `child_boot_unavailable` until a child boot is set, and `child_capacity`
+/// while the limit of children runs. The child is this same executable, so it links the
 /// same static PHP and extensions. It holds exactly stdin on `/dev/null`, the
 /// inherited stdout and stderr, and its socket: no other descriptor reaches it, even
 /// one another thread opened without `CLOEXEC` during the spawn. The pid is recorded
@@ -342,10 +328,6 @@ pub(crate) fn spawn_child(
     run_left: Option<Duration>,
     control: Option<std::sync::Weak<ripht_php_sapi::ExecutionControl>>,
 ) -> Result<(u64, i64), ChildRefusal> {
-    if !state.entry_wired.load(Ordering::Acquire) {
-        return Err(ChildRefusal::EntryUnwired);
-    }
-
     let program = state.boot.get().ok_or(ChildRefusal::BootUnavailable)?;
 
     if program
@@ -1072,7 +1054,6 @@ fn boot_child(
 
     // A nested child gets the same program, limit, INI and embedded files.
     floor.install(registered);
-    wire_entry(&facts.fork);
     let _ = facts.fork.boot.set(preamble.program.clone());
     if let Some(cache) = told.embedded_cache {
         let _ = facts.fork.embedded_cache.set(cache);

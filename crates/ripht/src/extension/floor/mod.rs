@@ -288,26 +288,8 @@ pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::reactor::Reactor;
-    use super::{Floor, ProcessFacts, RuntimeFloorExtension, fork, test_globals};
+    use super::{Floor, RuntimeFloorExtension, test_globals};
     use crate::extension::{Extension, ExtensionSet};
-
-    #[test]
-    fn process_run_refuses_until_the_entry_is_wired() {
-        let facts = ProcessFacts::default();
-
-        assert_eq!(
-            fork::spawn_child(
-                &facts.fork,
-                &facts.fingerprints,
-                &Reactor::new(),
-                None,
-                None,
-                None
-            ),
-            Err(fork::ChildRefusal::EntryUnwired)
-        );
-    }
 
     #[test]
     fn the_floor_registers_as_a_php_native_extension_and_hands_over_its_parts() {
