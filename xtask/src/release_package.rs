@@ -1702,6 +1702,27 @@ mod tests {
     }
 
     #[test]
+    fn a_platform_comes_from_the_link_plan_target() {
+        let prefix = tempfile::tempdir().unwrap();
+        let plan = prefix.path().join("lib/ripht-link-plan.json");
+        fs::create_dir(prefix.path().join("lib")).unwrap();
+
+        for (os, arch, env, expected) in [
+            ("macos", "aarch64", "", Some("macos-arm64")),
+            ("macos", "x86_64", "", Some("macos-x86_64")),
+            ("linux", "x86_64", "gnu", Some("linux-glibc-x86_64")),
+            ("linux", "aarch64", "gnu", Some("linux-glibc-arm64")),
+            ("linux", "x86_64", "musl", None),
+            ("windows", "x86_64", "msvc", Some("windows-x86_64")),
+        ] {
+            let target = serde_json::json!({"target": {"os": os, "arch": arch, "env": env}});
+            fs::write(&plan, target.to_string()).unwrap();
+
+            assert_eq!(platform(prefix.path()).ok(), expected, "{target}");
+        }
+    }
+
+    #[test]
     fn a_license_export_holds_only_regular_files() {
         let artifact = artifact(false);
         fs::create_dir(artifact.path().join("licenses/nested")).unwrap();
