@@ -3,8 +3,8 @@
 
 use std::env::{self, consts::EXE_SUFFIX};
 use std::error::Error;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 use std::sync::Barrier;
@@ -21,6 +21,8 @@ const CEDAR: &str = "Cedar's tools";
 /// Makes this program only prepare Composer. An argument reaches a process that has no
 /// environment.
 const PREPARE_ONLY: &str = "prepare-composer-only";
+/// Has one byte for each start of the program that runs Composer again.
+const STARTS: &str = "starts";
 
 fn main() -> Outcome<ExitCode> {
     if env::args_os().any(|argument| argument == PREPARE_ONLY) {
@@ -48,6 +50,7 @@ fn main() -> Outcome<ExitCode> {
                 status.code().ok_or("Composer ended by a signal")?,
             )?))
         }
+        "runs composer again" => run_composer_again(),
         "checks" => {
             check()?;
             eprintln!("composer_program: passed");
@@ -104,6 +107,7 @@ fn check() -> Outcome {
     many_threads_can_prepare_one_directory()?;
     a_program_that_does_not_run_as_php_is_refused(&composer)?;
     a_script_can_start_this_program(&composer)?;
+    a_script_that_starts_this_program_again_and_again_is_refused()?;
     a_directory_that_path_cannot_hold_is_refused()?;
     #[cfg(unix)]
     {
@@ -152,6 +156,7 @@ fn write_project() -> Outcome {
                 "update-composer": "@composer self-update",
                 "system-command": "ls",
                 "this-program": format!("cd .. && \"{program}\" {PREPARE_ONLY}"),
+                "this-program-again": format!("cd .. && \"{program}\""),
             },
         })
         .to_string(),
@@ -421,6 +426,43 @@ fn a_script_can_start_this_program(composer: &Composer) -> Outcome {
     let output = in_project(composer.command().args(["run-script", "this-program"]))?;
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    Ok(())
+}
+
+/// Runs a script that starts this program again. It ends by itself after a few starts, so a test
+/// that starts it ends even when nothing refuses it.
+fn run_composer_again() -> Outcome<ExitCode> {
+    let mut starts = File::options().create(true).append(true).open(STARTS)?;
+    starts.write_all(b".")?;
+    if starts.metadata()?.len() > 14 {
+        return Err("Composer was never refused".into());
+    }
+    let status = Composer::in_dir(CEDAR)?
+        .command()
+        .args(["--working-dir=project", "run-script", "this-program-again"])
+        .status()?;
+    Ok(if status.success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn a_script_that_starts_this_program_again_and_again_is_refused() -> Outcome {
+    let output = Command::new(env::current_exe()?)
+        .env(ROLE, "runs composer again")
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains(
+            "cannot start Composer: 10 runs of it are open inside each other; look in \
+             composer.json for a script that starts this program, which runs Composer again"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(fs::metadata(STARTS)?.len(), 11, "ten runs of Composer");
     Ok(())
 }
 

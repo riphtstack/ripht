@@ -278,6 +278,25 @@ fn composer_updates_only_with_ripht() {
 }
 
 #[test]
+fn a_run_inside_ten_others_names_what_to_look_for() {
+    let project = Project::new();
+
+    let output = project
+        .ripht()
+        .args(["composer", "--version"])
+        .env("RIPHT_COMPOSER_DEPTH", "10")
+        .output()
+        .expect("ripht composer");
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        stderr(&output),
+        "error: Ripht cannot start Composer: 10 runs of it are open inside each other; look in \
+         composer.json for a script that starts this program, which runs Composer again\n"
+    );
+}
+
+#[test]
 fn a_directory_that_ripht_cannot_write_is_named() {
     let project = Project::new();
     let home = project.home().join("ripht");

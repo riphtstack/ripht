@@ -66,6 +66,10 @@ const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// A setting that PHP ignores. A process with this argument was started to run PHP, whatever its
 /// name is, and its children do not have it.
 const STARTED_AS_PHP: &str = "ripht.started_as_php=1";
+/// How many runs of Composer are open around a process, each started inside the one before.
+const DEPTH: &str = "RIPHT_COMPOSER_DEPTH";
+/// A project's own scripts go a few runs deep. Ten mean that a script starts itself again.
+const MAX_DEPTH: u32 = 10;
 #[cfg(windows)]
 const BATCH: (&str, &str) = ("composer.bat", "@\"%~dp0php.exe\" \"%~dp0composer\" %*\r\n");
 
@@ -93,12 +97,20 @@ impl Composer {
     ///
     /// Fails when a file has to be written and `dir` does not allow it, when `PATH` cannot hold
     /// `dir` because of a `:` in its name (`"` on Windows), and in a process that was started as
-    /// `php` and did not run PHP: it would start itself again without end.
+    /// `php` and did not run PHP: it would start itself again without end. Fails too when ten runs
+    /// of Composer are open inside each other, as when a script in `composer.json` starts your
+    /// program and your program runs Composer again.
     pub fn in_dir(dir: impl Into<PathBuf>) -> io::Result<Self> {
         if was_started_as_php() {
             return Err(io::Error::other(
                 "this program was started as php and did not run PHP; call ripht::command::run_if_named_php first in main, and keep the arg0 of the command",
             ));
+        }
+        let depth = depth();
+        if depth >= MAX_DEPTH {
+            return Err(io::Error::other(format!(
+                "cannot start Composer: {depth} runs of it are open inside each other; look in composer.json for a script that starts this program, which runs Composer again"
+            )));
         }
         let dir = std::path::absolute(dir.into())?;
         let dir = ripht_php_sapi::php_path(&dir);
@@ -144,7 +156,8 @@ impl Composer {
         command
             .args(["-d", STARTED_AS_PHP])
             .env("PHP_BINARY", &self.php)
-            .env("PATH", &self.path);
+            .env("PATH", &self.path)
+            .env(DEPTH, depth().saturating_add(1).to_string());
         command
     }
 }
@@ -195,6 +208,13 @@ fn was_started_as_php() -> bool {
     let mut arguments = env::args_os();
     arguments.next().is_some_and(|name| is_php_name(&name))
         || arguments.any(|argument| argument == STARTED_AS_PHP)
+}
+
+fn depth() -> u32 {
+    env::var(DEPTH)
+        .ok()
+        .and_then(|depth| depth.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Names the directory of `program`. A hard link stays on the old file when an update replaces
