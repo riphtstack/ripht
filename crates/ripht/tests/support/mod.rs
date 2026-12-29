@@ -5,13 +5,7 @@
 #![allow(dead_code, reason = "each test binary uses a different subset")]
 
 #[cfg(feature = "extension")]
-use std::sync::{Arc, Mutex};
-
-#[cfg(feature = "extension")]
-use ripht::extension::{
-    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
-    ExtensionSet,
-};
+use ripht::extension::{Extension, ExtensionError, ExtensionName, ExtensionSet};
 
 #[cfg(feature = "serve")]
 pub mod serve_fixture;
@@ -20,15 +14,6 @@ pub mod serve_fixture;
 #[cfg(feature = "extension")]
 pub fn name(text: &str) -> ExtensionName {
     ExtensionName::new(text).expect("test names are valid")
-}
-
-/// Returns the code of the extension error wrapped inside `error`.
-#[cfg(feature = "extension")]
-pub fn inner_code(error: &ExtensionError) -> Option<&'static str> {
-    match error {
-        ExtensionError::RegistrationFailed { error, .. } => Some(error.code()),
-        _ => None,
-    }
 }
 
 /// Adds `extensions` to one set, in the order given.
@@ -43,107 +28,4 @@ pub fn set_of<E: Extension>(extensions: impl IntoIterator<Item = E>) -> Extensio
 #[cfg(feature = "extension")]
 pub fn refusal_of(set: ExtensionSet) -> ExtensionError {
     set.build().expect_err("the extension set is refused")
-}
-
-/// What one extension saw of its registry while `register` ran.
-#[cfg(feature = "extension")]
-#[derive(Debug)]
-pub struct Observation {
-    /// The name the registry reported for the registering extension.
-    pub extension: ExtensionName,
-    /// The capabilities the registry listed as declared.
-    pub declared: Vec<Capability>,
-    /// The `Debug` text of the registry itself.
-    pub registry_debug: String,
-    /// The `Debug` text of the host handle, taken only when `Host` was declared.
-    #[cfg(feature = "serve")]
-    pub host_debug: Option<String>,
-    /// The `Debug` text of the native handle, taken only when `PhpNative` was
-    /// declared.
-    #[cfg(feature = "native")]
-    pub php_debug: Option<String>,
-    /// The `Debug` text of the duplex handle, taken only when `Duplex` was
-    /// declared.
-    #[cfg(feature = "native")]
-    pub duplex_debug: Option<String>,
-}
-
-#[cfg(feature = "extension")]
-struct Inspector {
-    descriptor: ExtensionDescriptor,
-    seen: Arc<Mutex<Option<Observation>>>,
-}
-
-#[cfg(feature = "extension")]
-impl Extension for Inspector {
-    fn descriptor(&self) -> ExtensionDescriptor {
-        self.descriptor.clone()
-    }
-
-    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        let declared: Vec<Capability> = registry.capabilities().iter().collect();
-        let registry_debug = format!("{registry:?}");
-        let extension = registry.extension().clone();
-
-        #[cfg(feature = "serve")]
-        let host_debug = if declared.contains(&Capability::Host) {
-            Some(format!("{:?}", registry.host()?))
-        } else {
-            None
-        };
-
-        #[cfg(feature = "native")]
-        let php_debug = if declared.contains(&Capability::PhpNative) {
-            Some(format!("{:?}", registry.php()?))
-        } else {
-            None
-        };
-
-        #[cfg(feature = "native")]
-        let duplex_debug = if declared.contains(&Capability::Duplex) {
-            Some(format!("{:?}", registry.duplex()?))
-        } else {
-            None
-        };
-
-        let earlier = self
-            .seen
-            .lock()
-            .expect("the observation lock")
-            .replace(Observation {
-                extension,
-                declared,
-                registry_debug,
-                #[cfg(feature = "serve")]
-                host_debug,
-                #[cfg(feature = "native")]
-                php_debug,
-                #[cfg(feature = "native")]
-                duplex_debug,
-            });
-
-        assert!(earlier.is_none(), "the extension registers once");
-
-        Ok(())
-    }
-}
-
-/// Registers one extension with `descriptor` and returns what its registry and
-/// capability handles showed it.
-#[cfg(feature = "extension")]
-pub fn inspect(descriptor: ExtensionDescriptor) -> Observation {
-    let seen = Arc::new(Mutex::new(None));
-    let inspector = Inspector {
-        descriptor,
-        seen: Arc::clone(&seen),
-    };
-
-    ExtensionSet::default()
-        .add(inspector)
-        .build()
-        .expect("the extension registers");
-
-    let observation = seen.lock().expect("the observation lock").take();
-
-    observation.expect("the extension registered")
 }

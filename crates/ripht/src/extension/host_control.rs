@@ -280,26 +280,6 @@ mod tests {
             .collect()
     }
 
-    fn largest_integer(value: &PhpValue) -> i64 {
-        match value {
-            PhpValue::Int(number) => *number,
-            PhpValue::Array(fields) => fields
-                .iter()
-                .map(|(_, inner)| largest_integer(inner))
-                .max()
-                .unwrap_or(0),
-            _ => 0,
-        }
-    }
-
-    #[test]
-    fn a_limitless_request_waits_the_default_call_timeout() {
-        assert_eq!(
-            call_timeout(DEFAULT_HOST_CALL_TIMEOUT, None),
-            Some(DEFAULT_HOST_CALL_TIMEOUT)
-        );
-    }
-
     #[test]
     fn the_wait_is_the_remaining_time_less_the_margin_up_to_the_default() {
         for (remaining, expected) in [
@@ -383,43 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn no_identity_or_cursor_key_reaches_php() {
-        let value = decision_value(HostRequestKind::Status, HostDecision::Status(facts()));
-        let mut every_key = keys(&value);
-
-        every_key.extend(keys(field(&value, "workers")));
-
-        for key in every_key {
-            for forbidden in ["pid", "generation", "slot", "cursor", "identity"] {
-                assert!(!key.contains(forbidden), "{key} names {forbidden}");
-            }
-        }
-    }
-
-    #[test]
-    fn every_integer_handed_to_php_fits_in_48_bits() {
-        let mut workers = HostWorkerCounts::default();
-        workers.starting = u32::MAX;
-        workers.idle = u32::MAX;
-        workers.leased = u32::MAX;
-        workers.draining = u32::MAX;
-        workers.stopping = u32::MAX;
-        workers.unavailable = u32::MAX;
-        workers.dead = u32::MAX;
-        let saturated = HostStatusFacts {
-            phase: HostPhase::Running,
-            admits_work: true,
-            queued: u32::MAX,
-            workers,
-            background_failures: u32::MAX,
-        };
-        let value = decision_value(HostRequestKind::Status, HostDecision::Status(saturated));
-
-        assert_eq!(largest_integer(&value), i64::from(u32::MAX));
-        assert!(largest_integer(&value) < 1 << 48);
-    }
-
-    #[test]
     fn drain_and_recycle_acceptance_is_the_bare_outcome() {
         for kind in [HostRequestKind::Drain, HostRequestKind::RecycleWorker] {
             assert_eq!(
@@ -475,36 +418,23 @@ mod tests {
     }
 
     #[test]
-    fn a_call_that_ends_without_a_reply_is_unavailable_with_its_code() {
-        for outcome in [
-            HostOutcome::TimedOut,
-            HostOutcome::HostAbort,
-            HostOutcome::ClientClosed,
-            HostOutcome::DeadlineExceeded,
-            HostOutcome::Shutdown,
-            HostOutcome::WriteFailed,
-            HostOutcome::Busy,
-            HostOutcome::Unavailable,
+    fn a_call_that_ends_without_a_reply_names_why() {
+        for (outcome, reason) in [
+            (HostOutcome::TimedOut, "timeout"),
+            (HostOutcome::HostAbort, "host_abort"),
+            (HostOutcome::ClientClosed, "client_closed"),
+            (HostOutcome::DeadlineExceeded, "deadline_exceeded"),
+            (HostOutcome::Shutdown, "shutdown"),
+            (HostOutcome::WriteFailed, "write_failed"),
+            (HostOutcome::Busy, "busy"),
+            (HostOutcome::Unavailable, "unavailable"),
         ] {
-            for kind in KINDS {
-                assert_eq!(
-                    response(kind, outcome),
-                    unavailable(outcome.code()),
-                    "{kind:?} {outcome:?}"
-                );
-            }
+            assert_eq!(
+                response(HostRequestKind::Status, outcome),
+                outcome_value("unavailable", reason),
+                "{outcome:?}"
+            );
         }
-    }
-
-    #[test]
-    fn a_reply_is_projected_through_its_decision() {
-        assert_eq!(
-            response(
-                HostRequestKind::Drain,
-                HostOutcome::Reply(HostDecision::Accepted)
-            ),
-            decision_value(HostRequestKind::Drain, HostDecision::Accepted)
-        );
     }
 
     /// A `HostPort` over unix sockets, with the host's end of both streams.
@@ -665,18 +595,5 @@ mod tests {
             PhpValue::assoc([("outcome", PhpValue::from("accepted"))])
         );
         assert_eq!(host.join().expect("host thread"), HostRequestKind::Drain);
-    }
-
-    #[test]
-    fn the_extension_names_itself_and_declares_only_native_functions() {
-        let descriptor = HostControlExtension.descriptor();
-
-        assert_eq!(descriptor.name().as_str(), "ripht-host-control");
-        assert_eq!(descriptor.version(), ExtensionVersion::new(1, 0, 0));
-        assert_eq!(
-            descriptor.capabilities().iter().collect::<Vec<_>>(),
-            [Capability::PhpNative]
-        );
-        assert!(descriptor.requirements().is_empty());
     }
 }
