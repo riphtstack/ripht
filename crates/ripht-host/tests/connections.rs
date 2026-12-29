@@ -16,8 +16,8 @@ use hyper_util::rt::TokioIo;
 use ripht_host::{
     Acceptor, DynamicRequest, FactSubscriber, HeldStreams, HostFact, HostRouterConfig,
     PhpResponseEvent, PoolConfig, ProcessModel, RequestOutcome, ResolverConfig, RunningServer,
-    RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownRequest,
-    StreamMessage, WorkerCommand, WorkerCount,
+    RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ServerListener,
+    ShutdownRequest, StreamMessage, WorkerCommand, WorkerCount,
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -68,7 +68,7 @@ impl RuntimeAdapter<DynamicRequest> for Adapter {
     }
 }
 
-type Builder = ServerBuilder<Init, fn() -> Adapter, Adapter>;
+type Builder<L = ()> = ServerBuilder<Init, fn() -> Adapter, Adapter, L>;
 
 fn command(marker: &Path) -> WorkerCommand {
     static FIRST_RUN: Once = Once::new();
@@ -145,10 +145,14 @@ impl<S: tracing::Subscriber> Layer<S> for Events {
     }
 }
 
-/// A server with one worker on a free loopback port. Its Rust routes are
-/// `/slow`, which answers after three idle limits, and `/upgrade`, whose
-/// connection echoes one byte and ends.
-fn server(temp: &TempDir) -> Builder {
+/// A server on a free loopback port.
+fn server(temp: &TempDir) -> Builder<ServerListener> {
+    php(temp).bind("127.0.0.1:0".parse().expect("listener address"))
+}
+
+/// PHP with one worker. Its Rust routes are `/slow`, which answers after three
+/// idle limits, and `/upgrade`, whose connection echoes one byte and ends.
+fn php(temp: &TempDir) -> Builder {
     let public = temp.path().join("public");
 
     std::fs::create_dir_all(&public).expect("public root");
@@ -169,8 +173,7 @@ fn server(temp: &TempDir) -> Builder {
     let router = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
         .held_streams(HeldStreams::default());
 
-    ServerBuilder::new(
-        "127.0.0.1:0".parse().expect("listener address"),
+    ServerBuilder::unbound(
         pool,
         vec![command(&temp.path().join("marker"))],
         Init {
@@ -1069,7 +1072,7 @@ async fn an_answer_php_gives_up_says_why() {
 #[tokio::test]
 async fn a_stopping_pool_takes_uploads_that_began_and_refuses_new_ones() {
     let temp = TempDir::new().expect("tempdir");
-    let pool = server(&temp).start_pool().await.expect("pool");
+    let pool = php(&temp).start_pool().await.expect("pool");
     let request = |path: &str, body: Body| {
         let request = Request::post(path).body(body).expect("request");
         let answer = pool.service().oneshot(request);

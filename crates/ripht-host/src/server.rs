@@ -145,9 +145,13 @@ where
 /// Validates route mounts, router transforms, and connection limits *before*
 /// binding any socket or spawning any PHP worker process.
 #[must_use]
-pub struct ServerBuilder<I, F, A> {
-    listener: Option<ListenerSource>,
-    acceptor: Option<TransportAcceptor>,
+pub struct ServerBuilder<I, F, A, L = ()> {
+    listener: L,
+    php: PhpSetup<I, F, A>,
+}
+
+/// What a server and a pool have in common.
+struct PhpSetup<I, F, A> {
     pool: crate::PoolConfig,
     commands: Vec<WorkerCommand>,
     init: I,
@@ -159,9 +163,17 @@ pub struct ServerBuilder<I, F, A> {
     mounts: Vec<RouteMount>,
     host_calls: HostCalls,
     router_transform: Option<RouterTransform>,
-    connections: ConnectionLimits,
-    max_connections: Option<NonZeroUsize>,
     _adapter: PhantomData<fn() -> A>,
+}
+
+/// The listener of a [`ServerBuilder`] and what its client connections may do.
+///
+/// A builder without one starts a pool, which has no connections of its own.
+pub struct ServerListener {
+    source: ListenerSource,
+    acceptor: Option<TransportAcceptor>,
+    limits: ConnectionLimits,
+    max_connections: Option<NonZeroUsize>,
 }
 
 impl<I, F, A> ServerBuilder<I, F, A>
@@ -183,7 +195,7 @@ where
         resolver: ServeResolver,
         adapter_factory: F,
         router: HostRouterConfig,
-    ) -> Self {
+    ) -> ServerBuilder<I, F, A, ServerListener> {
         Self::unbound(pool, commands, init, resolver, adapter_factory, router).bind(address)
     }
 
@@ -191,7 +203,7 @@ where
     ///
     /// Finish with [`Self::start_pool`] to embed [`PhpService`](crate::PhpService)
     /// inside an existing axum or Tower server, or attach a listener with
-    /// [`Self::bind`] / [`Self::listener`] and call [`Self::start`].
+    /// [`Self::bind`] / [`Self::listener`] and call [`ServerBuilder::start`].
     pub fn unbound(
         pool: crate::PoolConfig,
         commands: Vec<WorkerCommand>,
@@ -201,41 +213,87 @@ where
         router: HostRouterConfig,
     ) -> Self {
         Self {
-            listener: None,
-            acceptor: None,
-            pool,
-            commands,
-            init,
-            resolver,
-            adapter_factory,
-            router,
-            trace_selection: None,
-            trace_sample: TraceSample::default(),
-            mounts: Vec::new(),
-            host_calls: HostCalls::default(),
-            router_transform: None,
-            connections: ConnectionLimits::default(),
-            max_connections: None,
-            _adapter: PhantomData,
+            listener: (),
+            php: PhpSetup {
+                pool,
+                commands,
+                init,
+                resolver,
+                adapter_factory,
+                router,
+                trace_selection: None,
+                trace_sample: TraceSample::default(),
+                mounts: Vec::new(),
+                host_calls: HostCalls::default(),
+                router_transform: None,
+                _adapter: PhantomData,
+            },
         }
     }
 
-    /// Sets the TCP address to bind when [`Self::start`] runs.
-    pub fn bind(self, address: SocketAddr) -> Self {
+    /// Sets the TCP address to bind when [`ServerBuilder::start`] runs.
+    pub fn bind(self, address: SocketAddr) -> ServerBuilder<I, F, A, ServerListener> {
         self.listener(address)
     }
 
     /// Supplies either a TCP address to bind or a listener socket you already
     /// bound (such as port `0` or a systemd-inherited socket).
-    pub fn listener(mut self, listener: impl Into<ListenerSource>) -> Self {
-        self.listener = Some(listener.into());
-        self
+    pub fn listener(
+        self,
+        listener: impl Into<ListenerSource>,
+    ) -> ServerBuilder<I, F, A, ServerListener> {
+        ServerBuilder {
+            listener: ServerListener {
+                source: listener.into(),
+                acceptor: None,
+                limits: ConnectionLimits::default(),
+                max_connections: None,
+            },
+            php: self.php,
+        }
     }
 
+    /// Starts a PHP worker pool without binding an HTTP listener.
+    ///
+    /// The caller owns HTTP acceptance and requests pool shutdown when it
+    /// stops accepting requests. A pool has no connections of its own, so their
+    /// settings do not compile here:
+    ///
+    /// ```compile_fail
+    /// # use std::num::NonZeroUsize;
+    /// # use ripht_host::{DynamicRequest, RuntimeAdapter, ServerBuilder};
+    /// # async fn start<A>(pool: ServerBuilder<(), fn() -> A, A>)
+    /// # where A: RuntimeAdapter<DynamicRequest, Payload = ()> + Send + 'static, A::Response: Send + 'static {
+    /// pool.max_connections(NonZeroUsize::MIN).start_pool().await;
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed route, worker startup, or trace-delivery failure.
+    pub async fn start_pool(mut self) -> Result<PhpPool, ServeError> {
+        let prepared = self.php.prepare_router()?;
+        let StartedRouter {
+            runtime,
+            router,
+            startup_facts,
+        } = self.php.start_router(prepared, None).await?;
+        Ok(PhpPool::new(runtime.control(), router, startup_facts))
+    }
+}
+
+impl<I, F, A> ServerBuilder<I, F, A, ServerListener>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    F: Fn() -> A + Clone + Send + Sync + 'static,
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Payload: Serialize + Send + Sync + 'static,
+    A::Response: Send + 'static,
+{
     /// Wraps every accepted TCP connection with an [`Acceptor`](crate::Acceptor)
     /// (for example TLS termination with `tokio-rustls`) before serving HTTP.
     pub fn acceptor(mut self, acceptor: impl Into<TransportAcceptor>) -> Self {
-        self.acceptor = Some(acceptor.into());
+        self.listener.acceptor = Some(acceptor.into());
         self
     }
 
@@ -260,7 +318,7 @@ where
     /// [`Self::start`] rejects a zero duration or clock overflow with
     /// [`ServeError::WriteTimeout`] before binding the listener.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
-        self.connections.write_timeout = timeout;
+        self.listener.limits.write_timeout = timeout;
         self
     }
 
@@ -274,7 +332,7 @@ where
     /// [`Self::start`] rejects a zero duration or clock overflow with
     /// [`ServeError::ConnectionIdleTimeout`] before binding the listener.
     pub fn connection_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.connections.idle_timeout = timeout;
+        self.listener.limits.idle_timeout = timeout;
         self
     }
 
@@ -295,68 +353,7 @@ where
     /// low, fewer connections are open at once, and one `warn` with
     /// `event = "connection.limit_lowered"` says how many.
     pub fn max_connections(mut self, connections: NonZeroUsize) -> Self {
-        self.max_connections = Some(connections);
-        self
-    }
-
-    /// Sets initial PHP function trace patterns before the server accepts its
-    /// first request.
-    ///
-    /// Patterns can later be changed live via
-    /// [`HostControl::set_trace_patterns`].
-    pub fn trace_patterns(mut self, patterns: TracePatterns) -> Self {
-        self.trace_selection = Some(patterns);
-
-        self
-    }
-
-    /// Chooses which requests traced workers record (every request by default).
-    ///
-    /// Unsampled requests run untraced on any available worker without waiting.
-    pub fn trace_sample(mut self, sample: TraceSample) -> Self {
-        self.trace_sample = sample;
-
-        self
-    }
-
-    /// Mounts a Rust axum [`RouteMount`] under its URL prefix beside PHP.
-    ///
-    /// May be called multiple times. [`Self::start`] and [`Self::start_pool`]
-    /// validate every mount before binding or starting workers, returning
-    /// [`ServeError::RouteMount`] if two prefixes overlap, if a prefix overlaps
-    /// [`HostRouterConfig::status_path`], or if axum rejects nesting. Mounts
-    /// are attached before [`Self::router_transform`] runs.
-    pub fn mount(mut self, mount: RouteMount) -> Self {
-        self.mounts.push(mount);
-
-        self
-    }
-
-    /// Registers async Rust [`HostCalls`] handlers callable from PHP scripts
-    /// running in any worker.
-    ///
-    /// May be called multiple times; later handlers with the same name replace
-    /// earlier ones. Unregistered names fail in PHP with `unknown_call`.
-    pub fn host_calls(mut self, calls: HostCalls) -> Self {
-        self.host_calls.extend(calls);
-
-        self
-    }
-
-    /// Customizes the axum `Router` (adding routes or Tower middleware layers)
-    /// before the listener binds or PHP workers start.
-    ///
-    /// Only the last transformation is kept. The closure receives the router
-    /// with PHP as its fallback, the optional status route, and all
-    /// [`Self::mount`] routes already attached; middleware layers added here
-    /// wrap PHP responses too. If the closure panics (with unwinding enabled),
-    /// startup returns [`ServeError::RouterTransform`] before anything binds.
-    pub fn router_transform<R>(mut self, transform: R) -> Self
-    where
-        R: FnOnce(Router) -> Router + Send + 'static,
-    {
-        self.router_transform = Some(Box::new(transform));
-
+        self.listener.max_connections = Some(connections);
         self
     }
 
@@ -389,7 +386,7 @@ where
     /// # Errors
     ///
     /// Returns the same failures as [`Self::start`] and
-    /// [`RuntimeError::StartupInterrupted`] when cancelled.
+    /// [`RuntimeError::StartupInterrupted`] when canceled.
     #[doc(hidden)]
     pub async fn start_with_cancellation(
         self,
@@ -399,32 +396,32 @@ where
     }
 
     async fn start_inner(
-        mut self,
+        self,
         cancellation: Option<watch::Receiver<bool>>,
     ) -> Result<RunningServer, ServeError> {
-        let prepared = self.prepare_router()?;
-        let listener_source = self.listener.take().ok_or(ServeError::ListenerRequired)?;
-        let mut connections = self.connections;
+        let Self { listener, mut php } = self;
+        let prepared = php.prepare_router()?;
+        let mut limits = listener.limits;
 
-        connections.ensure_valid()?;
-        connections.max_connections = self
+        limits.ensure_valid()?;
+        limits.max_connections = listener
             .max_connections
             .map_or_else(
-                || connections.max_connections + self.router.stream_limit(),
+                || limits.max_connections + php.router.stream_limit(),
                 NonZeroUsize::get,
             )
             .min(Semaphore::MAX_PERMITS);
 
         // Workers keep the limit they start with, so it is raised before them.
-        let connections = connections.fit_open_files();
-        let grace = self.pool.shutdown_grace();
-        let (listener, local_address) = listener_source.open().await?;
-        let acceptor = self.acceptor.take();
+        let limits = limits.fit_open_files();
+        let grace = php.pool.shutdown_grace();
+        let acceptor = listener.acceptor;
+        let (listener, local_address) = listener.source.open().await?;
         let StartedRouter {
             runtime,
             router,
             startup_facts,
-        } = self.start_router(prepared, cancellation).await?;
+        } = php.start_router(prepared, cancellation).await?;
         let control = runtime.control();
         let (listener_stop, listener_stopped) = oneshot::channel();
         let (supervisor_stop, supervisor_stopped) = oneshot::channel();
@@ -435,7 +432,7 @@ where
                 let _ = listener_stopped.await;
             };
 
-            serve_connections(listener, router, acceptor, connections, shutdown).await;
+            serve_connections(listener, router, acceptor, limits, shutdown).await;
 
             Ok(())
         });
@@ -494,24 +491,86 @@ where
             task: Some(task),
         })
     }
-    /// Starts a PHP worker pool without binding an HTTP listener.
+}
+
+impl<I, F, A, L> ServerBuilder<I, F, A, L>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    F: Fn() -> A + Clone + Send + Sync + 'static,
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Payload: Serialize + Send + Sync + 'static,
+    A::Response: Send + 'static,
+{
+    /// Sets initial PHP function trace patterns before the server accepts its
+    /// first request.
     ///
-    /// The caller owns HTTP acceptance and requests pool shutdown when it
-    /// stops accepting requests.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed route, worker startup, or trace-delivery failure.
-    pub async fn start_pool(mut self) -> Result<PhpPool, ServeError> {
-        let prepared = self.prepare_router()?;
-        let StartedRouter {
-            runtime,
-            router,
-            startup_facts,
-        } = self.start_router(prepared, None).await?;
-        Ok(PhpPool::new(runtime.control(), router, startup_facts))
+    /// Patterns can later be changed live via
+    /// [`HostControl::set_trace_patterns`].
+    pub fn trace_patterns(mut self, patterns: TracePatterns) -> Self {
+        self.php.trace_selection = Some(patterns);
+
+        self
     }
 
+    /// Chooses which requests traced workers record (every request by default).
+    ///
+    /// Unsampled requests run untraced on any available worker without waiting.
+    pub fn trace_sample(mut self, sample: TraceSample) -> Self {
+        self.php.trace_sample = sample;
+
+        self
+    }
+
+    /// Mounts a Rust axum [`RouteMount`] under its URL prefix beside PHP.
+    ///
+    /// May be called multiple times. [`ServerBuilder::start`] and [`ServerBuilder::start_pool`]
+    /// validate every mount before binding or starting workers, returning
+    /// [`ServeError::RouteMount`] if two prefixes overlap, if a prefix overlaps
+    /// [`HostRouterConfig::status_path`], or if axum rejects nesting. Mounts
+    /// are attached before [`Self::router_transform`] runs.
+    pub fn mount(mut self, mount: RouteMount) -> Self {
+        self.php.mounts.push(mount);
+
+        self
+    }
+
+    /// Registers async Rust [`HostCalls`] handlers callable from PHP scripts
+    /// running in any worker.
+    ///
+    /// May be called multiple times; later handlers with the same name replace
+    /// earlier ones. Unregistered names fail in PHP with `unknown_call`.
+    pub fn host_calls(mut self, calls: HostCalls) -> Self {
+        self.php.host_calls.extend(calls);
+
+        self
+    }
+
+    /// Customizes the axum `Router` (adding routes or Tower middleware layers)
+    /// before the listener binds or PHP workers start.
+    ///
+    /// Only the last transformation is kept. The closure receives the router
+    /// with PHP as its fallback, the optional status route, and all
+    /// [`Self::mount`] routes already attached; middleware layers added here
+    /// wrap PHP responses too. If the closure panics (with unwinding enabled),
+    /// startup returns [`ServeError::RouterTransform`] before anything binds.
+    pub fn router_transform<R>(mut self, transform: R) -> Self
+    where
+        R: FnOnce(Router) -> Router + Send + 'static,
+    {
+        self.php.router_transform = Some(Box::new(transform));
+
+        self
+    }
+}
+
+impl<I, F, A> PhpSetup<I, F, A>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    F: Fn() -> A + Clone + Send + Sync + 'static,
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Payload: Serialize + Send + Sync + 'static,
+    A::Response: Send + 'static,
+{
     fn prepare_router(&mut self) -> Result<Option<(Router, LatePhp)>, ServeError> {
         ensure_valid_mounts(&self.mounts, self.router.status_path())
             .map_err(ServeError::RouteMount)?;
@@ -784,8 +843,6 @@ pub enum ServeError {
         /// Panic text.
         message: String,
     },
-    /// The unbound builder was started as a server instead of a pool.
-    ListenerRequired,
     /// The listener address could not be bound or inspected.
     Bind {
         /// Requested listener address.
@@ -823,9 +880,6 @@ impl fmt::Display for ServeError {
             Self::RouterTransform { message } => {
                 write!(formatter, "router transform failed: {message}")
             }
-            Self::ListenerRequired => formatter.write_str(
-                "a server needs a listener address; use start_pool for a caller-owned listener",
-            ),
             Self::Bind { address, source } => {
                 write!(formatter, "binding listener {address}: {source}")
             }
@@ -857,8 +911,7 @@ impl Error for ServeError {
             Self::Runtime(error) | Self::Listener(error) => Some(error),
             Self::Cleanup { operation, .. } => Some(operation),
             Self::ListenerTask(error) => Some(error),
-            Self::ListenerRequired
-            | Self::RouterTransform { .. }
+            Self::RouterTransform { .. }
             | Self::ListenerStopped
             | Self::WriteTimeout(_)
             | Self::ConnectionIdleTimeout(_) => None,

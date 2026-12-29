@@ -277,7 +277,7 @@ pub use roll::{RollError, RollOutcome, RollRequest};
 #[cfg(feature = "http")]
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
 #[cfg(feature = "http")]
-pub use server::{RunningServer, ServeError, ServerBuilder};
+pub use server::{RunningServer, ServeError, ServerBuilder, ServerListener};
 #[cfg(feature = "http")]
 pub use status::{HostSnapshot, HostSnapshotChange, HostSnapshotCursor, HostSnapshotUnavailable};
 #[cfg(feature = "http")]

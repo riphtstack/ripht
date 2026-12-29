@@ -911,10 +911,11 @@ pub mod advanced {
             ProxyNetwork, ProxyNetworkError, PublicRoot, RequestProjectionError,
             ResolverBuildError, ResolverConfig, RouteMount, RouteMountError, RuntimeAdapter,
             ScriptPath, ServeMode, ServePlan, ServeRequest, ServeResolver, ServerBuilder,
-            SharedHostRuntime, ShutdownError, StaticFileError, StaticPlan, StatusBody,
-            SymlinkPolicy, TimeoutPhase, TrustedProxies, TryFile, WorkerControlAction, WorkerCount,
-            WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError, WorkerRequestControl,
-            fact_channel, host_router, project_request, serve_router, static_response,
+            ServerListener, SharedHostRuntime, ShutdownError, StaticFileError, StaticPlan,
+            StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies, TryFile, WorkerControlAction,
+            WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError,
+            WorkerRequestControl, fact_channel, host_router, project_request, serve_router,
+            static_response,
         };
 
         /// Generic child-service lifecycle.
