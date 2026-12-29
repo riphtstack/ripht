@@ -20,6 +20,8 @@ use tokio::sync::{oneshot, watch};
 
 use crate::child_output;
 
+#[cfg(target_os = "macos")]
+pub(super) use self::leader::pid_has_exited;
 use self::leader::{Leader, Recipient};
 use super::topology::signal_exact;
 use super::{

@@ -348,6 +348,9 @@
 - On macOS, a process that cannot be read does not keep the rest of its tree
   from being stopped. On Linux, one that ends while it is looked up counts as
   gone.
+- On macOS, a child can be reaped as soon as `ProcessEvent::ProcessExited`
+  arrives. A few times in ten thousand, `OwnedProcessRegistry::poll` still
+  returned `ProcessWait::Running` then, and no second event followed.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

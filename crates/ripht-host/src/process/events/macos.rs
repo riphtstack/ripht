@@ -7,7 +7,7 @@ use std::mem::MaybeUninit;
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
@@ -20,10 +20,12 @@ use super::{
     BackendBatch, BackendEvent, ObservedSignal, ProcessEventError, ProcessEventOperation,
     ProcessEventOptions, ProcessIdentity, WakeReceiver, WatchToken,
 };
+use crate::process::registry::pid_has_exited;
 
 /// The waiter that owns signal delivery; mirrors the process's one signal disposition.
 static SIGNAL_AUTHORITY_OWNER: AtomicU32 = AtomicU32::new(0);
 const INTERRUPTED_READ_LIMIT: usize = 8;
+const REAPABLE_LIMIT: Duration = Duration::from_secs(1);
 
 pub(super) struct PlatformBackend {
     queue: Option<Kqueue>,
@@ -421,6 +423,7 @@ impl PlatformBackend {
                             .remove(&pid)
                             .expect("the matching process watch must remain registered");
                         if watched.state == ProcessWatchState::Active {
+                            wait_until_reapable(pid);
                             events.push(BackendEvent::ProcessExited(watched.token));
                         }
                     }
@@ -747,6 +750,16 @@ impl Drop for SignalAuthority {
 
 const fn owns_signal_authority(current_pid: u32, claimed_pid: u32, owner_pid: u32) -> bool {
     current_pid == owner_pid && claimed_pid == owner_pid
+}
+
+/// Waits until the exited process `pid` can be reaped, if it is a child of this
+/// process. The kernel sends `NOTE_EXIT` a few microseconds before that.
+fn wait_until_reapable(pid: u32) {
+    let started = Instant::now();
+
+    while matches!(pid_has_exited(pid), Ok(false)) && started.elapsed() < REAPABLE_LIMIT {
+        std::thread::sleep(Duration::from_micros(10));
+    }
 }
 
 fn finish_failed_registration(
@@ -1250,6 +1263,46 @@ mod tests {
             [BackendEvent::ProcessExited(token)] if token == &new_token
         ));
         assert!(!backend.watched_by_pid.contains_key(&74));
+    }
+
+    #[test]
+    fn an_exit_is_reported_once_the_child_can_be_reaped() {
+        let (_, receiver) = wake_channel().expect("create test wake channel");
+        let options = ProcessEventOptions::default()
+            .observe_interrupt(false)
+            .observe_terminate(false);
+        let mut backend = PlatformBackend::after_fork(receiver, options)
+            .expect("create signal-free macOS backend");
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start a child");
+        let pid = child.id();
+        let mut watch = pending_watch(process(pid, 106), 7)
+            .remove(&pid)
+            .expect("create represented process watch");
+        watch.state = ProcessWatchState::Active;
+        let (facts, error) =
+            backend.decode_kernel_batch(&[process_exit_event(pid as usize, &watch.token)]);
+        assert!(error.is_none());
+        backend.watched_by_pid.insert(pid, watch);
+        backend.pending_kernel_facts = facts;
+
+        let input = child.stdin.take();
+        let ending = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(input);
+        });
+        let events = backend.commit_kernel_facts().expect("report the exit");
+        let status = child.try_wait().expect("reap the child");
+        ending.join().expect("end the child");
+        child.wait().expect("reap the child");
+
+        assert!(matches!(
+            events.as_slice(),
+            [BackendEvent::ProcessExited(_)]
+        ));
+        assert!(status.is_some(), "the child could not be reaped yet");
     }
 
     #[test]

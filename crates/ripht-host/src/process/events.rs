@@ -403,9 +403,8 @@ pub enum ProcessEvent {
     SignalObserved(ObservedSignal),
     /// A process registered via [`ProcessEventWait::watch`] has exited.
     ///
-    /// This watch is automatically retired after delivery. Note that observing
-    /// exit does *not* call `waitpid`; if the process is your child, you still
-    /// reap it separately.
+    /// This watch is automatically retired after delivery. Observing an exit does
+    /// *not* reap the process. If it is your child, you can reap it from now on.
     ProcessExited {
         /// Token originally returned by [`ProcessEventWait::watch`].
         watch: WatchToken,
