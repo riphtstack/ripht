@@ -707,8 +707,8 @@ mod tests {
         );
     }
 
-    /// Worker teardown kills its remembered tree while the worker's own handle
-    /// is still open, so an ended member is still visible with its identity.
+    /// An ended process keeps its PID and its identity while a handle to it is
+    /// open, as `sentinel`'s is here.
     #[cfg(windows)]
     #[test]
     fn a_windows_member_is_only_killed_and_an_ended_one_is_not_refused() {
