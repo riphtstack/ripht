@@ -21,7 +21,11 @@ const DESCENDANT_READ_INTERVAL: Duration = Duration::from_secs(5);
 /// signal name one exact process instead of whatever now answers to that PID.
 #[derive(Clone, Default)]
 pub(super) struct WorkerDescendants {
-    /// `None` for a worker that ended before its identity was read.
+    /// `None` for a worker that ended before its identity was read, or whose
+    /// identity could not be read. The programs that worker started then stay
+    /// unknown and outlive it, except on Windows, where its job ends them. The
+    /// identity is not read again, because the PID can name another program by
+    /// then.
     pub(super) topology: Option<ProcessTopology>,
     read_at: Option<tokio::time::Instant>,
 }
