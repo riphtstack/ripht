@@ -55,8 +55,7 @@ sha2 = { workspace = true, optional = true }
 # A duplex endpoint's socket converts into a tokio stream.
 tokio = { workspace = true, optional = true, features = ["net"] }
 
-# The PHP-runtime floor's fork and signals exist only where the worker's
-# process-event layer does: Linux and macOS.
+# The PHP-runtime floor's sockets, PHP children and signals use these on Linux and macOS.
 # `run` uses `libc` for its standard-output writer on the same targets.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { workspace = true, optional = true }

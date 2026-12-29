@@ -42,8 +42,8 @@ pub fn now_ns(clock: &ProtocolClock) -> i64 {
     i64::try_from(clock.base.elapsed().as_nanos()).unwrap_or(i64::MAX)
 }
 
-/// Clamps a PHP-requested nanosecond wait timeout against the request's
-/// remaining `max_execution_time` budget so a blocking wait cannot outlive PHP.
+/// Clamps a PHP-requested nanosecond wait timeout to the time this run may still
+/// take, so a blocking wait cannot outlive PHP.
 pub fn clamp_timeout(requested: Option<i64>, remaining: Option<Duration>) -> Option<i64> {
     let budget_ns = remaining.map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
     match (requested, budget_ns) {
@@ -106,11 +106,19 @@ pub fn batch_value(clock: &ProtocolClock, events: &[Event]) -> PhpValue {
 
 /// Builds a versioned PHP refusal array (`['protocol' => 1, 'kind' => 'refused', 'reason' => reason]`).
 pub fn refused_value(reason: &str) -> PhpValue {
-    PhpValue::assoc([
+    refused_with(reason, None)
+}
+
+/// [`refused_value`], with a `message` for the program's author when there is one.
+pub(crate) fn refused_with(reason: &str, message: Option<&str>) -> PhpValue {
+    let mut fields = vec![
         ("protocol", PhpValue::from(PROTOCOL_VERSION)),
         ("kind", PhpValue::from("refused")),
         ("reason", PhpValue::from(reason)),
-    ])
+    ];
+    fields.extend(message.map(|message| ("message", PhpValue::from(message))));
+
+    PhpValue::assoc(fields)
 }
 
 /// Refusal reason returned on platforms that do not support a native's OS mechanism.
@@ -158,7 +166,7 @@ mod tests {
         );
     }
 
-    /// `Native\Duplex::tryOpen` reads exactly this reason as an absent endpoint.
+    /// PHP tells an absent endpoint from a failed one by exactly this reason.
     #[test]
     fn an_absent_endpoint_is_refused_unknown_endpoint() {
         assert_eq!(UNKNOWN_ENDPOINT, "unknown_endpoint");

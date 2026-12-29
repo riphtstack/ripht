@@ -1,4 +1,4 @@
-//! Direct standard-output writer for CLI PHP commands.
+//! Direct standard-output writer for CLI PHP commands and PHP children.
 //!
 //! Each PHP output chunk is delivered to fd 1 before PHP continues executing.
 //! PHP output can interleave with writers that bypass PHP's output layer —
@@ -27,12 +27,12 @@ const RELAY_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 /// While a script executes, host code must not write to `std`'s stdout: those
 /// bytes sit in its buffer and reach fd 1 out of order with PHP output.
 /// Diagnostics go to stderr.
-pub(super) struct ChunkStdout(());
+pub(crate) struct ChunkStdout(());
 
 impl ChunkStdout {
     /// Flushes whatever `std`'s `Stdout` buffer already holds, so nothing
     /// written before this writer can land after it.
-    pub(super) fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         io::stdout().flush()?;
 
         Ok(Self(()))

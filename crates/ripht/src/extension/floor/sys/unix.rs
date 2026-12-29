@@ -77,7 +77,7 @@ pub(crate) fn connect_tcp(addr: SocketAddr) -> Result<OwnedFd, String> {
         SocketAddr::V6(_) => AddressFamily::Inet6,
     };
     // `CLOEXEC` so an in-flight outbound connection is never inherited by a
-    // concurrent `ripht_process_run` fork+exec: set atomically at creation on Linux
+    // concurrent `ripht_process_run` child: set atomically at creation on Linux
     // (no create→fcntl window), via `set_cloexec` on macOS/Darwin where nix cfg-gates
     // `SOCK_CLOEXEC` off.
     #[cfg(target_os = "linux")]
@@ -106,8 +106,8 @@ pub(crate) fn connect_tcp(addr: SocketAddr) -> Result<OwnedFd, String> {
 }
 
 /// How a connect started by [`connect_tcp`] ended, read from the socket's pending
-/// `SO_ERROR`. Call it after a WRITABLE readiness event — before the socket is
-/// writable `SO_ERROR` is still `0` and this would report success prematurely.
+/// `SO_ERROR`, which the read clears. Call it after a readiness event: before one,
+/// `SO_ERROR` is still `0` and this would report success prematurely.
 pub(crate) fn connect_outcome(fd: &OwnedFd) -> Result<(), String> {
     use nix::sys::socket::{getsockopt, sockopt::SocketError};
 
@@ -115,10 +115,7 @@ pub(crate) fn connect_outcome(fd: &OwnedFd) -> Result<(), String> {
     if pending == 0 {
         Ok(())
     } else {
-        Err(format!(
-            "connect_failed: {}",
-            std::io::Error::from_raw_os_error(pending)
-        ))
+        Err(io::Error::from_raw_os_error(pending).to_string())
     }
 }
 
@@ -289,12 +286,12 @@ pub(crate) fn set_nonblocking(fd: &OwnedFd) -> Result<(), String> {
 /// Sets `FD_CLOEXEC` on an owned descriptor (through `libc::fcntl`, the pattern the
 /// build provider already uses) so it is closed automatically at the next `execve`.
 pub(crate) fn set_cloexec(fd: &OwnedFd) -> Result<(), String> {
-    // SAFETY: `fd` is owned and valid; F_GETFD/F_SETFD only read or modify the
-    // descriptor flags, never memory.
+    // SAFETY: `fd` is open for the call, and F_GETFD only reads its flags.
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
     if flags < 0 {
         return Err(format!("fcntl_getfd: {}", std::io::Error::last_os_error()));
     }
+    // SAFETY: `fd` is open for the call, and F_SETFD takes the flags by value.
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return Err(format!("fcntl_setfd: {}", std::io::Error::last_os_error()));
     }

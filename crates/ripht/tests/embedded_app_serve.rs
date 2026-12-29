@@ -51,8 +51,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let root = PathBuf::from(old.get("/root")?);
-    assert_eq!(old.get("/child")?, "[]", "variables the child's PHP sees");
-    assert!(!root.join("cache").exists(), "the child unpacked a copy");
+    for child in ["/child", "/nested"] {
+        assert_eq!(old.get(child)?, "[]", "variables PHP sees in {child}");
+        for directory in [root.clone(), root.join("public")] {
+            assert!(!directory.join("cache").exists(), "{child} unpacked a copy");
+        }
+    }
     assert_eq!(root.parent(), Some(deploy.join("cache").as_path()));
     assert_eq!(fs::read_dir(deploy.join("cache"))?.count(), 2);
 
@@ -150,19 +154,13 @@ fn write_release(release: &Path, version: &str) -> Result<(), Box<dyn Error>> {
             "public/index.php",
             format!(
                 r#"<?php
+require __DIR__ . '/../Task.php';
 echo match ($_SERVER['REQUEST_URI']) {{
     '/' => '{version}',
     '/late' => require __DIR__ . '/../late.php',
     '/root' => dirname(__DIR__),
-    '/child' => (function () {{
-        $child = ripht_process_run();
-        if (!$child['ok']) {{
-            return json_encode($child);
-        }}
-        $reply = ripht_fd_read($child['handle'], 4096)['data'] ?? '';
-        $ended = ripht_process_reap($child['pid']);
-        return $reply ?: "exit {{$ended['exit']}}";
-    }})(),
+    '/child' => Task::start('names'),
+    '/nested' => Task::start('nested'),
 }};
 "#
             ),
@@ -174,9 +172,32 @@ final class Task
 {
     public static function run(): int
     {
-        $names = preg_grep('/^RIPHT_CHILD_(?!CHILD_HANDLE$)/', array_keys(getenv()));
-        ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), json_encode(array_values($names)));
+        $handle = (int) getenv('RIPHT_CHILD_HANDLE');
+        ripht_fd_write($handle, match (ripht_fd_read($handle, 64)['data']) {
+            'names' => self::names(),
+            'nested' => self::start('names'),
+        });
         return 0;
+    }
+
+    /** What a child answers to the task, or how it failed. */
+    public static function start(string $task): string
+    {
+        $child = ripht_process_run();
+        if (!isset($child['handle'])) {
+            return json_encode($child);
+        }
+        ripht_fd_write($child['handle'], $task);
+        $reply = ripht_fd_read($child['handle'], 4096)['data'] ?? '';
+        $ended = ripht_process_reap($child['pid']);
+        return $reply ?: "exit {$ended['exit']}";
+    }
+
+    /** The variables for a child's Rust that its PHP can see. */
+    private static function names(): string
+    {
+        $names = preg_grep('/^RIPHT_CHILD_(?!HANDLE$)/', array_keys(getenv()));
+        return json_encode(array_values($names));
     }
 }
 "#

@@ -181,7 +181,7 @@ impl PhpBuildServer {
 
     /// Checks whether the worker's PHP INI entries and identity strings (with
     /// optional `php_binary` as `PHP_BINARY`) fit within the 2,048-byte limit
-    /// passed to forked PHP children via `ripht_process_run`. A worker over the
+    /// passed to PHP children via `ripht_process_run`. A worker over the
     /// limit refuses to start.
     ///
     /// # Errors
@@ -198,7 +198,7 @@ impl PhpBuildServer {
         let config =
             bundled_worker_config(self.runtime.root(), &settings, php_binary, &self.php_ini)
                 .map_err(|_| ServeError::runtime_path_not_utf8())?;
-        Ok(crate::extension::floor::fork_ini_fits(&config))
+        Ok(crate::extension::floor::child_ini_fits(&config))
     }
 
     /// Configures workers to finish their in-flight request when `SIGINT` or
@@ -304,11 +304,13 @@ impl PhpBuildServer {
         self
     }
 
-    /// Configures the static PHP method (`Class::method` or
+    /// Hands workers the static PHP method (`Class::method` or
     /// `Namespace\Class::method`) that `ripht_process_run` children call.
     ///
-    /// When omitted, workers do not inherit any `RIPHT_WORKER_CHILD_ENTRY`
-    /// from the parent environment.
+    /// The worker program reads it with [`take_worker_child_entry`] and passes it
+    /// to `EngineProcess::child_boot` (feature `native`).
+    /// A worker program that does not pass it on starts no children. When omitted, workers get
+    /// no entry, whatever `RIPHT_WORKER_CHILD_ENTRY` this process has.
     #[must_use]
     pub fn child_entry(mut self, entry: impl Into<String>) -> Self {
         self.child_entry = Some(entry.into());
@@ -527,11 +529,11 @@ pub fn run_application_worker_with(
 
 /// Runs a standalone php-build worker inside an entered
 /// [`EngineProcess`](crate::advanced::extension::EngineProcess) with runtime
-/// floor support (offload jobs, duplex channels, and forked PHP children).
+/// floor support (offload jobs, duplex channels, and PHP children).
 ///
 /// Enter `EngineProcess::enter` at the very start of `main`—before checking
-/// [`ripht_php_worker::is_worker_process`] and before spawning any threads—so forked PHP children
-/// are dispatched before worker mode is entered. Configure any fork boot and
+/// [`ripht_php_worker::is_worker_process`] and before spawning any threads—so PHP children
+/// are dispatched before worker mode is entered. Configure any child boot and
 /// fingerprint secret on `process` before calling this.
 ///
 /// After every HTTP request, all runtime-floor handles opened during that
@@ -735,8 +737,12 @@ impl DevelopmentServer {
         self
     }
 
-    /// Configures the static PHP method (`Class::method` or
+    /// Hands workers the static PHP method (`Class::method` or
     /// `Namespace\Class::method`) that `ripht_process_run` children call.
+    ///
+    /// The worker program reads it with [`take_worker_child_entry`] and passes it
+    /// to `EngineProcess::child_boot` (feature `native`).
+    /// A worker program that does not pass it on starts no children.
     #[must_use]
     pub fn child_entry(mut self, entry: impl Into<String>) -> Self {
         self.child_entry = Some(entry.into());
@@ -785,7 +791,7 @@ impl DevelopmentServer {
             let mut command = ripht_host::WorkerCommand::new(executable.clone())
                 .map_err(ServeError::host_runtime)?;
             for (name, value) in std::env::vars_os() {
-                if name != WORKER_CHILD_ENTRY_ENV {
+                if !is_reserved_env(&name) {
                     command = command.env(name, value);
                 }
             }
@@ -898,7 +904,7 @@ pub fn run_development_worker_in(
         let config = init
             .startup
             .sapi_config_from(base, &init.php_binary)?
-            // php -S starts even if PHP can't read an entry.
+            // php -S starts even if PHP cannot read an entry.
             .ignore_ini_errors(false)
             .pretty_name("Built-in HTTP server")
             .phpinfo_as_text(false)
@@ -1005,8 +1011,40 @@ pub(crate) fn serving_sapi_config() -> ripht_php_sapi::SapiConfig {
 const APP_SERVER_WORKER_ENV: &str = "RIPHT_APP_SERVER_WORKER";
 const DRAIN_WORKER_ON_SIGNAL_ENV: &str = "RIPHT_WORKER_DRAIN_ON_SIGNAL";
 const WORKER_CHILD_ENTRY_ENV: &str = "RIPHT_WORKER_CHILD_ENTRY";
-#[cfg(windows)]
 const SERVER_INSTANCE_ENV: &str = "RIPHT_SERVER_INSTANCE";
+
+/// Marks a worker of [`AppServer`] or [`AppPool`], which run this executable.
+const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
+
+/// Marks a linked worker whose server holds streams, so it registers
+/// `Ripht\Stream\Native\publish`.
+const HELD_STREAMS_WORKER_ENV: &str = "RIPHT_WORKER_HELD_STREAMS";
+
+/// Every variable that tells a worker how to start.
+const WORKER_STARTUP_ENV: [&str; 12] = [
+    ripht_php_worker::WORKER_ENV,
+    ripht_php_worker::WORKER_TRACE_ENV,
+    ripht_php_worker::WORKER_CHANNEL_ENV,
+    ripht_php_worker::WORKER_ROLL_ENV,
+    ripht_php_worker::WORKER_TEMPLATE_ENV,
+    DEVELOPMENT_WORKER_ENV,
+    APP_SERVER_WORKER_ENV,
+    DRAIN_WORKER_ON_SIGNAL_ENV,
+    WORKER_CHILD_ENTRY_ENV,
+    SERVER_INSTANCE_ENV,
+    LINKED_WORKER_ENV,
+    HELD_STREAMS_WORKER_ENV,
+];
+
+/// Whether only Ripht sets `name`: it tells a worker or a PHP child how to start. An
+/// application's own value for it never reaches a worker.
+fn is_reserved_env(name: &std::ffi::OsStr) -> bool {
+    #[cfg(feature = "native")]
+    if crate::process_env::is_one_of(name, &crate::extension::floor::CHILD_ENV) {
+        return true;
+    }
+    crate::process_env::is_one_of(name, &WORKER_STARTUP_ENV)
+}
 
 /// Reads and removes the host-supplied child entry method from the worker
 /// process environment before PHP starts.
@@ -1654,9 +1692,7 @@ fn worker_commands_with(
     let mut command = command()?;
     if let ServeApplication::Plan(plan) = application {
         for entry in plan.env_vars().entries() {
-            if entry.key().as_os_str() != DRAIN_WORKER_ON_SIGNAL_ENV
-                && entry.key().as_os_str() != WORKER_CHILD_ENTRY_ENV
-            {
+            if !is_reserved_env(entry.key().as_os_str()) {
                 command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
             }
         }
@@ -2420,6 +2456,52 @@ mod tests {
             );
             assert!(Error::source(&error).is_some_and(|source| source.is::<PhpVersionMismatch>()));
         }
+    }
+
+    /// A plan's own value for one of these would start its workers as something else.
+    #[test]
+    fn a_plan_cannot_set_the_variables_a_worker_starts_with() {
+        let mut names = vec![
+            "RIPHT_WORKER",
+            "RIPHT_WORKER_TEMPLATE",
+            "RIPHT_WORKER_CHILD_ENTRY",
+            "RIPHT_LINKED_WORKER",
+            "RIPHT_CHILD_PROCESS",
+        ];
+        if cfg!(windows) {
+            names.push("ripht_worker_drain_on_signal");
+        }
+        let project =
+            Project::discover(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project"))
+                .expect("application fixture");
+        let env_vars = crate::EnvVars::builder()
+            .values("test", names.iter().map(|name| (*name, "from the plan")))
+            .build()
+            .expect("env vars");
+        let runtime = RuntimeIdentity::new("8.5.0", format!("sha256:{}", "0".repeat(64)))
+            .expect("runtime identity");
+        let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+            .build()
+            .expect("pool policy");
+        let executable = std::env::current_exe().expect("test executable");
+
+        let commands = worker_commands_with(
+            &ServeApplication::Plan(Box::new(project.into_plan(env_vars, runtime))),
+            &pool,
+            "",
+            false,
+            None,
+            || ripht_host::WorkerCommand::new(executable).map_err(ServeError::host_runtime),
+        )
+        .expect("derived commands");
+
+        let kept = commands[0]
+            .environment()
+            .iter()
+            .filter(|(_, value)| *value == "from the plan")
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     #[test]

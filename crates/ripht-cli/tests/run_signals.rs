@@ -1245,7 +1245,7 @@ fn a_sigterm_before_or_during_a_wait_reaches_the_subscriber() {
 // Apple Silicon PHP counts wall time even while the native poll blocks.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn a_php_time_limit_ends_an_indefinite_wait_by_exit_124() {
+fn a_php_time_limit_ends_an_indefinite_wait_with_phps_error() {
     let application = signal_fixture(
         "set_time_limit(2);",
         r#"
@@ -1265,7 +1265,7 @@ fn a_php_time_limit_ends_an_indefinite_wait_by_exit_124() {
     let elapsed = started.elapsed();
     let stderr = text(&stderr.drain.join().expect("stderr reader"));
 
-    assert_eq!(status.code(), Some(124), "{status:?}; stderr {stderr}");
+    assert_eq!(status.code(), Some(255), "{status:?}; stderr {stderr}");
     assert!(
         (Duration::from_secs(2)..Duration::from_secs(12)).contains(&elapsed),
         "{elapsed:?}"
