@@ -41,7 +41,7 @@ use crate::App;
 ///     }
 ///
 ///     fn transform(&self, file: &SourceFile<'_>) -> Result<Vec<Edit>, Rejection> {
-///         // A byte search also finds `eval(` in comments and strings; a PHP parser doesn't.
+///         // A byte search also finds `eval(` in comments and strings; a PHP parser does not.
 ///         let found = file.source().windows(5).position(|bytes| bytes == b"eval(");
 ///
 ///         match found {

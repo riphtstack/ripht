@@ -257,7 +257,7 @@ impl App {
     /// PHP reads `value` as it reads a line of `php.ini`, so put a path that
     /// holds `~`, `(` or `&` in single quotes: `"'C:/Logs~1/php.log'"`.
     ///
-    /// If PHP does not recognize a directive name or can't read its value, the
+    /// If PHP does not recognize a directive name or cannot read its value, the
     /// first request or server startup fails with an error naming both the
     /// directive and `App::php_ini`.
     /// When converting an `App` into an `ApplicationPlan`, call
@@ -339,7 +339,8 @@ impl App {
     /// that does not match. Calling `extensions` a second time replaces the
     /// earlier factory.
     ///
-    /// Extensions work only with [`App::serve`] using linked workers:
+    /// Extensions work only with [`App::serve`] and [`App::pool`], using linked
+    /// workers:
     /// - Calling `send()` or `output()` returns
     ///   [`RequestError::ExtensionsNeedServe`].
     /// - Using a separate bundled worker source fails with

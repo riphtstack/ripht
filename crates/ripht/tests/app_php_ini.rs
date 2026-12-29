@@ -83,27 +83,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("linked-unknown", &["memory_limt", "App::php_ini"]),
         (
             "unreadable",
-            &["can't read", "\"error_log\" from App::php_ini"],
+            &["cannot read", "\"error_log\" from App::php_ini"],
         ),
         (
             "unreadable-config",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "traced-unreadable",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "linked-unreadable",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "extension-unreadable",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "bundled-unreadable",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "linked-with-other-ini-after-send",

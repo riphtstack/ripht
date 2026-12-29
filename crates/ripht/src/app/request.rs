@@ -40,7 +40,7 @@ impl EngineSetup {
 
     /// `error` from configuring PHP with this setup, which names its transforms
     /// when they are what PHP starts without, or the startup INI entry whose
-    /// value PHP can't read.
+    /// value PHP cannot read.
     fn unapplied(&self, error: crate::Error) -> crate::Error {
         #[cfg(feature = "transform")]
         if !self.transforms.is_empty() && already_configured(&error) {
@@ -498,7 +498,7 @@ impl AppWebRequest<'_> {
     /// - [`Error::Request`](crate::Error::Request) if the public directory or
     ///   front controller cannot be resolved inside [`App::root`], an
     ///   environment variable is not valid UTF-8, a startup INI directive is
-    ///   unknown, has a value PHP can't read or conflicts with an earlier app
+    ///   unknown, has a value PHP cannot read or conflicts with an earlier app
     ///   in the same process, or the app has extensions registered for
     ///   `App::serve`.
     /// - [`Error::ConcurrentEntry`](crate::Error::ConcurrentEntry) if another
@@ -633,8 +633,9 @@ pub enum RequestError {
     Web(crate::execution::WebRequestError),
     /// Building the underlying [`CliRequest`] failed.
     Cli(crate::execution::CliRequestError),
-    /// The application has Rust extensions registered with `App::extensions`,
-    /// which only run under `App::serve`.
+    /// The application has extensions (`App::extensions`) or PHP children
+    /// (`App::children`), which run only in the workers of `App::serve` and
+    /// `App::pool`.
     #[cfg(feature = "serve")]
     ExtensionsNeedServe,
     /// PHP does not recognize a startup INI directive from `[php.ini]` or
@@ -645,7 +646,7 @@ pub enum RequestError {
         /// Where the directive came from (for example, `ripht.toml line 4` or `App::php_ini`).
         origin: String,
     },
-    /// PHP can't read the value of a startup INI directive from `[php.ini]` or
+    /// PHP cannot read the value of a startup INI directive from `[php.ini]` or
     /// [`App::php_ini`] as `php.ini` text.
     UnreadableIniDirective {
         /// The PHP INI directive name.
@@ -679,14 +680,14 @@ impl fmt::Display for RequestError {
             Self::Cli(error) => error.fmt(f),
             #[cfg(feature = "serve")]
             Self::ExtensionsNeedServe => f.write_str(
-                "App::extensions applies to App::serve; call send() or output() on an App without extensions",
+                "extensions and PHP children run only in served workers: use App::serve or App::pool",
             ),
             Self::UnknownIniDirective { directive, origin } => {
                 write!(f, "PHP does not know the INI directive {directive:?} from {origin}")
             }
             Self::UnreadableIniDirective { directive, origin } => write!(
                 f,
-                "PHP can't read the value of the INI directive {directive:?} from {origin}: put a value with characters such as ~, ( or & in quotes, as in php.ini",
+                "PHP cannot read the value of the INI directive {directive:?} from {origin}: put a value with characters such as ~, ( or & in quotes, as in php.ini",
             ),
             Self::PhpIniConflict { directive } => write!(
                 f,

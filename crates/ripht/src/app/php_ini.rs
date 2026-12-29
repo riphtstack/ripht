@@ -74,7 +74,7 @@ pub(crate) fn first_difference<'a>(
     missing(left, right).or_else(|| missing(right, left))
 }
 
-/// Names the first of `entries` that PHP can't read or doesn't know, once PHP
+/// Names the first of `entries` that PHP cannot read or does not know, once PHP
 /// has `started` with them. Any other startup error is the caller's to return.
 pub(crate) fn check<E: Error + 'static>(
     entries: &[PhpIniEntry],
@@ -86,7 +86,7 @@ pub(crate) fn check<E: Error + 'static>(
     }
 }
 
-/// The one of `entries` whose value PHP can't read, when that caused `error`.
+/// The one of `entries` whose value PHP cannot read, when that caused `error`.
 pub(crate) fn unreadable(
     entries: &[PhpIniEntry],
     error: &(dyn Error + 'static),

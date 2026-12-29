@@ -1883,11 +1883,11 @@ impl ServeError {
         )
     }
 
-    /// `App::extensions` on a bundled worker source.
+    /// `App::extensions` or `App::children` on a bundled worker source.
     pub(crate) fn extensions_need_linked_workers() -> Self {
         Self::without_source(
             ServeErrorKind::Extensions,
-            "App::extensions needs linked workers; serve the app with its own binary as the worker",
+            "extensions and PHP children need linked workers: serve the app with its own binary as the worker",
         )
     }
 
