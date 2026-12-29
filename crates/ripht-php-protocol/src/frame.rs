@@ -2737,6 +2737,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_message_over_the_limit_is_read_or_written() {
+        let over_limit = DEFAULT_FRAME_LIMIT + 1;
+        let length = (over_limit as u32).to_be_bytes();
+        let payload = HostCallResult::Ok {
+            payload: vec![0; over_limit],
+        };
+        // Each number is 39 digits and a comma.
+        let numbers = vec![u128::MAX; over_limit / 40 + 1];
+        let mut written = Vec::new();
+
+        for (name, result) in [
+            (
+                "read_versioned_frame",
+                read_versioned_frame::<()>(&mut length.as_slice()).map(drop),
+            ),
+            (
+                "read_frame",
+                read_frame::<()>(&mut [length, [0; 4]].as_flattened()).map(drop),
+            ),
+            (
+                "write_versioned_frame",
+                write_versioned_frame(&mut written, &numbers),
+            ),
+            ("write_frame", write_frame(&mut written, &payload)),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(ProtocolError::FrameTooLarge {
+                        limit: DEFAULT_FRAME_LIMIT,
+                        ..
+                    })
+                ),
+                "{name}: {result:?}"
+            );
+        }
+        assert!(written.is_empty());
+    }
+
     /// A length over the limit has nothing after it here, so reading on would
     /// report the end of the stream instead of the limit.
     #[test]

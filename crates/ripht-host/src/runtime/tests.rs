@@ -860,6 +860,13 @@ async fn lengths_over_the_limit_are_refused_before_the_frame_is_read() {
             "{json} bytes of JSON and {bytes} after it"
         );
     }
+    assert!(matches!(
+        read_versioned_json(&mut (limit + 1).to_be_bytes().as_slice()).await,
+        Err(RuntimeError::Protocol(ProtocolError::FrameTooLarge {
+            limit: DEFAULT_FRAME_LIMIT,
+            ..
+        }))
+    ));
 }
 
 /// The report starts while the worker is idle and ends during its request.
