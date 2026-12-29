@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -662,6 +660,7 @@ async fn a_missing_script_is_a_plain_not_found() {
 
 /// A directory linked into the document root from outside it is served only
 /// when the development server allows links.
+#[cfg(unix)]
 #[tokio::test]
 async fn the_development_server_serves_through_a_link_out_of_the_root_only_under_allow() {
     let temp = TempDir::new().expect("tempdir");
@@ -2523,8 +2522,8 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
     assert_eq!(frame.script_name(), "/index.php");
     assert_eq!(frame.path_info(), "");
     assert_eq!(request_body, "{}");
-    assert!(frame.script_filename().ends_with("/public/index.php"));
-    assert!(frame.document_root().ends_with("/public"));
+    assert!(Path::new(frame.script_filename()).ends_with("public/index.php"));
+    assert!(Path::new(frame.document_root()).ends_with("public"));
     assert_eq!(frame.authority(), Some("example.test:8080"));
     assert_eq!(frame.target_scheme(), Some("http"));
     assert_eq!(connection.local_addr(), address);
@@ -2763,13 +2762,10 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     assert!(follow_up.starts_with("HTTP/1.1 200"));
     assert!(follow_up.ends_with("generation-1:/after-trailers"));
     assert_has_date(&follow_up);
+    wait_for_worker_idle(&runtime).await;
     let final_status = runtime.snapshot().expect("host snapshot");
     assert_eq!(final_status.queued(), 0);
     assert_eq!(final_status.workers()[0].generation.get(), 1);
-    assert_eq!(
-        final_status.workers()[0].state,
-        ripht_host::WorkerState::Idle
-    );
     assert_eq!(final_status.workers()[0].request_count, 1);
 
     shutdown.send(()).expect("server shutdown");
