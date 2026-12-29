@@ -82,7 +82,7 @@ impl EndpointConfig {
     }
 
     /// Sets the maximum number of distinct attached child process identities
-    /// remembered for deduplication during one generation.
+    /// remembered for deduplication during one service run.
     ///
     /// When the table fills, entries for processes that have already exited
     /// are reclaimed automatically.
@@ -220,8 +220,8 @@ impl EndpointReservation {
 
 impl Endpoint {
     /// Binds an ephemeral `127.0.0.1:0` TCP listener and generates a 32-byte
-    /// random authentication token for `generation` before the child is
-    /// spawned.
+    /// random authentication token for the service run `run_id` before the
+    /// child is spawned.
     ///
     /// Pass [`EndpointReservation::credentials`] into the child's
     /// [`crate::process::ProcessLaunchSpec`], launch the managed service, and
@@ -302,11 +302,11 @@ pub enum EndpointError {
         connections: NonZeroUsize,
     },
     /// The controller passed to [`EndpointReservation::start`] belonged to a
-    /// different generation than the reservation.
+    /// different service run than the reservation.
     RunIdMismatch {
-        /// Generation number supplied to [`Endpoint::reserve`].
+        /// Run ID supplied to [`Endpoint::reserve`].
         reserved: NonZeroU64,
-        /// Generation number owned by the [`Control`].
+        /// Run ID of the [`Control`].
         control: NonZeroU64,
     },
 }
@@ -885,10 +885,10 @@ mod tests {
             .expect("bind test listener");
         let address = listener.local_addr().expect("test listener address");
         let token = [7_u8; TOKEN_BYTES];
-        let generation = NonZeroU64::new(41).expect("generation");
+        let run_id = NonZeroU64::new(41).expect("run ID");
         let service = Service::launch(Config::new(
             ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "while sleep 30; do :; done"]),
-            generation,
+            run_id,
         ))
         .await
         .expect("launch test service");
@@ -897,7 +897,7 @@ mod tests {
         let (unused_response, _) = oneshot::channel();
         inbound
             .try_send(Inbound {
-                request: attach_request(generation),
+                request: attach_request(run_id),
                 response: unused_response,
             })
             .expect("fill ingress queue");
@@ -911,7 +911,7 @@ mod tests {
                 stream,
                 ConnectionContext {
                     token,
-                    run_id: generation,
+                    run_id,
                     io_timeout: Duration::from_secs(1),
                     inbound,
                     controller,
@@ -927,7 +927,7 @@ mod tests {
             .expect("connect test client");
         client.write_all(MAGIC).await.expect("write magic");
         client.write_all(&token).await.expect("write token");
-        let request = serde_json::to_vec(&attach_request(generation)).expect("encode request");
+        let request = serde_json::to_vec(&attach_request(run_id)).expect("encode request");
         client
             .write_all(&(request.len() as u32).to_be_bytes())
             .await

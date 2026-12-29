@@ -1329,6 +1329,8 @@ impl HostControl {
     ///
     /// - [`RollError::NotRunning`](crate::RollError::NotRunning) — the host
     ///   is draining or stopped, or begins to during the roll.
+    /// - [`RollError::PublicRoot`](crate::RollError::PublicRoot) — the
+    ///   configured public root cannot be served. No worker stops.
     /// - [`RollError::ReplacementFailed`](crate::RollError::ReplacementFailed)
     ///   — a new template or replacement failed to start, a replacement ended
     ///   before its first request, or templates were lost during the roll. No

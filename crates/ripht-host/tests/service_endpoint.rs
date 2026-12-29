@@ -27,12 +27,12 @@ const FRAME_LIMIT: usize = 16 * 1024;
 /// No passing test reaches it.
 const LIMIT: Duration = Duration::from_secs(10);
 
-fn generation() -> NonZeroU64 {
-    NonZeroU64::new(41).expect("generation")
+fn run_id() -> NonZeroU64 {
+    NonZeroU64::new(41).expect("run ID")
 }
 
 async fn fixture(endpoint: EndpointConfig) -> (Service, Endpoint, Credentials) {
-    let reservation = Endpoint::reserve(generation(), endpoint.io_timeout(LIMIT))
+    let reservation = Endpoint::reserve(run_id(), endpoint.io_timeout(LIMIT))
         .await
         .expect("reserve endpoint");
     let credentials = reservation.credentials();
@@ -45,7 +45,7 @@ async fn fixture(endpoint: EndpointConfig) -> (Service, Endpoint, Credentials) {
                 "test -n \"$RIPHT_MANAGED_SERVICE_ADDRESS\" && test -n \"$RIPHT_MANAGED_SERVICE_TOKEN\" && test \"$RIPHT_MANAGED_SERVICE_RUN_ID\" = 41 || exit 70; exec sleep 30",
             ]),
     );
-    let service = Service::launch(Config::new(launch, generation()))
+    let service = Service::launch(Config::new(launch, run_id()))
         .await
         .expect("launch service");
     let endpoint = reservation
@@ -135,7 +135,7 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 3, "run_id": generation().get(), "client": client,
+                    "version": 3, "run_id": run_id().get(), "client": client,
                     "sequence": 1, "command": {"kind": "attach", "role": "event_worker"}
                 }),
             )
@@ -156,7 +156,7 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 3, "run_id": generation().get(),
+                    "version": 3, "run_id": run_id().get(),
                     "client": {"pid": std::process::id(), "start_token": 991},
                     "sequence": 2, "command": {"kind": "observe"}
                 }),
@@ -234,7 +234,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 3, "run_id": generation().get(), "client": client_identity,
+                    "version": 3, "run_id": run_id().get(), "client": client_identity,
                     "sequence": 1, "command": {"kind": "attach", "role": "master"}
                 }),
             )
@@ -274,7 +274,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 3, "run_id": generation().get(), "client": client_identity,
+                    "version": 3, "run_id": run_id().get(), "client": client_identity,
                     "sequence": 2, "command": {"kind": "ready"}
                 }),
             )
@@ -307,7 +307,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 3, "run_id": generation().get(), "client": client_identity,
+                    "version": 3, "run_id": run_id().get(), "client": client_identity,
                     "sequence": 3, "command": {
                         "kind": "health", "health": {"kind": "healthy"}
                     }
@@ -614,7 +614,7 @@ async fn pending_observer(credentials: &Credentials) -> JoinHandle<Result<Snapsh
 
 fn wait_request(revision: u64) -> Value {
     json!({
-        "version": 3, "run_id": generation().get(),
+        "version": 3, "run_id": run_id().get(),
         "client": {"pid": std::process::id(), "start_token": 188},
         "sequence": 1, "command": {"kind": "wait", "revision": revision}
     })
@@ -654,7 +654,7 @@ async fn observer_limit_must_leave_a_connection_slot_before_binding() {
     let config = EndpointConfig::default()
         .connection_limit(NonZeroUsize::new(2).expect("connection limit"))
         .observer_limit(NonZeroUsize::new(2).expect("observer limit"));
-    let error = match Endpoint::reserve(generation(), config).await {
+    let error = match Endpoint::reserve(run_id(), config).await {
         Ok(_) => panic!("invalid observer limit reserved an endpoint"),
         Err(error) => error,
     };
@@ -693,7 +693,7 @@ async fn authentication_precedes_length_and_frame_parsing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn framing_version_generation_and_message_failures_are_typed_and_bounded() {
+async fn framing_version_run_id_and_message_failures_are_typed_and_bounded() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
 
     let results = tokio::task::spawn_blocking(move || {
@@ -701,7 +701,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
             &credentials,
             json!({
                 "version": 2,
-                "generation": generation().get(),
+                "generation": run_id().get(),
                 "client": {"pid": std::process::id(), "start_token": 1},
                 "sequence": 1,
                 "command": {"kind": "attach", "role": "master"}
@@ -711,7 +711,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
             &credentials,
             json!({
                 "version": 4,
-                "run_id": generation().get(),
+                "run_id": run_id().get(),
                 "client": {"pid": std::process::id(), "start_token": 1},
                 "sequence": 1,
                 "command": {"kind": "attach", "role": "master"}
@@ -721,7 +721,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
             &credentials,
             json!({
                 "version": 3,
-                "run_id": generation().get() + 1,
+                "run_id": run_id().get() + 1,
                 "client": {"pid": std::process::id(), "start_token": 2},
                 "sequence": 1,
                 "command": {"kind": "attach", "role": "master"}
@@ -731,7 +731,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
             &credentials,
             json!({
                 "version": 3,
-                "run_id": generation().get(),
+                "run_id": run_id().get(),
                 "client": {"pid": std::process::id(), "start_token": 3},
                 "sequence": 1,
                 "command": {"kind": "execute_process", "pid": 1}
@@ -764,12 +764,12 @@ async fn duplicate_sequence_replays_and_stale_sequence_is_refused() {
         let attached = raw_exchange(
             &credentials,
             json!({
-                "version": 3, "run_id": generation().get(), "client": client,
+                "version": 3, "run_id": run_id().get(), "client": client,
                 "sequence": 1, "command": {"kind": "attach", "role": "master"}
             }),
         );
         let request = json!({
-            "version": 3, "run_id": generation().get(),
+            "version": 3, "run_id": run_id().get(),
             "client": {"pid": std::process::id(), "start_token": 91},
             "sequence": 2, "command": {"kind": "ready"}
         });
@@ -778,7 +778,7 @@ async fn duplicate_sequence_replays_and_stale_sequence_is_refused() {
         let stale = raw_exchange(
             &credentials,
             json!({
-                "version": 3, "run_id": generation().get(),
+                "version": 3, "run_id": run_id().get(),
                 "client": {"pid": std::process::id(), "start_token": 91},
                 "sequence": 1, "command": {"kind": "observe"}
             }),
@@ -842,7 +842,7 @@ async fn client_limit_reclaims_only_proven_dead_clients() {
         let retained = raw_exchange(
             &credentials,
             json!({
-                "version": 3, "run_id": generation().get(),
+                "version": 3, "run_id": run_id().get(),
                 "client": exact_client(current),
                 "sequence": 2, "command": {"kind": "observe"}
             }),
@@ -989,7 +989,7 @@ fn raw_attach_value(credentials: &Credentials, client: Value, role: &str) -> Val
     raw_exchange(
         credentials,
         json!({
-            "version": 3, "run_id": generation().get(), "client": client,
+            "version": 3, "run_id": run_id().get(), "client": client,
             "sequence": 1, "command": {"kind": "attach", "role": role}
         }),
     )
