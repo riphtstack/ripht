@@ -563,18 +563,26 @@ fn builds_reports_an_unreadable_working_directory_as_json() {
     );
 }
 
+/// The directory a PHP build was staged in, which holds `php` and `stage.json`.
+///
+/// # Panics
+///
+/// When `CI` is set and there is none, so that a wrong layout never passes there.
 fn staged_prefix_artifact() -> Option<PathBuf> {
-    std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
+    let artifact = std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
         .and_then(|prefix| Path::new(&prefix).parent().map(Path::to_path_buf))
-        .filter(|artifact| artifact.join("stage.json").is_file())
+        .filter(|artifact| artifact.join("stage.json").is_file());
+    if artifact.is_none() {
+        let hint = "set RIPHT_PHP_SAPI_PREFIX to the php directory beside a stage.json";
+        assert!(std::env::var_os("CI").is_none(), "{hint}");
+        println!("skipped: {hint}");
+    }
+    artifact
 }
 
 #[test]
 fn add_reports_a_worker_version_mismatch_and_the_rebuild_command() {
     let Some(artifact) = staged_prefix_artifact() else {
-        println!(
-            "set RIPHT_PHP_SAPI_PREFIX to an artifact's php directory to run the staged worker probe test"
-        );
         return;
     };
     let fixture = Fixture::new();
@@ -633,9 +641,6 @@ printf '%s\n' '{"php_version":"0.0.0","sapi":"cli","zts":false,"extensions":[],"
 #[test]
 fn killing_add_during_its_worker_probe_leaves_installed_builds_unchanged() {
     let Some(artifact) = staged_prefix_artifact() else {
-        println!(
-            "set RIPHT_PHP_SAPI_PREFIX to an artifact's php directory to run the staged worker probe test"
-        );
         return;
     };
     let fixture = Fixture::new();
