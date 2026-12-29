@@ -444,6 +444,12 @@ static bool ripht_parse_native_argument(zval *arg, uint32_t mask, uint32_t numbe
             parsed = zend_parse_arg_array(arg, &value, nullable, false);
             break;
         }
+        case MAY_BE_OBJECT: {
+            zval *value;
+            expected = nullable ? Z_EXPECTED_OBJECT_OR_NULL : Z_EXPECTED_OBJECT;
+            parsed = zend_parse_arg_object(arg, &value, NULL, nullable);
+            break;
+        }
         default:
             return true;
     }

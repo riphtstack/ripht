@@ -71,8 +71,8 @@ impl OwnedFunction {
     /// by `num_args` parameter rows.
     ///
     /// PHP checks the arguments before `handler` runs, as it does for its own
-    /// functions: a wrong number throws `ArgumentCountError`, a wrong scalar or
-    /// array throws `TypeError`, and the calling file's `strict_types` decides
+    /// functions: a wrong number throws `ArgumentCountError`, a wrong type
+    /// throws `TypeError`, and the calling file's `strict_types` decides
     /// which scalars are converted. A call that fails the check never reaches
     /// `handler`. PHP code a conversion runs, such as an object's
     /// `__toString()`, cannot switch fibers: `Fiber::start()`, `suspend()`,
