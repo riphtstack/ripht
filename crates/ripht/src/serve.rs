@@ -1944,6 +1944,22 @@ impl ServeError {
     pub fn kind(&self) -> ServeErrorKind {
         self.kind
     }
+
+    /// Returns the error this one was made from, whose text the message may
+    /// already hold.
+    #[must_use]
+    pub fn get_ref(&self) -> Option<&(dyn Error + Send + Sync + 'static)> {
+        self.source.as_deref()
+    }
+}
+
+/// The first cause, from `made_from` on, whose text `message` leaves out.
+fn unprinted_cause<'a>(
+    message: &str,
+    made_from: &'a (dyn Error + 'static),
+) -> Option<&'a (dyn Error + 'static)> {
+    std::iter::successors(Some(made_from), |&error| error.source())
+        .find(|cause| !message.contains(&cause.to_string()))
 }
 
 /// Failure categories for [`ServeError`].
@@ -2037,7 +2053,7 @@ impl fmt::Display for ServeError {
 
 impl Error for ServeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.source.as_deref().map(|source| source as &dyn Error)
+        unprinted_cause(&self.message, self.source.as_deref()?)
     }
 }
 
@@ -2129,7 +2145,7 @@ impl fmt::Display for ApplicationWorkerError {
 
 impl Error for ApplicationWorkerError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.source.as_ref())
+        unprinted_cause(&self.to_string(), self.source.as_ref())
     }
 }
 
@@ -2337,18 +2353,13 @@ mod tests {
                 ripht_php_sapi::SapiError::AlreadyConfigured
             )
         );
-        assert!(
-            Error::source(&sapi).is_some_and(|source| source.is::<ripht_php_sapi::SapiError>())
-        );
+        assert!(sapi.source.is::<ripht_php_sapi::SapiError>());
         assert_eq!(command.kind(), ApplicationWorkerErrorKind::Configure);
         assert_eq!(
             command.to_string(),
             "configuring the PHP worker: PHP extension directory path is not UTF-8"
         );
-        assert!(
-            Error::source(&command)
-                .is_some_and(|source| source.is::<crate::command::CommandConfigError>())
-        );
+        assert!(command.source.is::<crate::command::CommandConfigError>());
         assert_eq!(startup.kind(), ApplicationWorkerErrorKind::Worker);
         assert!(startup.to_string().contains("starting the PHP engine"));
     }
@@ -2455,7 +2466,12 @@ mod tests {
 
         assert_eq!(error.kind(), ServeErrorKind::Extensions);
         assert!(error.to_string().contains("/api/v1"));
-        assert!(error.source().is_some());
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|refusal| refusal.is::<ripht_host::ServeError>())
+        );
+        assert!(error.source().is_none(), "the text holds every cause");
         assert_eq!(
             ServeError::host(ripht_host::ServeError::ListenerStopped).kind(),
             ServeErrorKind::Host
@@ -2502,7 +2518,11 @@ mod tests {
                 error.to_string(),
                 format!("PHP build records PHP {recorded}, but this binary links PHP {linked}")
             );
-            assert!(Error::source(&error).is_some_and(|source| source.is::<PhpVersionMismatch>()));
+            assert!(
+                error
+                    .get_ref()
+                    .is_some_and(|source| source.is::<PhpVersionMismatch>())
+            );
         }
     }
 

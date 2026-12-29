@@ -625,19 +625,12 @@ async fn refused(builder: PhpBuildServer) -> Result<ServeError, Box<dyn Error>> 
     }
 }
 
-/// Finds the first error of type `T` in the source chain of `error`.
+/// Finds the first error of type `T` among those `error` was made from.
 fn source_of<T: Error + 'static>(error: &ServeError) -> Option<&T> {
-    let mut source = error.source();
+    let made_from: &(dyn Error + 'static) = error.get_ref()?;
 
-    while let Some(current) = source {
-        if let Some(found) = current.downcast_ref::<T>() {
-            return Some(found);
-        }
-
-        source = current.source();
-    }
-
-    None
+    std::iter::successors(Some(made_from), |&error| error.source())
+        .find_map(|error| error.downcast_ref::<T>())
 }
 
 fn expect_reply(what: &str, reply: &[u8], body: &str) -> Result<(), Box<dyn Error>> {

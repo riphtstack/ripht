@@ -1587,7 +1587,10 @@ mod start_error_tests {
             .err()
             .expect("the autoload file is missing");
 
-        let source = std::error::Error::source(&error).expect("the child boot's error");
+        let crate::Error::Serve(error) = error else {
+            panic!("{error}");
+        };
+        let source = error.get_ref().expect("the child boot's error");
         assert!(source.is::<EngineProcessError>(), "{source:?}");
     }
 }
@@ -1885,7 +1888,10 @@ mod reload {
                 .err()
                 .expect("nothing to watch");
 
-            let source = std::error::Error::source(&error).expect("the watcher's error");
+            let crate::Error::Serve(error) = error else {
+                panic!("{error}");
+            };
+            let source = error.get_ref().expect("the watcher's error");
             assert!(source.is::<ripht_host::watch::Error>(), "{source:?}");
         }
 
