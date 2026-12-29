@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use clap::CommandFactory;
-use clap::error::{ContextKind, ErrorKind};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use serde::Serialize;
 
 use ripht::PhpBuildError;
@@ -25,6 +25,7 @@ use ripht::advanced::build::{
 };
 use ripht::advanced::execution::php_path;
 use ripht::config::{ConfigError, ConfigKey, ConfigSource, ValueError};
+use ripht_runtime_manifest::{NAMES_FILE, SELECTION_FILE};
 
 use crate::Cli;
 
@@ -539,10 +540,6 @@ impl Problem {
             ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
                 ("invalid value", Some(ContextKind::InvalidArg))
             }
-            ErrorKind::ArgumentConflict => (
-                "arguments cannot be used together",
-                Some(ContextKind::InvalidArg),
-            ),
             ErrorKind::TooManyValues | ErrorKind::TooFewValues | ErrorKind::WrongNumberOfValues => {
                 (
                     "incorrect number of values for",
@@ -554,32 +551,29 @@ impl Problem {
         let context_text = |kind| error.get(kind).map(|value| value.to_string());
         let mut why = context
             .and_then(context_text)
-            .map(|arg| format!("'{}'", arg.escape_default()))
+            .map(|arg| format!("'{}'", printable(&arg)))
             .unwrap_or_default();
 
         if let Some(invalid) = context_text(ContextKind::InvalidValue) {
-            why = format!("'{}' for {why}", invalid.escape_default());
+            why = format!("'{}' for {why}", printable(&invalid));
             if let Some(valid) =
                 context_text(ContextKind::ValidValue).filter(|values| !values.is_empty())
             {
-                why.push_str(&format!(" (expected one of: {})", valid.escape_default()));
+                why.push_str(&format!(" (expected one of: {})", printable(&valid)));
             } else if let Some(reason) = error.source() {
-                why.push_str(&format!(" ({})", reason.to_string().escape_default()));
+                why.push_str(&format!(" ({})", printable(&reason.to_string())));
             }
         }
         if let Some(suggestion) = context_text(ContextKind::SuggestedSubcommand)
             .or_else(|| context_text(ContextKind::SuggestedArg))
             .filter(|suggestion| !suggestion.is_empty())
         {
-            why.push_str(&format!(
-                ". Did you mean '{}'?",
-                suggestion.escape_default()
-            ));
+            why.push_str(&format!(". Did you mean '{}'?", printable(&suggestion)));
         }
 
         let mut problem = Self::reported(CliProblemCode::UsageInvalid, what);
         problem.why = (!why.is_empty()).then_some(why);
-        if let Some(what) = too_large(error) {
+        if let Some(what) = too_large(error).or_else(|| conflict(error)) {
             problem.what = what.into();
             problem.why = None;
         }
@@ -768,6 +762,12 @@ impl Problem {
             )
             .external(Source::Ripht, reason)
             .next(["rm", "-r", &php_path(path).to_string_lossy()]),
+            BuildStoreError::Storage(BuildPublicationStoreError::Io { path, source, .. })
+                if source.kind() == io::ErrorKind::InvalidData
+                    && (path.ends_with(NAMES_FILE) || path.ends_with(SELECTION_FILE)) =>
+            {
+                return Self::reported(ProblemCode::Library(code), damaged_record(path, source));
+            }
             BuildStoreError::Storage(BuildPublicationStoreError::Io { path, source, .. }) => {
                 Self::io(
                     ProblemCode::Library(code),
@@ -879,6 +879,63 @@ impl Problem {
     }
 }
 
+/// `text` with an escape for every character that a terminal acts on instead of
+/// showing it: control characters and marks that change the text's direction.
+pub(crate) fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+
+    for character in text.chars() {
+        let turns_text = matches!(
+            character,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if turns_text || character.is_control() {
+            shown.extend(character.escape_default());
+        } else {
+            shown.push(character);
+        }
+    }
+    shown
+}
+
+/// Says that the record of PHP builds at `path` is damaged, and how to go on.
+pub(crate) fn damaged_record(path: &Path, reason: &impl fmt::Display) -> String {
+    let (record, way_out) = if path.ends_with(SELECTION_FILE) {
+        (
+            "The record of your default PHP build",
+            "Delete the file and choose your default again with `ripht use <version> --global`.",
+        )
+    } else if cfg!(windows) {
+        (
+            "The list of your PHP builds",
+            "Correct the file, or delete it and install your builds again with `ripht use`.",
+        )
+    } else {
+        (
+            "The list of your PHP builds",
+            "Correct the file, or delete it and install your builds again with `ripht use` or `ripht add`.",
+        )
+    };
+
+    format!(
+        "{record} in '{}' is damaged: {}. {way_out}",
+        php_path(path).display(),
+        toml_reason(reason)
+    )
+}
+
+/// A TOML parser's error in one line, without the text it quotes from the file.
+pub(crate) fn toml_reason(error: &impl fmt::Display) -> String {
+    let error = error.to_string();
+    let mut lines = error.lines().filter(|line| !line.is_empty());
+    let place = lines.next().unwrap_or_default();
+
+    match lines.next_back() {
+        Some(reason) => format!("{place}: {reason}"),
+        None => place.to_owned(),
+    }
+}
+
 /// `command` as a shell reads it.
 pub(crate) fn shell_text(command: &[String]) -> String {
     command
@@ -918,8 +975,28 @@ fn too_large(error: &clap::Error) -> Option<String> {
 
     Some(format!(
         "`{flag}` must be {maximum}, not '{}'.",
-        value.escape_default()
+        printable(&value)
     ))
+}
+
+/// Which flag was given more than once, or cannot be used with which others.
+fn conflict(error: &clap::Error) -> Option<String> {
+    if error.kind() != ErrorKind::ArgumentConflict {
+        return None;
+    }
+    let flag = |argument: &str| format!("`{}`", argument.split(' ').next().unwrap_or_default());
+    let given = flag(&error.get(ContextKind::InvalidArg)?.to_string());
+    let others = match error.get(ContextKind::PriorArg)? {
+        ContextValue::String(other) => vec![flag(other)],
+        ContextValue::Strings(others) => others.iter().map(|other| flag(other)).collect(),
+        _ => return None,
+    };
+
+    Some(if others == [given.as_str()] {
+        format!("{given} was given more than once.")
+    } else {
+        format!("{given} cannot be used with {}.", others.join(" or "))
+    })
 }
 
 fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
@@ -1088,6 +1165,60 @@ mod tests {
             let mut text = Vec::new();
             problem.write_to(&mut text, false).unwrap();
             assert!(!String::from_utf8(text).unwrap().contains("Usage:"));
+        }
+    }
+
+    fn usage_message(arguments: &[&str]) -> String {
+        let error = Cli::try_parse_from(arguments).unwrap_err();
+        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+
+        Problem::usage(&error, &arguments).message().into_owned()
+    }
+
+    #[test]
+    fn a_usage_error_shows_what_was_typed_without_control_characters() {
+        for (typed, shown) in [
+            (r"App\Foo", r"App\Foo"),
+            ("Café 'é' \"日本\"", "Café 'é' \"日本\""),
+            (
+                "a\n\u{1b}[31m\u{202e}b\u{2066}",
+                r"a\n\u{1b}[31m\u{202e}b\u{2066}",
+            ),
+        ] {
+            assert_eq!(
+                usage_message(&["ripht", "serve", "--child-entry", typed]),
+                format!(
+                    r"invalid value '{shown}' for '--child-entry <CLASS::METHOD>' (invalid --child-entry `{shown}`: expected Class::method or Namespace\Class::method)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_flag_and_flags_that_exclude_each_other_are_named() {
+        for (arguments, message) in [
+            (
+                &["ripht", "serve", "--workers", "2", "--workers", "3"][..],
+                "`--workers` was given more than once.",
+            ),
+            (
+                &["ripht", "builds", "--json", "--json"],
+                "`--json` was given more than once.",
+            ),
+            (
+                &["ripht", "--config", "a", "--config", "b", "builds"],
+                "`--config` was given more than once.",
+            ),
+            (
+                &["ripht", "doctor", "--cargo", "--public", "web"],
+                "`--cargo` cannot be used with `--public`.",
+            ),
+            (
+                &["ripht", "doctor", "--cargo", "--dev", "--build-store", "b"],
+                "`--cargo` cannot be used with `--dev` or `--build-store`.",
+            ),
+        ] {
+            assert_eq!(usage_message(arguments), message);
         }
     }
 

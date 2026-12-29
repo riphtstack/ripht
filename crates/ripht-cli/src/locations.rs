@@ -32,7 +32,7 @@ pub(crate) fn config_builder(
     config_file: Option<&Path>,
 ) -> ConfigBuilder {
     ConfigBuilder::new(app_root, invocation_dir)
-        .discover_ancestor_config(std::env::home_dir())
+        .discover_ancestor_config(home_dir())
         .config_file(config_file.map(Path::to_path_buf))
         .environment(std::env::vars_os())
 }
@@ -114,8 +114,14 @@ pub(crate) fn ripht_home_if_available() -> io::Result<Option<PathBuf>> {
 
     match std::env::var_os(HOME_ENV).filter(|value| !value.is_empty()) {
         Some(value) => absolute_path(HOME_ENV, value.into()).map(Some),
-        None => Ok(std::env::home_dir().map(|home| home.join(".ripht"))),
+        None => Ok(home_dir().map(|home| home.join(".ripht"))),
     }
+}
+
+/// The user's home directory. One without an absolute path is none, since it
+/// would be another directory wherever the command runs.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::home_dir().filter(|home| home.is_absolute())
 }
 
 /// Whether `path` is a file somebody may run. On Windows, every file is.

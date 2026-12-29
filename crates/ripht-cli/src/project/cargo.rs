@@ -9,14 +9,17 @@
 //! prefix, and detects conflicting `build.rustflags` or string-formatted
 //! target rustflags in ancestor Cargo configs.
 
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value, value};
+use toml_edit::{Document, Item, Table, Value};
 
-use super::{lock_project, project_document, project_target, write_project_document};
+use super::edit::{add_entry, last_end, set_value};
+use super::{lock_project, project_target, settings_text, write_settings};
+use crate::problem::toml_reason;
 
 const PROJECT_ENV: &str = "RIPHT_PHP_PROJECT";
 /// Cargo's target for Windows, whose PHP build links the static C runtime.
@@ -88,14 +91,29 @@ pub(crate) fn reference(file: &Path) -> io::Result<()> {
 /// Cargo link the static C runtime the PHP build was compiled against.
 pub(crate) fn reference_in(file: &Path, workspace: &Path) -> io::Result<()> {
     let path = config_path(workspace)?;
+    write_reference(&path, file, workspace).map_err(|error| in_settings(&path, &error))
+}
+
+/// `error` with the Cargo settings file `path` that it is about.
+fn in_settings(path: &Path, error: &impl fmt::Display) -> io::Error {
+    io::Error::other(format!(
+        "'{}': {}",
+        dunce::simplified(path).display(),
+        toml_reason(error)
+    ))
+}
+
+fn write_reference(path: &Path, file: &Path, workspace: &Path) -> io::Result<()> {
     fs::create_dir_all(path.parent().expect("the settings sit in .cargo"))?;
-    let target = project_target(&path)?;
+    let target = project_target(path)?;
     let lock = lock_project(&target, true)?;
-    let (mut config, permissions) = project_document(&target)?;
-    let referenced = set_project_env(&mut config, file, workspace, &path)?;
-    let linked = cfg!(windows) && add_crt_static(&mut config)?;
-    if referenced || linked {
-        write_project_document(&target, &config, permissions, &lock)?;
+    let (text, permissions) = settings_text(&target)?;
+    let mut edited = with_project_env(&text, file, workspace)?;
+    if cfg!(windows) {
+        edited = with_crt_static(&edited)?;
+    }
+    if edited != text {
+        write_settings(&target, &edited, permissions, &lock)?;
     }
     Ok(())
 }
@@ -112,19 +130,9 @@ fn config_path(workspace: &Path) -> io::Result<PathBuf> {
     })
 }
 
-/// Sets `RIPHT_PHP_PROJECT` to `file`, relative to the workspace, returning whether
-/// the settings changed.
-fn set_project_env(
-    config: &mut DocumentMut,
-    file: &Path,
-    workspace: &Path,
-    path: &Path,
-) -> io::Result<bool> {
-    let env = config
-        .entry("env")
-        .or_insert_with(|| Item::Table(Table::new()))
-        .as_table_like_mut()
-        .ok_or_else(|| io::Error::other("Cargo [env] must be a table"))?;
+/// The settings `text` with `RIPHT_PHP_PROJECT` naming `file`, relative to the
+/// workspace.
+fn with_project_env(text: &str, file: &Path, workspace: &Path) -> io::Result<String> {
     let file = dunce::simplified(file);
     let reference = file
         .strip_prefix(dunce::simplified(workspace))
@@ -138,47 +146,29 @@ fn set_project_env(
     } else {
         reference.to_owned()
     };
-    let reference = reference.as_str();
-    if let Some(existing) = env.get(PROJECT_ENV) {
-        if let Some(existing) = existing.as_table_like()
-            && existing.get("value").and_then(Item::as_str) == Some(reference)
+    let config = Document::parse(text).map_err(io::Error::other)?;
+    if let Some(existing) = config.get("env").and_then(|env| env.get(PROJECT_ENV)) {
+        if existing.get("value").and_then(Item::as_str) == Some(reference.as_str())
             && existing.get("relative").and_then(Item::as_bool) == Some(true)
         {
-            return Ok(false);
+            return Ok(text.to_owned());
         }
         return Err(io::Error::other(format!(
-            "{} already sets {PROJECT_ENV}. This Cargo workspace can use one Ripht project file.",
-            path.display()
+            "{PROJECT_ENV} is already set. This Cargo workspace can use one Ripht project file."
         )));
     }
 
-    let mut selection = InlineTable::new();
-    selection.insert("value", Value::from(reference));
-    selection.insert("relative", Value::from(true));
-    env.insert(PROJECT_ENV, value(selection));
-    Ok(true)
+    let reference = Value::from(reference);
+    let selection = format!("{{ value = {reference}, relative = true }}");
+    set_value(text, &["env"], PROJECT_ENV, &selection)
 }
 
-/// Adds `-C target-feature=+crt-static` to the Windows target's rustflags, keeping
-/// the flags already there, returning whether the settings changed. A flag that
-/// turns `crt-static` off is refused.
-fn add_crt_static(config: &mut DocumentMut) -> io::Result<bool> {
-    let target = config
-        .entry("target")
-        .or_insert_with(|| {
-            let mut targets = Table::new();
-            targets.set_implicit(true);
-            Item::Table(targets)
-        })
-        .as_table_like_mut()
-        .ok_or_else(|| io::Error::other("Cargo [target] must be a table"))?
-        .entry(WINDOWS_TARGET)
-        .or_insert_with(|| Item::Table(Table::new()))
-        .as_table_like_mut()
-        .ok_or_else(|| {
-            io::Error::other(format!("Cargo [target.{WINDOWS_TARGET}] must be a table"))
-        })?;
-    let flags: Vec<String> = match target.get("rustflags") {
+/// The settings `text` with `-C target-feature=+crt-static` after the Windows
+/// target's other rustflags. A flag that turns `crt-static` off is refused.
+fn with_crt_static(text: &str) -> io::Result<String> {
+    let config = Document::parse(text).map_err(io::Error::other)?;
+    let written = windows_rustflags(&config);
+    let flags: Vec<String> = match written {
         None => Vec::new(),
         Some(item) => {
             if let Some(text) = item.as_str() {
@@ -201,26 +191,19 @@ fn add_crt_static(config: &mut DocumentMut) -> io::Result<bool> {
         )));
     }
     if features.contains(&"+crt-static") {
-        return Ok(false);
+        return Ok(text.to_owned());
     }
-    match target.get_mut("rustflags") {
-        Some(item) if item.is_str() => {
-            let text = item.as_str().expect("checked above");
-            *item = value(format!("{} -C {CRT_STATIC}", text.trim_end()));
-        }
-        Some(item) => {
-            let array = item.as_array_mut().expect("checked above");
-            array.push("-C");
-            array.push(CRT_STATIC);
-        }
-        None => {
-            let mut array = Array::new();
-            array.push("-C");
-            array.push(CRT_STATIC);
-            target.insert("rustflags", value(array));
-        }
+
+    let added = format!(r#""-C", "{CRT_STATIC}""#);
+    if let Some(array) = written.and_then(Item::as_array) {
+        let last = last_end(array.iter().map(Value::span));
+        return Ok(add_entry(text, array.span(), last, &added));
     }
-    Ok(true)
+    let flags = match written.and_then(Item::as_str) {
+        Some(flags) => Value::from(format!("{} -C {CRT_STATIC}", flags.trim_end())).to_string(),
+        None => format!("[{added}]"),
+    };
+    set_value(text, &["target", WINDOWS_TARGET], "rustflags", &flags)
 }
 
 fn rustflags_invalid() -> io::Error {
@@ -265,10 +248,11 @@ pub(crate) fn crt_static_conflict(
     cargo_home: Option<&Path>,
 ) -> io::Result<Option<String>> {
     let own = config_path(workspace)?;
-    let (original, _) = project_document(&own)?;
-    if !add_crt_static(&mut original.clone())? {
+    let (text, _) = settings_text(&own).map_err(|error| in_settings(&own, &error))?;
+    if with_crt_static(&text).map_err(|error| in_settings(&own, &error))? == text {
         return Ok(None);
     }
+    let original = Document::parse(text).map_err(|error| in_settings(&own, &error))?;
     let mut build =
         std::env::var_os("CARGO_BUILD_RUSTFLAGS").map(|_| "CARGO_BUILD_RUSTFLAGS".to_owned());
     let mut targeted = has_target_rustflags(&original);
@@ -287,9 +271,9 @@ pub(crate) fn crt_static_conflict(
             let text = match fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(in_settings(&path, &error)),
             };
-            let config = text.parse::<DocumentMut>().map_err(io::Error::other)?;
+            let config = Document::parse(text).map_err(|error| in_settings(&path, &error))?;
             if windows_rustflags(&config).is_some_and(Item::is_str) {
                 return Ok(Some(format!(
                     "{} sets [target.{WINDOWS_TARGET}] rustflags as a string, which Cargo cannot merge with `ripht use`. Write them as an array instead.",
@@ -314,20 +298,14 @@ pub(crate) fn crt_static_conflict(
     }))
 }
 
-#[cfg(any(windows, test))]
-fn windows_rustflags(config: &DocumentMut) -> Option<&Item> {
-    config
-        .get("target")?
-        .as_table_like()?
-        .get(WINDOWS_TARGET)?
-        .as_table_like()?
-        .get("rustflags")
+fn windows_rustflags(config: &Table) -> Option<&Item> {
+    config.get("target")?.get(WINDOWS_TARGET)?.get("rustflags")
 }
 
 /// Whether the settings give the Windows target rustflags, directly or through a
 /// `cfg(..)` target.
 #[cfg(any(windows, test))]
-fn has_target_rustflags(config: &DocumentMut) -> bool {
+fn has_target_rustflags(config: &Table) -> bool {
     config
         .get("target")
         .and_then(Item::as_table_like)
@@ -345,32 +323,24 @@ fn has_target_rustflags(config: &DocumentMut) -> bool {
 mod tests {
     use super::*;
 
-    fn crt_static(config: &str) -> io::Result<(bool, String)> {
-        let mut config = config.parse::<DocumentMut>().unwrap();
-        let changed = add_crt_static(&mut config)?;
-        Ok((changed, config.to_string()))
-    }
-
     #[test]
     fn crt_static_is_added_to_a_config_without_rustflags() {
-        let (changed, config) = crt_static("").unwrap();
-
-        assert!(changed);
         assert_eq!(
-            config,
+            with_crt_static("").unwrap(),
             "[target.x86_64-pc-windows-msvc]\nrustflags = [\"-C\", \"target-feature=+crt-static\"]\n"
         );
     }
 
     #[test]
     fn crt_static_joins_the_flags_already_set() {
-        let (_, listed) = crt_static(
+        let listed = with_crt_static(
             "[target.x86_64-pc-windows-msvc]\nrustflags = [\"-C\", \"target-cpu=native\"]\n",
         )
         .unwrap();
-        let (_, spaced) =
-            crt_static("[target.x86_64-pc-windows-msvc]\nrustflags = \"-C target-cpu=native\"\n")
-                .unwrap();
+        let spaced = with_crt_static(
+            "[target.x86_64-pc-windows-msvc]\nrustflags = \"-C target-cpu=native\"\n",
+        )
+        .unwrap();
 
         assert!(
             listed.contains(
@@ -381,19 +351,42 @@ mod tests {
     }
 
     #[test]
+    fn crt_static_keeps_the_text_around_it() {
+        let table = "[target.x86_64-pc-windows-msvc]\r\n";
+        let listed = with_crt_static(&format!(
+            "{table}rustflags = [\r\n  \"-C\", \"target-cpu=native\", # ours\r\n]\r\n"
+        ))
+        .unwrap();
+        let missing = with_crt_static(&format!("{table}linker = \"lld\" # ours\r\n")).unwrap();
+
+        assert_eq!(
+            listed,
+            format!(
+                "{table}rustflags = [\r\n  \"-C\", \"target-cpu=native\", \"-C\", \"target-feature=+crt-static\", # ours\r\n]\r\n"
+            )
+        );
+        assert_eq!(
+            missing,
+            format!(
+                "{table}linker = \"lld\" # ours\r\nrustflags = [\"-C\", \"target-feature=+crt-static\"]\r\n"
+            )
+        );
+    }
+
+    #[test]
     fn crt_static_already_on_is_left_alone() {
         for config in [
             "[target.x86_64-pc-windows-msvc]\nrustflags = [\"-C\", \"target-feature=+crt-static\"]\n",
             "[target.x86_64-pc-windows-msvc]\nrustflags = [\"-Ctarget-feature=+avx2,+crt-static\"]\n",
             "[target.x86_64-pc-windows-msvc]\nrustflags = \"--codegen target-feature=+crt-static\"\n",
         ] {
-            assert_eq!(crt_static(config).unwrap(), (false, config.to_owned()));
+            assert_eq!(with_crt_static(config).unwrap(), config);
         }
     }
 
     #[test]
     fn crt_static_turned_off_is_refused() {
-        let error = crt_static(
+        let error = with_crt_static(
             "[target.x86_64-pc-windows-msvc]\nrustflags = [\"-C\", \"target-feature=-crt-static\"]\n",
         )
         .unwrap_err();
@@ -403,20 +396,31 @@ mod tests {
 
     #[test]
     fn the_project_reference_is_relative_to_the_workspace() {
-        let mut config = DocumentMut::new();
         let workspace = Path::new("/work/app");
 
-        set_project_env(
-            &mut config,
-            &workspace.join("ripht.toml"),
-            workspace,
-            Path::new("/work/app/.cargo/config.toml"),
-        )
-        .unwrap();
+        let config = with_project_env("", &workspace.join("ripht.toml"), workspace).unwrap();
 
         assert_eq!(
-            config["env"][PROJECT_ENV]["value"].as_str(),
-            Some("ripht.toml")
+            config,
+            "[env]\nRIPHT_PHP_PROJECT = { value = \"ripht.toml\", relative = true }\n"
+        );
+    }
+
+    #[test]
+    fn connecting_cargo_keeps_the_rest_of_its_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join(".cargo/config.toml");
+        let written = "# flags\r\n[target.x86_64-pc-windows-msvc]\r\nrustflags = [\"-C\", \"target-feature=+crt-static\"] # PHP\r\n# last";
+        fs::create_dir(root.path().join(".cargo")).unwrap();
+        fs::write(&settings, written).unwrap();
+
+        reference_in(&root.path().join("ripht.toml"), root.path()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&settings).unwrap(),
+            format!(
+                "{written}\r\n\r\n[env]\r\nRIPHT_PHP_PROJECT = {{ value = \"ripht.toml\", relative = true }}\r\n"
+            )
         );
     }
 
@@ -467,20 +471,18 @@ mod tests {
 
     #[test]
     fn a_member_reference_uses_forward_slashes() {
-        let mut config = DocumentMut::new();
         let workspace = Path::new("/work");
 
-        set_project_env(
-            &mut config,
+        let config = with_project_env(
+            "",
             &workspace.join("crates").join("app").join("ripht.toml"),
             workspace,
-            Path::new("/work/.cargo/config.toml"),
         )
         .unwrap();
 
         assert_eq!(
-            config["env"][PROJECT_ENV]["value"].as_str(),
-            Some("crates/app/ripht.toml")
+            config,
+            "[env]\nRIPHT_PHP_PROJECT = { value = \"crates/app/ripht.toml\", relative = true }\n"
         );
     }
 }

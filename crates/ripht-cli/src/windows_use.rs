@@ -27,7 +27,7 @@ use crate::locations::{
     settings_problem,
 };
 use crate::prefix_store::PrefixStore;
-use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source, printable};
 use crate::project::{cargo, project_build, project_file, set_project_build};
 use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
 use crate::unusable_build::use_here;
@@ -104,17 +104,16 @@ struct UseCommand {
 
 impl UseCommand {
     fn choose(&self, requested: &str, global: bool) -> Result<(), Box<dyn Error>> {
-        let name = BuildName::parse(requested).map_err(|error| {
+        let name = BuildName::parse(requested).map_err(|_| {
             self.problem(
                 None,
                 Problem::reported(
                     CliProblemCode::SelectorInvalid,
                     format!(
-                        "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.",
-                        requested.escape_default()
+                        "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.",
+                        printable(requested)
                     ),
-                )
-                .debug(error),
+                ),
             )
         })?;
         let project = self.project.as_deref().filter(|_| !global);
@@ -448,14 +447,17 @@ impl UseCommand {
     }
 
     fn store_failed(&self, error: &io::Error) -> Box<dyn Error> {
-        self.problem(
-            None,
+        let code = CliProblemCode::BuildStoreUnavailable;
+        let problem = if error.kind() == io::ErrorKind::InvalidData {
+            Problem::reported(code, error.to_string())
+        } else {
             Problem::io(
-                CliProblemCode::BuildStoreUnavailable,
+                code,
                 "Ripht could not read or update its PHP builds.",
                 error,
-            ),
-        )
+            )
+        };
+        self.problem(None, problem)
     }
 
     fn problem(&self, phase: Option<ProblemPhase>, problem: Problem) -> Box<dyn Error> {
