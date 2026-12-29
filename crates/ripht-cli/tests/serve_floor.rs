@@ -764,6 +764,181 @@ fn serve_drains_a_request_that_waits_for_its_children() {
     }
 }
 
+/// The same signals reach a process that the page or its PHP child forked. While
+/// the one that forked it runs, the request gets its whole answer too.
+#[test]
+fn serve_drains_a_request_that_waits_for_a_forked_process() {
+    const ANSWER_FROM_A_FORK: &str = r#"
+        function answer_from_a_fork(): string
+        {
+            $root = dirname(__DIR__);
+            if (($pid = pcntl_fork()) === 0) {
+                touch($root . '/request-started');
+                $deadline = microtime(true) + 15;
+                while (!is_file($root . '/release-request') && microtime(true) < $deadline) {
+                    usleep(10000);
+                    clearstatcache();
+                }
+                file_put_contents($root . '/answer', 'forked');
+                posix_kill(getmypid(), SIGKILL);
+            }
+            while (pcntl_waitpid($pid, $status) !== $pid);
+
+            return (string) @file_get_contents($root . '/answer');
+        }
+        final class ForkingChild
+        {
+            public static function main(): int
+            {
+                ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), answer_from_a_fork());
+
+                return 0;
+            }
+        }"#;
+
+    let fixture = Fixture::new();
+    let [started, release, answer] =
+        ["request-started", "release-request", "answer"].map(|name| fixture.app.join(name));
+    fs::write(
+        fixture.app.join("vendor/autoload.php"),
+        format!("<?php {ANSWER_FROM_A_FORK}"),
+    )
+    .expect("write the child");
+
+    for (forker, page) in [
+        ("a page", "echo answer_from_a_fork();"),
+        (
+            "a PHP child",
+            "$run = ripht_process_run(); ripht_process_reap($run['pid']);
+            echo ripht_fd_read($run['handle'], 1024)['data'];",
+        ),
+    ] {
+        fs::write(
+            fixture.app.join("public/index.php"),
+            format!("<?php require_once dirname(__DIR__) . '/vendor/autoload.php'; {page}"),
+        )
+        .expect("write the page");
+        let mut server = Server::start_with(
+            &fixture,
+            &["--workers", "1", "--child-entry", "ForkingChild::main"],
+        );
+        let response = server.request("/");
+        wait_for_marker(&started);
+        server.signal_group(libc::SIGTERM);
+        server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+        fs::write(&release, "").expect("release the fork");
+
+        let (status, body) = Server::read_response(response);
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).as_ref()),
+            (200, "forked"),
+            "{forker}"
+        );
+        assert!(
+            wait_bounded(&mut server.child)
+                .expect("ripht serve exits")
+                .success(),
+            "{forker}"
+        );
+        for file in [&started, &release, &answer] {
+            fs::remove_file(file).expect("reset the request's files");
+        }
+    }
+}
+
+/// Forks this process, writes the fork's process id to `forked`, and leaves the
+/// fork looping until a signal ends it or a minute is over.
+const LEAVE_A_FORK: &str = r#"<?php
+function leave_a_fork(): void
+{
+    if (pcntl_fork() !== 0) {
+        return;
+    }
+    $root = dirname(__DIR__);
+    file_put_contents($root . '/forked.new', (string) getmypid());
+    rename($root . '/forked.new', $root . '/forked');
+    $deadline = microtime(true) + 60;
+    while (microtime(true) < $deadline) {
+        usleep(10000);
+    }
+    posix_kill(getmypid(), SIGKILL);
+}
+"#;
+
+/// A process that a page or a PHP child forked ends with the server, even when
+/// the process that forked it has ended before.
+#[test]
+fn serve_leaves_no_forked_process_behind() {
+    let fixture = Fixture::new();
+    let forked = fixture.app.join("forked");
+    fs::write(
+        fixture.app.join("vendor/autoload.php"),
+        format!(
+            "{LEAVE_A_FORK}
+            final class ForkingChild
+            {{
+                public static function main(): int
+                {{
+                    leave_a_fork();
+
+                    return 0;
+                }}
+            }}"
+        ),
+    )
+    .expect("write the child");
+
+    for (forker, page) in [
+        (
+            "a PHP child",
+            "$run = ripht_process_run(); ripht_process_reap($run['pid']);",
+        ),
+        ("a page", "leave_a_fork();"),
+        (
+            "a fork of a page",
+            "if (($pid = pcntl_fork()) === 0) { leave_a_fork(); posix_kill(getmypid(), SIGKILL); }
+            pcntl_waitpid($pid, $status);",
+        ),
+    ] {
+        fs::write(
+            fixture.app.join("public/index.php"),
+            format!(
+                "<?php require_once dirname(__DIR__) . '/vendor/autoload.php'; {page} echo 'left';"
+            ),
+        )
+        .expect("write the page");
+        let mut server = Server::start_with(
+            &fixture,
+            &["--workers", "1", "--child-entry", "ForkingChild::main"],
+        );
+        assert_eq!(server.get("/"), (200, b"left".to_vec()), "{forker}");
+        wait_for_marker(&forked);
+        let fork: libc::pid_t = fs::read_to_string(&forked)
+            .expect("read the fork's process id")
+            .parse()
+            .expect("a process id");
+        // SAFETY: signal zero only checks whether the process exists.
+        let runs = || unsafe { libc::kill(fork, 0) } == 0;
+        assert!(runs(), "{forker}: the fork ended before the server");
+
+        server.signal_group(libc::SIGTERM);
+        let status = wait_bounded(&mut server.child).expect("ripht serve exits");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runs() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let stayed = runs();
+        if stayed {
+            // SAFETY: `fork` is the process this test's page left running.
+            unsafe { libc::kill(fork, libc::SIGKILL) };
+        }
+
+        assert!(status.success(), "{forker}: {status}");
+        assert!(!stayed, "{forker} left a process behind");
+        fs::remove_file(&forked).expect("reset the fork's process id");
+    }
+}
+
 /// The kernel gives a signal sent to the worker process to any thread that does
 /// not block it, so every worker thread but PHP's must block both stop signals.
 #[cfg(target_os = "linux")]
