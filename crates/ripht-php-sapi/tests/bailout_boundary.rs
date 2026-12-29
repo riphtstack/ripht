@@ -64,9 +64,9 @@ unsafe extern "C" fn zif_ripht_finish(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke` contains every panic.
+    // `invoke_throwing` contains every panic.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke_throwing(execute_data, return_value, |call| {
             Ok(PhpValue::Bool(call.finish_current_request()))
         })
     };
@@ -77,7 +77,7 @@ unsafe extern "C" fn zif_ripht_finish_then_missing(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: as above, under `invoke_throwing`.
+    // SAFETY: as above.
     let _ = unsafe {
         native::invoke_throwing(execute_data, return_value, |call| {
             call.finish_current_request();

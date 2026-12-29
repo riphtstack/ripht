@@ -27,9 +27,9 @@ unsafe extern "C" fn zif_ripht_custom_worker(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke` validates them and contains Rust panics.
+    // `invoke_throwing` validates them and contains Rust panics.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_call| {
+        native::invoke_throwing(execute_data, return_value, |_call| {
             Ok(PhpValue::string(b"custom-worker-ok".to_vec()))
         })
     };

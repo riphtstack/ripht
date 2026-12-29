@@ -20,7 +20,7 @@ unsafe extern "C" fn zif_ripht_clean_probe(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+        native::invoke_throwing(execute_data, return_value, |_| {
             Ok(PhpValue::Int(0))
         })
     };

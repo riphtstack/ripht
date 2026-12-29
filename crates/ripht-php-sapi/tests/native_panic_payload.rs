@@ -28,17 +28,12 @@ unsafe extern "C" fn zif_ripht_recursive_panic(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
-    // `invoke` must abandon the caught payload before returning the fallback.
+    // `invoke_throwing` must abandon the caught payload before it throws.
     let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            PhpValue::string("contained"),
-            |call| {
-                call.ensure_arg_count(0)?;
-                std::panic::panic_any(RecursivePanicPayload);
-            },
-        )
+        native::invoke_throwing(execute_data, return_value, |call| {
+            call.ensure_arg_count(0)?;
+            std::panic::panic_any(RecursivePanicPayload);
+        })
     };
 }
 
@@ -48,7 +43,7 @@ unsafe extern "C" fn zif_ripht_after_recursive_panic(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke_throwing(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             RECOVERY_CALLS.fetch_add(1, Ordering::Relaxed);
 
@@ -63,7 +58,7 @@ static ARGINFO_STRING: [ArgInfo; 1] =
 fn native_functions() -> &'static [Function] {
     static FUNCTIONS: [Function; 2] = [
         // SAFETY: the name and arginfo have process lifetime, and the handler
-        // forwards PHP's callback pointers through `native::invoke`.
+        // forwards PHP's callback pointers through `native::invoke_throwing`.
         unsafe {
             Function::new_unchecked(
                 c"ripht_recursive_panic".as_ptr(),
@@ -103,7 +98,7 @@ fn recursively_panicking_payload_is_abandoned_and_php_continues() {
     let result =
         Engine::execute(request).expect("PHP execution after native panic");
 
-    assert_eq!(result.text().trim(), "contained:alive");
+    assert_eq!(result.text().trim(), "native function panicked:alive");
     assert_eq!(PAYLOAD_DROPS.load(Ordering::Relaxed), 0);
     assert_eq!(RECOVERY_CALLS.load(Ordering::Relaxed), 1);
 }

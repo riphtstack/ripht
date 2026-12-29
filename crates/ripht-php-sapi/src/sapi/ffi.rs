@@ -84,8 +84,8 @@ compile_error!(
 /// The active field is determined by the enclosing [`zval::type_info`] tag.
 /// Native functions normally read and write PHP values through
 /// [`native::PhpValue`](crate::native::PhpValue) and
-/// [`native::invoke`](crate::native::invoke) rather than touching this union
-/// directly.
+/// [`native::invoke_throwing`](crate::native::invoke_throwing) rather than
+/// touching this union directly.
 #[repr(C)]
 pub union zend_value {
     /// Signed 64-bit integer value (`int` in PHP).
@@ -104,7 +104,7 @@ pub union zend_value {
 /// function handlers.
 ///
 /// Most native handlers should populate return values safely with
-/// [`native::invoke`](crate::native::invoke) and
+/// [`native::invoke_throwing`](crate::native::invoke_throwing) and
 /// [`native::PhpValue`](crate::native::PhpValue) instead of manipulating raw
 /// `zval` fields directly.
 #[repr(C)]

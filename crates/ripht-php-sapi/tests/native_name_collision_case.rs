@@ -21,7 +21,7 @@ unsafe extern "C" fn zif_strlen_impostor(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     // PHP never registers this handler, so the test never reaches it.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+        native::invoke_throwing(execute_data, return_value, |_| {
             Ok(PhpValue::Int(0))
         })
     };

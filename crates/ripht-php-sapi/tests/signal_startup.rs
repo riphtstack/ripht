@@ -29,9 +29,9 @@ unsafe extern "C" fn zif_ripht_test_signal(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke` contains every panic.
+    // `invoke_throwing` contains every panic.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Int(-2), |_| {
+        native::invoke_throwing(execute_data, return_value, |_| {
             // A request is running on this thread, so Zend's signal state is
             // active; the enclosing block is the unsafe context.
             Ok(PhpValue::Int(i64::from(
@@ -52,9 +52,9 @@ unsafe extern "C" fn zif_ripht_test_raise(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke` contains every panic.
+    // `invoke_throwing` contains every panic.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+        native::invoke_throwing(execute_data, return_value, |_| {
             // The host installed a handler for this signal.
             libc::raise(libc::SIGUSR2);
             Ok(PhpValue::Null)

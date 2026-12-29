@@ -15,9 +15,9 @@ unsafe extern "C" fn zif_ripht_make_data_map(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke` contains Rust panics and writes the null fallback.
+    // `invoke_throwing` contains Rust panics.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+        native::invoke_throwing(execute_data, return_value, |_| {
             Ok(PhpValue::Map(vec![
                 (b"first".to_vec(), PhpValue::Int(1)),
                 (b"a\0b".to_vec(), PhpValue::string(b"binary")),
@@ -40,12 +40,13 @@ unsafe extern "C" fn zif_ripht_roundtrip_data_value(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke` keeps every borrowed zval inside the callback capability.
+    // `invoke_throwing` keeps every borrowed zval inside the callback capability.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke_throwing(execute_data, return_value, |call| {
             call.ensure_arg_count(1)?;
-            call.arg_value(1)?
-                .owned_value()
+            Ok(call
+                .arg_value(1)?
+                .owned_value()?)
         })
     };
 }
