@@ -498,20 +498,11 @@ async fn an_http2_connection_ends_with_its_last_websocket() {
         Bytes::from_static(b"x")
     );
     drop((sending, receiving));
-
-    let ended = tokio::time::timeout(LATE, connection)
+    tokio::time::timeout(LATE, connection)
         .await
         .expect("the connection outlived its WebSocket")
-        .expect("connection task");
-
-    // The client's last frames may reach a closed socket.
-    if let Err(error) = ended {
-        assert_eq!(
-            error.get_io().map(std::io::Error::kind),
-            Some(std::io::ErrorKind::ConnectionReset),
-            "{error}"
-        );
-    }
+        .expect("connection task")
+        .expect("a clean end");
 
     stop(server).await;
 }
