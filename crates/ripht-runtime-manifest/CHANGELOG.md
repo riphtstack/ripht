@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- `is_sha256` and `directives_sha256`.
+- `CargoPrefixOrigin::Environment`.
+- `PrefixReleaseError::ConfigHeaderUnreadable { header, reason }`
+  (`RIPHT_PHP_CONFIG_HEADER_UNREADABLE`).
+- `LinkPlanGenerateError::{NoLibs { prefix, command }, UnknownToken { token,
+  command }}`.
+- `PrefixCandidates::Fallbacks { version, prefixes }`.
+
 ### Changed
 
 - `RuntimeProfileMetadata` -> `RuntimeProfile`,
@@ -22,6 +32,16 @@
   `PrefixSelectionError`.
 - `cargo_selection::STORE_ENV` is `"RIPHT_BUILD_STORE"` and reads `[build] store`.
 - `BuildIdError` and selection record errors say `"PHP build ID"` / `"expected a build ID"`.
+- Cargo stops when `RIPHT_PHP_SAPI_PREFIX`, `RIPHT_PHP_BUILD`, or `ripht use`
+  selects a PHP branch different from `RIPHT_PHP_VERSION`, refuses an unknown
+  `RIPHT_PHP_VERSION`, and refuses a `RIPHT_BUILD_STORE` that does not name an
+  existing directory; link-plan generation errors name the `php-config` command
+  and offending token or library.
+
+### Fixed
+
+- An unreadable PHP config header is reported as an error, and configured path
+  matching checks full paths rather than prefixes.
 
 ### Removed
 
@@ -31,6 +51,14 @@
   the target's operating system.
 - `ProviderPin::execution_target`. The JSON of a license manifest or a build
   lock holds the field.
+- **Breaking:** `cargo_plan`, `staged_link_plan`, `missing_prefix_message`,
+  `invalid_prefix_message`, `selected_prefix_message`, `PHP_MIN_VERSION_ID`,
+  `PHP_VERSION_ID_CEILING`, `RuntimeLicenseManifest::runtime_profile_sha256`,
+  `LinkPlanArchive`, `LinkPlanPlatformInputs`, `LinkPlanTarget`,
+  `ValidatedLinkPlan::{target, archives, platform_inputs,
+  resolved_php_version}`, `LinkPlanSourceInputs::{php_tarball,
+  php_tarball_hash}`, and `len`, `is_empty`, and `as_slice` on
+  `BuiltExtensions` and `ResolvedExtensions`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

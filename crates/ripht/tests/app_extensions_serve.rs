@@ -227,7 +227,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert!(stdout.contains(in_use), "{stdout}");
     assert!(stdout.contains("retry served: ok from rust"), "{stdout}");
 
-    // The worker scenarios fork children and probe them by pid.
+    // The worker scenarios start PHP children and probe them by pid.
     #[cfg(all(feature = "native", unix))]
     worker_scenarios(project.path())?;
 
@@ -270,6 +270,8 @@ final class Task
         }
         if ($op === 'p') {
             ripht_fd_write($fd, (string) getmypid());
+        } elseif ($op === 'd') {
+            ripht_fd_write($fd, (string) getcwd());
         } else {
             ripht_fd_write($fd, Acme\Text\slugify(CHILD_LABEL));
         }
@@ -284,10 +286,10 @@ final class Task
     let missing = output(project, "without-floor", &address)?;
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("RuntimeFloorExtension"));
-    let mut plain = spawn(project, "unwired", &address)?;
+    let mut plain = spawn(project, "childless", &address)?;
     assert_eq!(
         get(&address, "/refused", &mut plain.0)?,
-        "child_entry_unwired"
+        "child_boot_unavailable"
     );
     plain.stop()?;
     for kind in ["child-limit", "child-program", "children-mismatch"] {
@@ -321,6 +323,13 @@ final class Task
     );
     assert_eq!(get(&address, "/duplex", &mut server.0)?, "echo:ping");
     assert_eq!(get(&address, "/healthz", &mut server.0)?, "ok from rust");
+    for _ in 0..2 {
+        let waited = get(&address, "/poll?ms=200", &mut server.0)?;
+        assert!(
+            waited.parse::<u64>()? >= 150,
+            "a poll for 200 ms ended after {waited} ms"
+        );
+    }
     let leaked = get(&address, "/leak", &mut server.0)?;
     let (leak_pid, handle) = leaked.split_once(' ').expect("pid and handle");
     assert!(
@@ -331,8 +340,8 @@ final class Task
     let (probe_pid, read) = probe.split_once(' ').expect("pid and read");
     assert_eq!(leak_pid, probe_pid, "the probe reached another worker");
     assert!(read.contains("unknown_handle"), "{probe}");
-    let fork = get(&address, "/fork", &mut server.0)?;
-    assert_eq!(fork, "child-process:0");
+    let child = get(&address, "/child", &mut server.0)?;
+    assert_eq!(child, "child-process:0");
     assert_eq!(get(&address, "/capacity", &mut server.0)?, "child_capacity");
     let start = Instant::now();
     assert_eq!(get(&address, "/timeout", &mut server.0)?, "timed out");
@@ -341,7 +350,7 @@ final class Task
     let pid = abandoned.parse::<i32>()?;
     assert!(pid > 0);
 
-    assert_eq!(get(&address, "/fork", &mut server.0)?, "child-process:0");
+    assert_eq!(get(&address, "/child", &mut server.0)?, "child-process:0");
     // SAFETY: signal 0 checks the child pid without delivering a signal.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
@@ -363,7 +372,7 @@ final class Task
     };
     drop(client);
     assert_exited(streaming_child);
-    assert_eq!(get(&address, "/fork", &mut server.0)?, "child-process:0");
+    assert_eq!(get(&address, "/child", &mut server.0)?, "child-process:0");
     let _ = http_get(address.parse()?, "/owner");
     let orphan = fs::read_to_string(root.join("orphan"))?.parse::<i32>()?;
     assert_exited(orphan);
@@ -375,12 +384,20 @@ final class Task
     assert_eq!(fs::read_to_string(&traced)?, "Acme\\Text\\slugify");
     server.stop()?;
 
+    let mut limited = spawn(project, "request-timeout", &address)?;
+    assert_eq!(get(&address, "/healthz", &mut limited.0)?, "ok from rust");
+    for _ in 0..8 {
+        let ended = http_get(address.parse()?, "/poll").expect_err("the request times out");
+        assert!(ended.to_string().starts_with("HTTP/1.0 504"), "{ended}");
+    }
+    limited.stop()?;
+
     fs::write(
         root.join("boot.php"),
-        // The pause after writing `booted` keeps each spare booting when its request arrives.
+        // The pause after writing `booted` keeps the second child booting when its request arrives.
         "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid()); usleep(300000); touch(__DIR__.'/boot-ended');",
     )?;
-    let mut warm = spawn(project, "spares", &address)?;
+    let mut warm = spawn(project, "ready-child", &address)?;
     let end = Instant::now() + Duration::from_secs(10);
     while !root.join("prespawned").exists() {
         assert!(Instant::now() < end, "the status shows no prespawned child");
@@ -405,11 +422,17 @@ final class Task
         };
         let entered = root.join("entered");
         assert!(!entered.exists());
-        assert_eq!(get(&address, "/spare", &mut warm.0)?, pid);
+        assert_eq!(get(&address, "/ready-child", &mut warm.0)?, pid);
         assert_eq!(fs::read_to_string(&entered)?, pid);
         fs::remove_file(entered)?;
         previous = pid;
     }
+    let app = root.canonicalize()?.display().to_string();
+    assert_eq!(
+        get(&address, "/directories", &mut warm.0)?,
+        format!("{app} {app}"),
+        "where a ready child and one started by the request start"
+    );
     warm.stop()?;
     fs::remove_file(root.join("prespawned"))?;
 
@@ -417,31 +440,58 @@ final class Task
         root.join("boot.php"),
         "<?php file_put_contents(__DIR__.'/failed-pid', getmypid()); file_put_contents(__DIR__.'/failures', 'x', FILE_APPEND); exit(255);",
     )?;
-    let mut broken = spawn(project, "spares", &address)?;
+    let log = root.join("stderr");
+    let mut broken = Server(
+        command(project, "ready-child", &address)
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?,
+    );
     assert_eq!(get(&address, "/healthz", &mut broken.0)?, "ok from rust");
-    let end = Instant::now() + Duration::from_secs(6);
+    let end = Instant::now() + Duration::from_secs(10);
     while fs::read_to_string(root.join("failures"))
         .unwrap_or_default()
         .len()
-        < 3
+        < 4
     {
-        assert!(Instant::now() < end, "no bootstrap failures");
+        assert!(Instant::now() < end, "a failed child was not tried again");
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_exited(fs::read_to_string(root.join("failed-pid"))?.parse()?);
     assert_eq!(
-        get(&address, "/refused", &mut broken.0)?,
-        "child_boot_failed"
+        get(&address, "/child", &mut broken.0)?,
+        ":255",
+        "the request's own child runs the bootstrap file"
     );
-    assert_eq!(fs::read_to_string(root.join("failures"))?, "xxx");
-    broken.stop()?;
     assert!(!root.join("prespawned").exists(), "no child booted");
+
+    fs::remove_file(&booted)?;
+    fs::write(
+        root.join("repaired.php"),
+        "<?php const CHILD_LABEL = 'Child Process'; file_put_contents(__DIR__.'/started-in', getcwd()); file_put_contents(__DIR__.'/pid', getmypid()); rename(__DIR__.'/pid', __DIR__.'/booted');",
+    )?;
+    let repaired = get(&address, "/repair", &mut broken.0)?;
+    assert_eq!(
+        fs::read_to_string(root.join("started-in"))?,
+        app,
+        "where a child starts while a request is in another directory"
+    );
+    assert_eq!(get(&address, "/ready-child", &mut broken.0)?, repaired);
+    broken.stop()?;
+    let stderr = fs::read_to_string(&log)?;
+    let logged = stderr
+        .lines()
+        .filter(|line| line.contains("ready PHP child"))
+        .collect::<Vec<_>>();
+    assert_eq!(logged.len(), 2, "one failure and one recovery: {stderr}");
+    assert!(logged[0].contains("exited with status 255"), "{stderr}");
+    assert!(logged[1].contains("started after"), "{stderr}");
 
     fs::write(
         root.join("boot.php"),
         "<?php file_put_contents(__DIR__.'/waiting', getmypid()); sleep(30);",
     )?;
-    let mut waiting = spawn(project, "spares", &address)?;
+    let mut waiting = spawn(project, "ready-child", &address)?;
     assert_eq!(get(&address, "/healthz", &mut waiting.0)?, "ok from rust");
     let end = Instant::now() + Duration::from_secs(5);
     let starting = loop {
@@ -453,6 +503,23 @@ final class Task
         assert!(Instant::now() < end, "no child started");
         std::thread::sleep(Duration::from_millis(10));
     };
+    let worker = get(&address, "/pid", &mut waiting.0)?;
+    let start = Instant::now();
+    // PHP counts CPU time on some systems, and the request then goes on.
+    let _ = http_get(address.parse()?, "/one-second");
+    assert!(
+        start.elapsed() < Duration::from_millis(2500),
+        "a request with 1 s took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(get(&address, "/pid", &mut waiting.0)?, worker);
+    let start = Instant::now();
+    assert_eq!(get(&address, "/timeout", &mut waiting.0)?, "timed out");
+    assert!(
+        start.elapsed() < Duration::from_millis(1300),
+        "a task with 300 ms took {:?}",
+        start.elapsed()
+    );
     waiting.stop()?;
     assert_exited(starting);
 
@@ -527,8 +594,8 @@ fn extensions_for(kind: &str) -> Result<RegisteredExtensions, ExtensionError> {
         "parent-build-error" => set.add(Broken).build(),
         "worker-build-error" if worker => set.add(Broken).build(),
         #[cfg(feature = "native")]
-        "floor" | "spares" | "pool" | "unwired" | "children-mismatch" | "child-limit"
-        | "child-program" => set
+        "floor" | "ready-child" | "pool" | "childless" | "request-timeout"
+        | "children-mismatch" | "child-limit" | "child-program" => set
             .add(ripht::advanced::extension::RuntimeFloorExtension)
             .add(worker_extensions::Jobs)
             .add(worker_extensions::Echo)
@@ -560,7 +627,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     let root = std::env::var_os("RIPHT_TEST_APP_ROOT").expect("test app root");
     let app = App::discover(root)?.extensions(move || extensions_for(&owned_kind));
     #[cfg(feature = "native")]
-    let app = if matches!(kind, "floor" | "spares" | "pool" | "collision") {
+    let app = if matches!(kind, "floor" | "ready-child" | "pool" | "collision") {
         let php = ripht::PhpNamespace::new("Acme\\Text")?;
         let slugify = php.function("slugify", ["text"], |text: &str| {
             text.split_whitespace()
@@ -585,7 +652,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "native")]
     let app = if matches!(
         kind,
-        "floor" | "spares" | "pool" | "without-floor" | "child-limit" | "child-program"
+        "floor" | "ready-child" | "pool" | "without-floor" | "child-limit" | "child-program"
     ) || kind == "children-mismatch" && !in_worker()
     {
         let worker = in_worker();
@@ -604,7 +671,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             .bootstrap(root.join("boot.php"));
         app.children(
             boot.max_active(max_active)
-                .prespawn(usize::from(kind == "spares")),
+                .prespawn(usize::from(kind == "ready-child")),
         )
     } else {
         app
@@ -630,7 +697,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             let response = pool
                 .service()
                 .oneshot(
-                    Request::get("/fork")
+                    Request::get("/child")
                         .header("host", "localhost")
                         .extension(axum::extract::ConnectInfo(ripht::tower::Connection::new(
                             "127.0.0.1:1234".parse()?,
@@ -656,12 +723,11 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
                 Err(error) => println!("occupied refused: {}", report(error)),
             }
         }
-        let server = app
-            .serve(address)
-            .workers(1)
-            .start()
-            .await
-            .map_err(report)?;
+        let mut serving = app.serve(address).workers(1);
+        if kind == "request-timeout" {
+            serving = serving.request_timeout(Duration::from_millis(400));
+        }
+        let server = serving.start().await.map_err(report)?;
         if kind == "retry" {
             let local = server.local_address();
             let served = tokio::task::spawn_blocking(move || http_get(local, "/healthz")).await??;
@@ -782,6 +848,24 @@ if ($path === '/duplex') {
     exit;
 }
 
+if ($path === '/poll') {
+    ripht_fd_open();
+    $start = hrtime(true);
+    ripht_fd_poll(isset($_GET['ms']) ? (int) $_GET['ms'] * 1_000_000 : null);
+    echo intdiv(hrtime(true) - $start, 1_000_000);
+    exit;
+}
+
+if ($path === '/pid') {
+    exit((string) getmypid());
+}
+
+if ($path === '/one-second') {
+    set_time_limit(1);
+    ripht_process_run();
+    exit;
+}
+
 if ($path === '/leak') {
     ripht_fd_open();
     echo getmypid(), ' ', ripht_duplex_open('echo')['handle'];
@@ -835,17 +919,38 @@ if ($path === '/refused') {
     echo ripht_process_run()['reason'];
     exit;
 }
-if ($path === '/spare' || $path === '/fork') {
+if ($path === '/ready-child' || $path === '/child') {
     putenv('RIPHT_REQUEST_LOCAL=request');
 }
-if ($path === '/spare') {
+if ($path === '/ready-child') {
     $run = ripht_process_run();
     ripht_fd_write($run['handle'], 'p');
     echo read_reply($run['handle']);
     ripht_process_reap($run['pid']);
     exit;
 }
-if ($path === '/fork') {
+if ($path === '/directories') {
+    chdir(sys_get_temp_dir());
+    $directories = [];
+    foreach ([ripht_process_run(), ripht_process_run()] as $run) {
+        ripht_fd_write($run['handle'], 'd');
+        $directories[] = read_reply($run['handle']);
+        ripht_process_reap($run['pid']);
+    }
+    echo implode(' ', $directories);
+    exit;
+}
+if ($path === '/repair') {
+    $root = dirname(__DIR__);
+    chdir(sys_get_temp_dir());
+    rename("$root/repaired.php", "$root/boot.php");
+    for ($tries = 0; $tries < 1000 && !is_file("$root/booted"); $tries++) {
+        usleep(10_000);
+    }
+    echo file_get_contents("$root/booted");
+    exit;
+}
+if ($path === '/child') {
     $run = ripht_process_run();
     if (!$run['ok']) {
         echo json_encode($run);

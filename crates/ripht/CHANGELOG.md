@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Re-exported `ripht::advanced::extension::HostCallNameError` and
+  `ripht::env_vars::DotenvProblem`.
+- Re-exported `ripht::app::PsrRoot` (replacing `Psr0Root` and `Psr4Root`).
+
 ### Changed
 
 - Ripht facade, extension, child-boot, server, command, and PHP-surface renames:
@@ -200,6 +206,27 @@
     `AfterRequestPanic`; `WorkerProtocolError::TraceSelectionGeneration` ->
     `TraceSelectionRevision`; PHP receives shutdown phase `"canceling"`;
     `trace_observer_requested` -> `is_trace_observer_requested`.
+- **Breaking:** `AppWebRequest::header` and `AppWebRequest::headers` accept raw
+  byte slices (`impl AsRef<[u8]>`).
+- **Breaking:** Re-exported `ripht-app`, `ripht-php-ast`, `ripht-php-sapi`,
+  `ripht-host`, `ripht-build`, and `ripht-runtime-manifest` signature changes
+  (`Config::address() -> SocketAddr`, `SourceEngineBuilder::build() ->
+  SourceEngine`, `ProjectIndex::query_tokens() -> Result`,
+  `HostCalls::register() -> Result`, `PhpKey::Index(i64)`, `ResponseHeader::new`
+  bytes, `ProcessRegistryError` fields).
+- `App::php_ini` and `[php.ini]` error settings apply to in-process
+  `App::get`/`post`/`request` executions, and in-process web requests run in the
+  script directory and restore the process working directory afterwards.
+- `CommandStartup::sapi_config` sets `implicit_flush = 1` at startup while
+  leaving `output_buffering` to `php.ini` / `-d`.
+
+### Fixed
+
+- Extensions registering an invalid host call name return
+  `ExtensionError::InvalidRegistration`.
+- Raw header bytes, repeated headers, `PHP_AUTH_*`, and all HTTP, host, process,
+  AST, config, build, and terminal fixes from the underlying crates apply
+  through `ripht`.
 
 ### Removed
 
@@ -312,6 +339,12 @@
 - `TerminalInput::restore`. Use `TerminalInput::suspend`.
 - The `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` environment variables. A buffered
   response starts at 64 KiB and grows fourfold.
+- **Breaking:** From `ripht::app`: `Psr0Root` and `Psr4Root` (use `PsrRoot`).
+- **Breaking:** From `ripht::advanced::build`: `LinkPlanArchive`,
+  `LinkPlanPlatformInputs`, `LinkPlanTarget`, `PHP_MIN_VERSION_ID`,
+  `PHP_VERSION_ID_CEILING`, `cargo_plan`, `invalid_prefix_message`,
+  `missing_prefix_message`, `selected_prefix_message`, `staged_link_plan`, and
+  the removed `ValidatedLinkPlan` / `LinkPlanSourceInputs` methods.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

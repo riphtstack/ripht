@@ -8,9 +8,8 @@ namespace TestChild;
 $GLOBALS['ripht_autoload_saw_prepend'] = defined('RIPHT_TEST_PREPENDED');
 
 /**
- * A stand-in for the runtime library's fork-child entry, so the floor's fork is
- * tested without that library. It reads one length-prefixed init frame from the
- * inherited handle and replies with one JSON frame describing what the child saw.
+ * A PHP child entry that reads one length-prefixed init frame from the inherited
+ * handle and replies with one JSON frame describing what the child saw.
  */
 final class Entry
 {
@@ -86,7 +85,7 @@ final class Entry
     }
 
     /**
-     * Forks one more child (not nested again) and returns what it replied, so a test
+     * Starts one more child (not nested again) and returns what it replied, so a test
      * can see the INI a grandchild starts with.
      *
      * @return array<string, mixed>

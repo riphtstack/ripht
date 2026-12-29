@@ -175,7 +175,7 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Embedded`](crate::Error::Embedded) when the files can't
+    /// Returns [`Error::Embedded`](crate::Error::Embedded) when the files cannot
     /// be unpacked, and when `composer.json` or the entrypoint is gone from the
     /// files unpacked earlier or they fail [`EmbeddedApp::verify_on_start`].
     pub fn embedded(app: EmbeddedApp) -> crate::Result<Self> {
@@ -191,8 +191,8 @@ impl App {
 fn parent_cache() -> Option<PathBuf> {
     use crate::extension::floor;
 
-    floor::is_fork_child()
-        .then(|| env::var_os(floor::FORK_EMBEDDED_CACHE))?
+    floor::is_php_child()
+        .then(|| env::var_os(floor::CHILD_EMBEDDED_CACHE_ENV))?
         .map(PathBuf::from)
 }
 

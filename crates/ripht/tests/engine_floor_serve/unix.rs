@@ -30,10 +30,10 @@ use super::support::serve_fixture::{
     PHP_VERSION, request, response_body, stop, write_runtime_bundle,
 };
 
-/// The worker environment key naming the autoload file a fork child requires.
-const FORK_BOOT_ENV: &str = "RIPHT_TEST_FLOOR_FORK_BOOT";
+/// The worker environment key naming the autoload file a PHP child requires.
+const CHILD_BOOT_ENV: &str = "RIPHT_TEST_FLOOR_CHILD_BOOT";
 
-/// The line the fixture's fork child writes to its stdout.
+/// The line the fixture's PHP child writes to its stdout.
 const CHILD_ECHO: &str = "floor-serve-child-echo";
 
 /// How long a pool waits for one worker to announce itself.
@@ -42,7 +42,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(50);
 /// How long `start` may take before the test calls it hung.
 const START_BOUND: Duration = Duration::from_secs(60);
 
-/// How long one HTTP exchange may take, a fork round trip included.
+/// How long one HTTP exchange may take, a PHP child included.
 const REQUEST_BOUND: Duration = Duration::from_secs(20);
 
 /// How long a read of `STDIN` may take in a worker, where it must meet end of
@@ -211,11 +211,11 @@ pub(super) fn main() -> ExitCode {
     }
 }
 
-/// Serves requests with the floor's fork boot, after restoring the default
+/// Serves requests with the floor's child boot, after restoring the default
 /// `SIGPIPE` disposition the Rust runtime replaced before `main`, so the
 /// `SIGPIPE` case proves the worker's own startup ignores it.
 fn run_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
-    if let Some(autoload) = env::var_os(FORK_BOOT_ENV) {
+    if let Some(autoload) = env::var_os(CHILD_BOOT_ENV) {
         process.child_boot(ChildBoot::new(autoload, "TestChild\\Entry::main"))?;
     }
 
@@ -243,8 +243,8 @@ async fn drive() -> Result<bool, Box<dyn Error>> {
             worker_process_run_child_dispatches_before_the_worker_branch(address).await,
         ),
         (
-            "forked_child_echo_leaves_the_transport_intact",
-            forked_child_echo_leaves_the_transport_intact(address).await,
+            "child_echo_leaves_the_transport_intact",
+            child_echo_leaves_the_transport_intact(address).await,
         ),
         (
             "a_fatal_request_cannot_leak_a_handle_id_to_the_next",
@@ -302,12 +302,12 @@ async fn drive() -> Result<bool, Box<dyn Error>> {
 // ---------------------------------------------------------------------------
 
 /// A request's `ripht_process_run` spawns this executable, which inherits the
-/// worker token; `enter` boots it as a fork child before `main` reaches the
+/// worker token; `enter` boots it as a PHP child before `main` reaches the
 /// worker branch, so it answers the init frame instead of waiting for a host.
 async fn worker_process_run_child_dispatches_before_the_worker_branch(
     address: SocketAddr,
 ) -> CaseResult {
-    let round_trip = get_json(address, "/?case=fork").await?;
+    let round_trip = get_json(address, "/?case=child").await?;
 
     ensure(round_trip["run"]["ok"] == true, || {
         format!("ripht_process_run refused: {round_trip}")
@@ -323,12 +323,12 @@ async fn worker_process_run_child_dispatches_before_the_worker_branch(
 /// The child's stdout is the worker's application stdout. The worker's response
 /// transport is close-on-exec, so the child inherits no pipe above fd 2, its echo
 /// never enters the frame stream, and the next request is served normally.
-async fn forked_child_echo_leaves_the_transport_intact(address: SocketAddr) -> CaseResult {
-    let (status, body) = get(address, "/?case=fork").await?;
+async fn child_echo_leaves_the_transport_intact(address: SocketAddr) -> CaseResult {
+    let (status, body) = get(address, "/?case=child").await?;
     let text = String::from_utf8_lossy(&body);
 
     ensure(status == 200, || {
-        format!("fork request answered {status}: {text}")
+        format!("child request answered {status}: {text}")
     })?;
     ensure(!text.contains(CHILD_ECHO), || {
         format!("the child's echo reached the response body: {text}")
@@ -531,11 +531,11 @@ impl Fixture {
     async fn start(&self) -> Result<RunningServer, Box<dyn Error>> {
         let bundle = PhpBuild::open(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
-        let autoload = fork_boot_autoload();
+        let autoload = child_boot_autoload();
         let autoload = autoload
             .to_str()
-            .ok_or("the fork boot fixture path is not UTF-8")?;
-        let env_vars = EnvVars::builder().values("test", [(FORK_BOOT_ENV, autoload)]);
+            .ok_or("the child boot fixture path is not UTF-8")?;
+        let env_vars = EnvVars::builder().values("test", [(CHILD_BOOT_ENV, autoload)]);
 
         let application = ripht::advanced::app::plan(
             App::discover(&self.application_root)?,
@@ -555,7 +555,7 @@ impl Fixture {
     }
 }
 
-fn fork_boot_autoload() -> PathBuf {
+fn child_boot_autoload() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/floor_serve/autoload.php")
 }
 
@@ -593,7 +593,7 @@ function floorReadExact(int $handle, int $length): ?string
 /**
  * @return array<string, mixed>
  */
-function floorForkRoundTrip(): array
+function floorChildRoundTrip(): array
 {
     $run = ripht_process_run();
 
@@ -629,8 +629,8 @@ function floorForkRoundTrip(): array
 }
 
 switch ($_GET['case'] ?? '') {
-    case 'fork':
-        echo json_encode(floorForkRoundTrip());
+    case 'child':
+        echo json_encode(floorChildRoundTrip());
         break;
     case 'ping':
         echo 'pong';

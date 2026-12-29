@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- `BuildStoreListing::unrecognized` reports entries inside a build store that
+  Ripht did not create.
+- `CleanLeftoverOutcome::NotRemoved { reason }` (code `"not_removed"`,
+  `CleanLeftoverOutcome::reason()`) reports PHP links `clean` could not remove
+  while continuing cleanup.
+- `BuildPublicationStoreError::UnsupportedPlatform` (code
+  `"store_unsupported"`).
+- `CraftImportError::UnsupportedExtension { name }`.
+- `static_php_cli::LicenseError::FileTooLarge { path, limit }`.
+- `static_php_cli::SourceError::{Git, Commit, Digest}` structured variants.
+
 ### Changed
 
 - `RESOLVED_BUILD_LOCK_SCHEMA_VERSION` -> `RUNTIME_BUILD_LOCK_SCHEMA_VERSION`.
@@ -56,6 +69,37 @@
 - User-facing `"StaticPHP"` / `"Static PHP CLI"` / `"SPC"` strings ->
   `"static-php-cli"`; `"runtime generation"` / `"generation selector"` /
   `"runtime store"` -> `"PHP build"` / `"build selector"` / `"build store"`.
+- **Breaking:** `CleanLeftoverOutcome` is no longer `Copy` and
+  `CleanLeftoverOutcome::code(&self)` borrows `self`.
+- **Breaking:** `static_php_cli::SourceError::next_command` takes
+  `(repository, build_arguments)`.
+- **Breaking:** `ExtensionNameError` (`Prefixed`, `InvalidCharacter`) carries
+  the offending `name`.
+- Concurrent installs of the same build serialize and reuse the winning install;
+  lookups take no store lock and never wait for an install.
+- License ingestion accepts multiple license notice files per library.
+- Staging and store installs sync each file once and hash the macOS SDK once.
+
+### Fixed
+
+- Unrecognized files such as `.DS_Store` no longer fail store listing,
+  activation, or cleanup.
+- An interrupted transaction that wrote no intent record is discarded instead of
+  blocking later commands.
+- Reinstalling a build whose directory became writable validates and restores
+  read-only permissions.
+- `BuildStore::clean` removes a build's `php/` link alongside the build, and
+  fails upfront if `php/` is unusable.
+- Looking up a build succeeds concurrently while another process activates it.
+- A damaged build already in the store reports `store_failed` naming its
+  directory instead of blaming the incoming build.
+- Directory timestamp resets during staging (such as from backup tools) no
+  longer trigger `UnsafePath`.
+- Unreadable `static-php-cli` checkouts surface Git's error message.
+- Unsupported extensions are rejected by name and `ext-zend-opcache` is
+  accepted.
+- On Windows, unreadable files fail immediately without retrying and failed
+  metadata writes clean up partial files.
 
 ### Removed
 
@@ -107,6 +151,17 @@
     UnexpectedReplayArtifact, UnsupportedBuildTarget, WorkingDirectory}`.
 - Error codes: `provider_output_invalid` from `RuntimeAssemblyError`, and
   `selector_invalid` from `BuildStoreError`.
+- **Breaking:** `ApplicationCache::remove_orphaned_stages`,
+  `ApplicationManifest::php_extensions`, `BuildStore::show`,
+  `BuildState::is_ready`, `BuildSelector::MINIMUM_LENGTH`,
+  `BuildSelector::as_str`, `RuntimeRecipeBuilder::source_override`,
+  `static_php_cli::Prefix::{php_sha256, directives_sha256, loaded_extensions}`,
+  `static_php_cli::PlatformExecution::{timeout, shutdown_grace,
+  output_limit_bytes}`, `static_php_cli::PrefixIdentity::{schema_version,
+  recipe_sha256, build_lock_sha256, tree_sha256, php_sha256, link_plan_sha256,
+  directives_sha256, patched_files_sha256}`, and
+  `static_php_cli::LicenseError::{MultipleNoticesUnsupported, SummaryTooLarge,
+  NoticeTooLarge}`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

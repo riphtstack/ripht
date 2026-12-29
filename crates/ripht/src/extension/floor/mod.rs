@@ -1,5 +1,5 @@
 //! Low-level native PHP runtime floor (`ripht_*` functions) for non-blocking
-//! I/O, worker-local offload jobs, duplex byte channels, forked PHP children,
+//! I/O, worker-local offload jobs, duplex byte channels, PHP children,
 //! HMAC message fingerprinting, process memory inspection, and Unix signals.
 //!
 //! [`RuntimeFloorExtension`] registers all 27 `ripht_*` functions through the
@@ -16,10 +16,10 @@
 //! endpoint   DuplexSocket and its std/Tokio stream conversions
 //! memory     process RSS and peak RSS from the OS (plus optional Rust allocator stats)
 //! offload    worker-local thread pool for registered offload jobs
-//! fork       ripht_process_run child spawn, preamble transfer, and child boot
-//! children   spawned child tracking table: kill, reap, timeouts, and hard exit
+//! children   ripht_process_run child spawn, preamble transfer, and child boot, the
+//!            running children (kill, reap, timeouts, hard exit) and the ready ones
 //! signals    Unix SIGINT/SIGTERM watcher, forced exit, and "signals" duplex endpoint
-//! process    EngineProcess: process-wide startup, fork dispatch, and shutdown handle
+//! process    EngineProcess: process-wide startup, child dispatch, and shutdown handle
 //! sys        OS-specific socket, standard-stream, and thread-mask wrappers
 //! ```
 //!
@@ -32,13 +32,14 @@
 //! Child spawning, killing, and reaping work on macOS, Linux, and Windows.
 
 mod children;
+#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
+pub(crate) use children::CHILD_EMBEDDED_CACHE_ENV;
+#[cfg(feature = "serve")]
+pub(crate) use children::CHILD_ENV;
+#[cfg(feature = "serve")]
+pub(crate) use children::is_php_child;
 mod duplex;
 mod endpoint;
-mod fork;
-#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
-pub(crate) use fork::FORK_EMBEDDED_CACHE;
-#[cfg(feature = "serve")]
-pub(crate) use fork::is_fork_child;
 mod mac;
 mod memory;
 mod natives;
@@ -71,16 +72,16 @@ use duplex::DuplexEndpoints;
 use offload::OffloadPool;
 use reactor::Reactor;
 
-/// Whether `config`'s INI entries and identity strings fit what a fork child
+/// Whether `config`'s INI entries and identity strings fit what a PHP child
 /// is handed.
 #[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn fork_ini_fits(config: &ripht_php_sapi::SapiConfig) -> bool {
-    fork::InheritedIni::of(config).fits()
+pub(crate) fn child_ini_fits(config: &ripht_php_sapi::SapiConfig) -> bool {
+    children::InheritedIni::of(config).fits()
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ProcessFacts {
-    fork: fork::ForkState,
+    children: children::ChildProcessState,
     fingerprints: mac::FingerprintState,
     clock: protocol::ProtocolClock,
     #[cfg(unix)]
@@ -155,12 +156,12 @@ impl Floor {
 
     /// Ends the request-scoped floor state: wakes any thread parked in the
     /// reactor's poll, closes every reactor handle, and restores the standard
-    /// descriptors' original flags. Idempotent. Runs at shutdown, before a fork
-    /// child exits, and after every request a serve worker runs.
+    /// descriptors' original flags. Idempotent. Runs at shutdown and before a PHP
+    /// child exits.
     pub(crate) fn reset(&self) {
         #[cfg(feature = "serve")]
-        fork::shutdown(&self.facts.fork);
-        children::end_request();
+        children::shutdown(&self.facts.children);
+        children::running::end_request();
         self.reactor.reset();
     }
 
@@ -180,21 +181,22 @@ impl Floor {
         &self,
     ) -> impl FnOnce(ripht_php_worker::WorkerReporter) + Send + Sync + 'static {
         let facts = self.facts();
-        move |reporter| fork::ready(&facts, reporter)
+        move |reporter| children::prespawn(&facts, reporter)
     }
 
-    /// The serve worker's after-request hook: [`reset`](Self::reset), so no
-    /// handle a request opened — including one a PHP fatal abandoned — can be named
-    /// by the next.
+    /// The serve worker's after-request hook. It ends the request's PHP children and
+    /// closes the handles the request opened, those a PHP fatal error abandoned
+    /// included, so the next request cannot name them. Then it starts new ready
+    /// children for the ones the request used.
     #[cfg(feature = "serve")]
     pub(crate) fn request_reset(&self) -> impl Fn() + Send + Sync + 'static {
         let reactor = self.reactor();
         let facts = self.facts();
 
         move || {
-            children::end_request();
-            reactor.reset();
-            fork::refill(&facts);
+            children::running::end_request();
+            reactor.end_request();
+            children::refill(&facts);
         }
     }
 
@@ -209,7 +211,7 @@ impl Floor {
 /// functions in PHP workers.
 ///
 /// Required in your [`ExtensionSet`](crate::extension::ExtensionSet) whenever
-/// you use [`Capability::Offload`], [`Capability::Duplex`], forked PHP children
+/// you use [`Capability::Offload`], [`Capability::Duplex`], PHP children
 /// (`App::children`), or PHP libraries built on Ripht's non-blocking I/O
 /// primitives. Named `ripht-runtime-floor` (version `1.1.0`), declaring
 /// [`Capability::PhpNative`].
@@ -257,13 +259,13 @@ impl Extension for RuntimeFloorExtension {
 /// Unix, `TerminateProcess` through its handle on Windows. A pid already reaped
 /// here is answered without a signal; any other pid is refused `unknown_process`.
 pub(crate) fn process_kill(pid: i64) -> Result<(), String> {
-    children::kill(pid).map(drop)
+    children::running::kill(pid).map(drop)
 }
 
 /// Waits for the spawned child `pid` and reaps it behind `ripht_process_reap`,
 /// returning its exit status or signal, or neither when it was reaped before.
-pub(crate) fn process_reap(pid: i64) -> Result<children::Exit, String> {
-    children::reap(pid)
+pub(crate) fn process_reap(pid: i64) -> Result<children::running::Exit, String> {
+    children::running::reap(pid)
 }
 
 /// Waits up to `bound` for the stdout relay to deliver every byte PHP's stdout
@@ -287,25 +289,8 @@ pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::reactor::Reactor;
-    use super::{Floor, ProcessFacts, RuntimeFloorExtension, fork, test_globals};
+    use super::{Floor, RuntimeFloorExtension, test_globals};
     use crate::extension::{Extension, ExtensionSet};
-
-    #[test]
-    fn process_run_refuses_until_the_entry_is_wired() {
-        let facts = ProcessFacts::default();
-
-        assert_eq!(
-            fork::spawn_child(
-                &facts.fork,
-                &facts.fingerprints,
-                &Reactor::new(),
-                None,
-                None
-            ),
-            Err("child_entry_unwired".to_string())
-        );
-    }
 
     #[test]
     fn the_floor_registers_as_a_php_native_extension_and_hands_over_its_parts() {

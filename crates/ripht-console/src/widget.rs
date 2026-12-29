@@ -33,7 +33,7 @@ const SPINNER_UNICODE: [&str; 10] = [
     "\u{2807}", "\u{280f}",
 ];
 
-/// The ASCII spinner cycle for a terminal that can't draw braille — the classic four-step baton.
+/// The ASCII spinner cycle for a terminal that cannot draw braille — the classic four-step baton.
 const SPINNER_ASCII: [&str; 4] = ["-", "\\", "|", "/"];
 
 /// A spinner: the accent-styled current frame glyph, then the message.
@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(ascii, "  \\  x\n");
     }
 
-    /// An ASCII terminal can't draw braille, so the spinner falls back to the baton — no Unicode
+    /// An ASCII terminal cannot draw braille, so the spinner falls back to the baton — no Unicode
     /// frame ever reaches it.
     #[test]
     fn an_ascii_terminal_gets_the_baton_not_braille() {

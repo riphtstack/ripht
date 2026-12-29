@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! main
-//! -> EngineProcess::enter(registered)    call first; forked PHP children boot and exit here
+//! -> EngineProcess::enter(registered)    call first; PHP children boot and exit here
 //! -> child_boot / fingerprint_secret     optional host policy (set once each)
 //! -> start(config)                       register natives, start PHP, ignore SIGPIPE on Unix
 //! -> observe_signals*()                  optional Unix SIGINT/SIGTERM delivery to PHP
@@ -29,7 +29,7 @@ use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
 #[cfg(unix)]
 use super::SignalSubscribers;
-use super::fork;
+use super::children;
 use super::mac::{FingerprintSecret, SecretError};
 #[cfg(unix)]
 use super::signals::{self, ObserveError, SignalShutdownWatch, SignalWatch};
@@ -67,7 +67,7 @@ pub struct SignalShutdown {
 static ENTERED: AtomicBool = AtomicBool::new(false);
 
 /// Owns process-wide runtime floor state (handle reactor, offload pool, duplex
-/// endpoints, fork boot config, and HMAC secret) for a binary running PHP.
+/// endpoints, child boot config, and HMAC secret) for a binary running PHP.
 ///
 /// Call [`EngineProcess::enter`] at the very start of `main`, before spawning
 /// any threads: child processes launched by `ripht_process_run` re-execute this
@@ -90,28 +90,22 @@ impl EngineProcess {
     /// Call this at the top of `main` before spawning any threads. If this
     /// process was spawned as a PHP child by `ripht_process_run`, `enter` runs
     /// the child script and exits the process without returning. The child
-    /// removes its fork markers from the process environment here, and with
+    /// removes its `RIPHT_CHILD_*` variables from the process environment here, and with
     /// another thread already running it refuses to boot and exits. Otherwise it
-    /// installs the duplex endpoints and offload jobs from `registered` and
-    /// enables `ripht_process_run`.
+    /// installs the duplex endpoints and offload jobs from `registered`.
     ///
     /// # Errors
     ///
     /// Returns [`EngineProcessError::AlreadyEntered`] if called a second time
     /// in the same process.
     pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
-        Self::enter_with(registered, true)
+        if children::is_php_child() {
+            Self::enter_child(registered, SapiConfig::new(), Vec::new(), Vec::new());
+        }
+
+        Self::enter_parent(registered)
     }
 
-    /// Only an app with an explicit child program wires the linked worker entry.
-    #[cfg(feature = "serve")]
-    pub(crate) fn enter_linked_worker(
-        registered: RegisteredExtensions,
-    ) -> Result<Self, EngineProcessError> {
-        Self::enter_with(registered, false)
-    }
-
-    #[cfg(feature = "serve")]
     pub(crate) fn enter_child(
         mut registered: RegisteredExtensions,
         config: SapiConfig,
@@ -119,12 +113,12 @@ impl EngineProcess {
         classes: Vec<ripht_php_sapi::native::OwnedClass>,
     ) -> ! {
         let floor = registered.take_floor();
-        fork::run_child(registered, floor, config, functions, classes)
+        children::run_child(registered, floor, config, functions, classes)
     }
 
-    fn enter_with(
+    /// [`enter`](Self::enter) for a process that is not a PHP child.
+    pub(crate) fn enter_parent(
         mut registered: RegisteredExtensions,
-        wire_fork: bool,
     ) -> Result<Self, EngineProcessError> {
         let floor = registered.take_floor();
         let facts = floor
@@ -136,20 +130,12 @@ impl EngineProcess {
             .take_signal_subscribers()
             .unwrap_or_else(|| Arc::new(SignalSubscribers::default()));
 
-        if wire_fork && fork::is_fork_child() {
-            fork::run_child(registered, floor, SapiConfig::new(), Vec::new(), Vec::new());
-        }
-
         if ENTERED.swap(true, Ordering::AcqRel) {
             return Err(EngineProcessError::AlreadyEntered);
         }
 
         if let Some(floor) = &floor {
             floor.install(&registered);
-        }
-
-        if wire_fork {
-            fork::wire_entry(&facts.fork);
         }
 
         Ok(Self {
@@ -177,15 +163,15 @@ impl EngineProcess {
     pub fn child_boot(&self, boot: ChildBoot) -> Result<(), EngineProcessError> {
         let boot = boot.resolve(Path::new("."), false)?;
 
-        if fork::recorded_compile_transforms(&self.facts.fork) {
+        if children::recorded_compile_transforms(&self.facts.children) {
             return Err(EngineProcessError::ChildCompileTransforms);
         }
 
-        if !fork::recorded_ini_fits(&self.facts.fork) {
+        if !children::recorded_ini_fits(&self.facts.children) {
             return Err(EngineProcessError::ChildIniTooLarge);
         }
 
-        if !fork::set_boot(&self.facts.fork, boot) {
+        if !children::set_boot(&self.facts.children, boot) {
             return Err(EngineProcessError::ChildBootAlreadySet);
         }
 
@@ -196,7 +182,7 @@ impl EngineProcess {
     /// `ripht_fingerprint_verify`.
     ///
     /// Until a secret is installed, both PHP functions fail closed with
-    /// `secret_unavailable`. Forked children receive the key over their private
+    /// `secret_unavailable`. PHP children receive the key over their private
     /// socket preamble rather than through environment variables.
     ///
     /// # Errors
@@ -225,7 +211,9 @@ impl EngineProcess {
     /// `config` has compile transforms, or [`EngineProcessError::Engine`] if
     /// PHP configuration or startup fails.
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
-        if fork::boot_is_set(&self.facts.fork) && config.compile_transform_identity().is_some() {
+        if children::boot_is_set(&self.facts.children)
+            && config.compile_transform_identity().is_some()
+        {
             return Err(EngineProcessError::ChildCompileTransforms);
         }
 
@@ -243,13 +231,15 @@ impl EngineProcess {
     ) -> Result<(), EngineProcessError> {
         let inherited = config.clone();
 
-        if fork::boot_is_set(&self.facts.fork) && !fork::InheritedIni::of(&inherited).fits() {
+        if children::boot_is_set(&self.facts.children)
+            && !children::InheritedIni::of(&inherited).fits()
+        {
             return Err(EngineProcessError::ChildIniTooLarge);
         }
 
         configure_engine_with(config, &self.registered, owned, classes)
             .map_err(EngineProcessError::Engine)?;
-        fork::set_ini(&self.facts.fork, &inherited);
+        children::set_start(&self.facts.children, &inherited);
         Engine::start().map_err(EngineProcessError::Engine)?;
         #[cfg(unix)]
         ignore_sigpipe();
@@ -471,13 +461,16 @@ impl Drop for EngineProcess {
     }
 }
 
-/// Boot configuration for single-use PHP child processes spawned via
-/// `ripht_process_run`.
+/// The most children [`ChildBoot::max_active`] and [`ChildBoot::prespawn`] accept.
+const MAX_CHILDREN: usize = 256;
+
+/// How PHP children started by `ripht_process_run` boot, and how many run at once.
 ///
-/// Specifies the Composer autoloader path, an optional PHP bootstrap file, an
-/// optional static PHP entry method (`Namespace\Class::method`; defaults to
-/// optional pre-warmed spare children (`prespawn`).
-/// optional pre-warmed spare children (`prespawn`).
+/// Every child loads the Composer autoload file, then an optional PHP bootstrap
+/// file, and calls one public static PHP method. It serves one task and ends.
+///
+/// Children still running when their request or script ends are ended with it.
+/// A child that starts children passes this configuration on, its limit included.
 ///
 /// Paths are resolved against the application root (or current working
 /// directory for standalone [`EngineProcess::child_boot`]); combined path length
@@ -487,7 +480,8 @@ pub struct ChildBoot {
     pub(super) autoload: PathBuf,
     pub(super) bootstrap: Option<PathBuf>,
     pub(super) entry: String,
-    pub(super) max_active: usize,
+    /// `None` sets no limit.
+    pub(super) max_active: Option<usize>,
     pub(super) prespawn: usize,
     /// The directory the parent unpacked its embedded application under.
     pub(crate) embedded_cache: Option<PathBuf>,
@@ -496,24 +490,24 @@ pub struct ChildBoot {
 impl ChildBoot {
     /// Creates a child boot configuration starting from the Composer autoload
     /// file at `autoload` and invoking the public static PHP method `entry`
-    /// (`Namespace\Class::method`) for each child task (default `max_active = 8`,
-    /// `prespawn = 0`).
+    /// (`Class::method` or `Namespace\Class::method`, with or without a leading
+    /// `\`) for each child task (default `max_active = 8`, `prespawn = 0`).
     pub fn new(autoload: impl Into<PathBuf>, entry: impl Into<String>) -> Self {
         Self {
             autoload: autoload.into(),
             bootstrap: None,
             entry: entry.into(),
-            max_active: 8,
+            max_active: Some(8),
             prespawn: 0,
             embedded_cache: None,
         }
     }
 
-    /// Returns whether `entry` matches the `Class::method` or
-    /// `Namespace\Class::method` form expected by [`ChildBoot::new`].
+    /// Returns whether [`ChildBoot::new`] can take `entry`: a class and a method
+    /// that PHP can declare. `self`, `static` and `parent` name no class here.
     #[must_use]
     pub fn is_valid_entry(entry: &str) -> bool {
-        fork::valid_entry(entry)
+        children::checked_entry(entry).is_ok()
     }
 
     /// Requires a PHP bootstrap script after loading the autoloader and before
@@ -525,18 +519,35 @@ impl ChildBoot {
     }
 
     /// Keeps `count` pre-booted single-use child processes warm in each linked
-    /// worker (default: `0`). Cannot exceed `max_active`.
+    /// worker (default: `0`). Cannot exceed `max_active`, or 256 without a limit.
+    ///
+    /// When one fails to start, the worker writes the reason to its stderr and
+    /// tries again after a pause that grows from 100 milliseconds to 10 seconds.
+    /// Until one is ready, `ripht_process_run` starts a new child.
     #[must_use]
     pub fn prespawn(mut self, count: usize) -> Self {
         self.prespawn = count;
         self
     }
 
-    /// Sets the maximum number of concurrent child tasks per worker (1–256,
-    /// default: `8`).
+    /// Sets how many children one process may run at once (1–256, default: `8`).
+    ///
+    /// Past the limit `ripht_process_run` answers `child_capacity`. A child that
+    /// ended no longer counts, even before PHP calls `ripht_process_reap`. It may
+    /// still run for a moment after its reply ended, so PHP that starts the next child
+    /// at the limit calls `ripht_process_reap` first.
     #[must_use]
     pub fn max_active(mut self, limit: usize) -> Self {
-        self.max_active = limit;
+        self.max_active = Some(limit);
+        self
+    }
+
+    /// Lets one process run any number of children at once, for a command whose
+    /// user chose the script. A server keeps a limit, because any visitor can
+    /// make it start a child.
+    #[must_use]
+    pub fn unlimited(mut self) -> Self {
+        self.max_active = None;
         self
     }
 
@@ -555,18 +566,28 @@ impl ChildBoot {
             }
             length += file.as_os_str().len();
         }
-        if length > fork::MAX_AUTOLOAD_LENGTH {
+        if length > children::MAX_AUTOLOAD_LENGTH {
             return Err(invalid("combined paths longer than 4096 bytes"));
         }
-        if self.max_active == 0 || self.max_active > 256 {
+        if self
+            .max_active
+            .is_some_and(|limit| !(1..=MAX_CHILDREN).contains(&limit))
+        {
             return Err(invalid("max_active must be between 1 and 256"));
         }
-        if self.prespawn > self.max_active {
-            return Err(invalid("prespawn cannot exceed max_active"));
+        let most = self.max_active.unwrap_or(MAX_CHILDREN);
+        if self.prespawn > most {
+            return Err(invalid(&format!("prespawn must be at most {most}")));
         }
-        if !fork::valid_entry(&self.entry) {
-            return Err(invalid("expected Class::method"));
-        }
+        self.entry = match children::checked_entry(&self.entry) {
+            Ok(entry) => entry.to_owned(),
+            Err(problem) => {
+                return Err(invalid(&format!(
+                    "entry `{}` cannot run: {problem}. Pass a public static method as Class::method or Namespace\\Class::method",
+                    self.entry
+                )));
+            }
+        };
         Ok(self)
     }
 
@@ -586,7 +607,7 @@ impl ChildBoot {
         }
         hash.update([0]);
         hash.update(self.entry.as_bytes());
-        hash.update(self.max_active.to_be_bytes());
+        hash.update(self.max_active.unwrap_or(0).to_be_bytes());
         hash.update(self.prespawn.to_be_bytes());
         format!("children:{:x}", hash.finalize())
     }
@@ -742,9 +763,58 @@ mod windows_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
-    use super::{EngineProcess, EngineProcessError, checked_cleanup_bound, checked_stop_bound};
+    use super::{
+        ChildBoot, EngineProcess, EngineProcessError, checked_cleanup_bound, checked_stop_bound,
+    };
+
+    fn resolved_entry(entry: &str) -> Result<String, String> {
+        ChildBoot::new("vendor/autoload.php", entry)
+            .resolve(Path::new("/app"), false)
+            .map(|boot| boot.entry)
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_child_entry_is_a_class_and_a_method() {
+        for entry in ["Task::run", r"App\Task::run", r"App\Tâche::list"] {
+            assert!(ChildBoot::is_valid_entry(entry), "{entry}");
+            assert_eq!(resolved_entry(entry).as_deref(), Ok(entry));
+        }
+        assert!(ChildBoot::is_valid_entry(r"\App\Task::run"));
+        assert_eq!(
+            resolved_entry(r"\App\Task::run").as_deref(),
+            Ok(r"App\Task::run")
+        );
+    }
+
+    #[test]
+    fn a_child_entry_php_cannot_call_is_refused_by_name() {
+        for entry in [
+            "",
+            "run",
+            "Task",
+            "Task::",
+            "::run",
+            r"\\App\Task::run",
+            r"App\\Task::run",
+            "Task::run::now",
+            "Task::1st",
+            "self::run",
+            "Static::run",
+            "PARENT::run",
+        ] {
+            assert!(!ChildBoot::is_valid_entry(entry), "{entry}");
+            let refusal = resolved_entry(entry).expect_err("refused");
+            assert!(
+                refusal.contains(&format!("`{entry}`"))
+                    && refusal.contains(r"Namespace\Class::method"),
+                "{refusal}"
+            );
+        }
+    }
 
     #[cfg(feature = "serve")]
     #[test]

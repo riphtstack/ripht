@@ -1,4 +1,4 @@
-//! A complete HTTP host with a real worker pool — no PHP required.
+//! A complete HTTP host with a real worker pool, whose worker runs no PHP.
 //!
 //! One binary, two roles: run normally it starts `HostRuntime` +
 //! `host_router` and serves HTTP; re-executed as a worker it becomes the
@@ -7,7 +7,8 @@
 //! wiring; a PHP worker differs only in what runs between `Request` and
 //! the response frames.
 //!
-//! Run: `cargo run --example echo_host`, then curl the echo or status route.
+//! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
+//! `cargo run -p ripht-host --example echo_host`, then curl the echo or status route.
 //! Stop with Ctrl-C to drain the host and reap its worker.
 
 use std::num::{NonZeroU32, NonZeroUsize};

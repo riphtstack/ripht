@@ -19,18 +19,12 @@ use crate::{RollRequest, ShutdownRequest};
 
 use super::{
     APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError,
-    DRAIN_WORKER_ON_SIGNAL_ENV, PoolConfig, RouterTransform, RunningServer, ServeError,
-    ServeErrorKind, StandardPhpAdapter, TracePatterns, WorkerCount, observed_protocol_failure,
-    project_resolver_config, take_worker_markers,
+    HELD_STREAMS_WORKER_ENV, LINKED_WORKER_ENV, PoolConfig, RouterTransform, RunningServer,
+    ServeError, ServeErrorKind, StandardPhpAdapter, TracePatterns, WorkerCount, is_reserved_env,
+    observed_protocol_failure, project_resolver_config, take_worker_markers,
 };
 
 use super::stop_signals::{RollSignal, StopSignals};
-
-const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
-
-/// Marks a linked worker whose server holds streams, so it registers
-/// `Ripht\Stream\Native\publish`.
-const HELD_STREAMS_WORKER_ENV: &str = "RIPHT_WORKER_HELD_STREAMS";
 
 /// Where an HTTP server listens: a numeric IP/port string, a [`SocketAddr`],
 /// or an already-bound standard or Tokio TCP listener.
@@ -1127,17 +1121,7 @@ impl LinkedWorkerInit {
                 unsafe { std::env::remove_var(key) };
             }
             for (key, value) in environment {
-                if [
-                    ripht_php_worker::WORKER_ENV,
-                    ripht_php_worker::WORKER_TRACE_ENV,
-                    APP_SERVER_WORKER_ENV,
-                    DRAIN_WORKER_ON_SIGNAL_ENV,
-                    LINKED_WORKER_ENV,
-                    HELD_STREAMS_WORKER_ENV,
-                ]
-                .iter()
-                .any(|reserved| key == *reserved)
-                {
+                if is_reserved_env(&key) {
                     continue;
                 }
                 // SAFETY: the worker bootstrap is single-threaded.
@@ -1166,7 +1150,7 @@ fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCom
     let command = command.pin_executable().map_err(ServeError::host_runtime)?;
     let mut command = command
         .current_dir(std::env::current_dir().map_err(ServeError::io)?)
-        .replace_envs(std::env::vars_os().filter(|(key, _)| key != HELD_STREAMS_WORKER_ENV))
+        .replace_envs(std::env::vars_os().filter(|(key, _)| !is_reserved_env(key)))
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
         .env(LINKED_WORKER_ENV, "1")
         .env(APP_SERVER_WORKER_ENV, "1")
@@ -1190,7 +1174,7 @@ fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCom
 fn is_child() -> bool {
     #[cfg(feature = "native")]
     {
-        crate::extension::floor::is_fork_child()
+        crate::extension::floor::is_php_child()
     }
     #[cfg(not(feature = "native"))]
     {
@@ -1346,7 +1330,7 @@ fn extension_worker(
     settings: super::WorkerSettings,
     registration: LinkedRegistration,
 ) -> Result<()> {
-    let process = crate::extension::floor::EngineProcess::enter_linked_worker(registered)
+    let process = crate::extension::floor::EngineProcess::enter_parent(registered)
         .map_err(ApplicationWorkerError::configure)?;
     let functions = app.map_or(&[][..], |app| &app.functions);
     let typed =

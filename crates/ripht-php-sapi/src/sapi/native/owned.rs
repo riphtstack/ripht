@@ -90,7 +90,7 @@ impl OwnedFunction {
     /// [`ArgInfo::constructor`], and every parameter row built with
     /// [`ArgInfo::required`], [`ArgInfo::nullable`], [`ArgInfo::default_null`],
     /// or [`ArgInfo::optional`] using process-lifetime nul-terminated names.
-    /// `new` can't tell a return-type row from a parameter row.
+    /// `new` cannot tell a return-type row from a parameter row.
     ///
     /// # Errors
     ///
@@ -149,7 +149,7 @@ impl OwnedFunction {
     /// counts and coerces/validates scalar parameters using the calling file's
     /// `strict_types` rules before invoking `handler`.
     ///
-    /// PHP code a coercion runs, such as an object's `__toString()`, can't
+    /// PHP code a coercion runs, such as an object's `__toString()`, cannot
     /// switch fibers: `Fiber::start()`, `suspend()`, `resume()` and `throw()`
     /// there throw `FiberError`.
     ///

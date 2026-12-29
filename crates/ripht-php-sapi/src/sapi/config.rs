@@ -172,7 +172,7 @@ pub struct SapiConfig {
     /// PHP reads each value as `php.ini` text, so one that holds characters
     /// such as `~`, `(` or `;` needs quotes of its own: `"'/logs/a~1'"`.
     /// Startup fails with [`SapiError::UnreadableIniDirective`] at the first
-    /// value PHP can't read, unless [`ignore_ini_errors`](Self::ignore_ini_errors)
+    /// value PHP cannot read, unless [`ignore_ini_errors`](Self::ignore_ini_errors)
     /// is set.
     pub ini_entries: Vec<(String, String)>,
     /// Startup INI defaults applied before `php.ini` (`php.ini` overrides
@@ -183,7 +183,7 @@ pub struct SapiConfig {
     /// When `true`, do not look for `php.ini` in the current working
     /// directory. Default: `true`.
     pub ignore_cwd_ini: bool,
-    /// When `true`, starts PHP even if it can't read an entry in
+    /// When `true`, starts PHP even if it cannot read an entry in
     /// [`ini_entries`](Self::ini_entries). PHP then ignores every entry after
     /// it. Default: `false`.
     pub ignore_ini_errors: bool,
@@ -226,7 +226,7 @@ pub struct SapiConfig {
     ///
     /// Disable only if your host supplies its own `fastcgi_finish_request`
     /// native function (otherwise startup fails with
-    /// [`SapiError::NativeFunctionCollision`]). Ripht can't finish a response
+    /// [`SapiError::NativeFunctionCollision`]). Ripht cannot finish a response
     /// owned by an HTTP runtime that runs inside one long-lived PHP execution.
     pub fastcgi_finish_request_compatibility: bool,
     /// Allow `session.upload_progress.enabled` to be controlled by `php.ini`
@@ -237,7 +237,7 @@ pub struct SapiConfig {
     /// startup entries and fails startup if the directive is still on. With
     /// [`ignore_ini_errors`](Self::ignore_ini_errors) startup goes on, and the
     /// line is also written before the other entries, so an unreadable entry
-    /// can't skip it. Only an entry that sets it to `1` before the unreadable
+    /// cannot skip it. Only an entry that sets it to `1` before the unreadable
     /// one can then turn it on.
     pub session_upload_progress: bool,
     /// Register `php-cli`'s extra functions (`dl`, `cli_set_process_title`,
@@ -383,7 +383,7 @@ impl SapiConfig {
         self
     }
 
-    /// Starts PHP even if it can't read a startup INI entry when `true`. See
+    /// Starts PHP even if it cannot read a startup INI entry when `true`. See
     /// [`SapiConfig::ignore_ini_errors`].
     #[must_use]
     pub fn ignore_ini_errors(mut self, ignore: bool) -> Self {
@@ -472,7 +472,7 @@ impl SapiConfig {
     /// file directly.
     ///
     /// The `ripht` crate's `EngineProcess` refuses a config with transforms when
-    /// a fork boot is set, since the PHP children it starts would compile their
+    /// a PHP child boot is set, since the PHP children it starts would compile their
     /// files without them.
     #[must_use]
     pub fn compile_transform(
@@ -699,7 +699,7 @@ impl SapiConfig {
             "session.upload_progress.enabled=0\n"
         };
         let mut ini_blob = String::new();
-        // Ahead of an entry PHP can't read, which would lose the last line.
+        // Ahead of an entry PHP cannot read, which would lose the last line.
         if self.ignore_ini_errors {
             ini_blob.push_str(upload_progress_off);
         }
@@ -1156,7 +1156,7 @@ mod tests {
 
         let ini = String::from_utf8_lossy(resolved.ini_entries);
         assert!(ini.contains("log_errors=1"));
-        // A php.ini can change these, so they're defaults, not entries.
+        // A php.ini can change these, so they are defaults, not entries.
         for (key, value) in
             [(c"variables_order", c"EGPCS"), (c"expose_php", c"0")]
         {

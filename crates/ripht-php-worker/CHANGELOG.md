@@ -14,6 +14,13 @@
   `WorkerInput::take_trace_selection` -> `take_trace_update`.
 - `examples/request-map.rs` -> `examples/request_map.rs`.
 
+### Fixed
+
+- Arbitrary header bytes reach PHP unchanged, and `Connection` headers with
+  trailing commas (such as `Connection: close,`) are accepted.
+- Requests rejected with 400 log their reason
+  (`ripht worker: request N answered 400: <error>`).
+
 ### Removed
 
 - `PhpWorker::shutdown_relay_source`,
@@ -21,6 +28,9 @@
   `WorkerResponseError::ShutdownRelaySource` and `ShutdownRelaySourceAfterSink`.
   To stop the host from a worker, call `HostPort::request` with
   `HostRequestKind::Drain`.
+- **Breaking:** `RequestMapError::NonTextHeader`,
+  `RequestMapError::InvalidContentType`, and
+  `WorkerResponseError::UnsupportedAbortReason`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

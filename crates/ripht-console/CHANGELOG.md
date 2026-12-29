@@ -19,6 +19,17 @@
   `Element::input(label, value, cursor)` and
   `Element::password(label, value, cursor)`.
 
+### Fixed
+
+- `NumberField` bounds render in ASCII (`1-9`, `>=1`, `<=9`) on ASCII
+  terminals.
+- Progress bars keep their percentage visible when the message is long.
+- Wrapped message lines align with the first line.
+- Prompt statuses and messages start with the brand prompt mark.
+- Console sessions on Windows enable 16-color output when `TERM` is unset.
+- Deeply nested layouts render in linear work per depth level instead of
+  doubling at each level.
+
 ### Removed
 
 - The `live`, `help`, `json`, `schema` and `surface` modules and the `Project`

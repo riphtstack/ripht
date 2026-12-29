@@ -240,7 +240,7 @@ impl Text {
 
     /// This text with every part safe to print. Each part is flattened on its own, since replacing a
     /// control character can change its byte length and would move every span end after it. Spans
-    /// that don't cut `text` into whole parts (out of order, past its end, or mid-character) can only
+    /// that do not cut `text` into whole parts (out of order, past its end, or mid-character) can only
     /// come from a hand-built value; that text is kept, plain.
     fn flattened(self) -> Self {
         let Some(parts) = self.parts() else {
@@ -282,7 +282,7 @@ impl Text {
         start == self.text.len() || self.spans.is_empty()
     }
 
-    /// The styled parts, in order, or `None` when the spans don't cut `text` into whole parts.
+    /// The styled parts, in order, or `None` when the spans do not cut `text` into whole parts.
     pub(crate) fn parts(&self) -> Option<Vec<(&str, Role)>> {
         let mut start = 0;
         let mut parts = Vec::with_capacity(self.spans.len());

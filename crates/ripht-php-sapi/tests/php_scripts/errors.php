@@ -9,7 +9,7 @@ declare(strict_types=1);
  * but at LOG_NOTICE level (5), not LOG_ERR. This is just how PHP works.
  *
  * trigger_error() with display_errors=On goes straight to output (HTML),
- * not through log_message callback. You'll see these in the response body.
+ * not through log_message callback. You will see these in the response body.
  */
 
 header('Content-Type: application/json');

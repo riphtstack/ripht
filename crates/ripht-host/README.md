@@ -105,6 +105,8 @@ Need only process supervision without HTTP? Disable default features (`default-f
 
 ## Runnable examples
 
+Every example links a static PHP build, `echo_host` included. Set `RIPHT_PHP_SAPI_PREFIX` to its [PHP prefix](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/README.md#getting-a-php-prefix) and run them from the workspace root.
+
 | Example | Command | Shows |
 | --- | --- | --- |
 | [`static_serve.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-host/examples/static_serve.rs) | `cargo run -p ripht-host --example static_serve` | Safe static asset delivery, gzip negotiation, PHP fallback |

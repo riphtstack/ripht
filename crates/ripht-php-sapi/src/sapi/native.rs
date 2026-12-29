@@ -931,7 +931,7 @@ impl<'frame> Call<'frame> {
     /// running (the Rust equivalent of calling `fastcgi_finish_request()`).
     ///
     /// Returns `false` if no open response can be finalized. The output
-    /// handlers and header callback this runs can't switch fibers:
+    /// handlers and header callback this runs cannot switch fibers:
     /// `Fiber::start()`, `suspend()`, `resume()` and `throw()` there throw
     /// `FiberError`.
     pub fn finish_current_request(&self) -> bool {
@@ -986,7 +986,7 @@ impl<'frame> Call<'frame> {
     ///
     /// # Bounding blocking waits in native functions
     ///
-    /// PHP can't interrupt a native function, and what its timer counts depends
+    /// PHP cannot interrupt a native function, and what its timer counts depends
     /// on the platform:
     ///
     /// | Platform | Counts | Past `max_execution_time` plus `hard_timeout` (default 2 s) |
