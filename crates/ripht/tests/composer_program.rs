@@ -386,12 +386,15 @@ fn a_program_that_does_not_run_as_php_is_refused(composer: &Composer) -> Outcome
         php.env_clear();
         php
     };
+    let mut only_the_name = Command::new(php(composer));
+    only_the_name.env_clear();
     let mut wrapped = Command::new(env::current_exe()?);
     wrapped.args(composer.php().get_args());
 
     for (name, mut program) in [
         ("php", composer.php()),
         ("no environment", without_environment()),
+        ("only the name", only_the_name),
         ("a wrapper", wrapped),
         #[cfg(unix)]
         ("another name", renamed(composer.php())),
