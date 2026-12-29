@@ -41,6 +41,7 @@ use super::endpoint::DuplexSocket;
 use super::protocol::signal_name;
 use super::reactor::Reactor;
 use super::sys;
+use super::sys::unix::{Wake, wait_readable};
 use super::{Floor, SignalShutdown, SignalStop};
 use crate::extension::descriptor::{
     Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion,
@@ -129,7 +130,7 @@ impl SignalSubscribers {
             return;
         }
 
-        let Ok(stream) = socket.into_std() else {
+        let Ok(stream) = socket.into_std().map(UnixStream::from) else {
             return;
         };
         let Ok(writer) = stream.try_clone() else {
@@ -874,42 +875,6 @@ fn send_whole(stream: &UnixStream, frame: &[u8]) -> bool {
     };
 
     usize::try_from(sent).is_ok_and(|sent| sent == frame.len())
-}
-
-/// Why [`wait_readable`] returned.
-enum Wake {
-    Readable,
-    /// The deadline passed.
-    Expired,
-    /// The wait timed out before the deadline, from rounding; wait again.
-    Early,
-}
-
-/// Blocks until `fd` is readable or `deadline` passes.
-fn wait_readable(fd: RawFd, deadline: Option<Instant>) -> io::Result<Wake> {
-    let timeout = match deadline {
-        None => -1,
-        Some(deadline) => {
-            let left = deadline.saturating_duration_since(Instant::now());
-
-            c_int::try_from(left.as_millis().saturating_add(1)).unwrap_or(c_int::MAX)
-        }
-    };
-    let mut poll = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-
-    // SAFETY: `poll` is one valid `pollfd` for the duration of the call.
-    let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
-
-    match ready {
-        0 if deadline.is_some_and(|deadline| Instant::now() >= deadline) => Ok(Wake::Expired),
-        0 => Ok(Wake::Early),
-        ready if ready > 0 => Ok(Wake::Readable),
-        _ => Err(io::Error::last_os_error()),
-    }
 }
 
 /// The watcher cannot read the pipe: hand both signals back to their default

@@ -20,18 +20,18 @@ fn classes() -> Vec<OwnedClass> {
     // nul-terminated literal names.
     let (open, empty, balance, hollow_balance) = unsafe {
         (
-            OwnedFunction::throwing_parsed(c"__construct", &OPEN, 1, |call| {
+            OwnedFunction::new(c"__construct", &OPEN, 1, |call| {
                 let balance = call.typed_arg(1, |value| value.int())?;
                 call.construct_this(|| Ok(balance))?;
                 Ok(PhpValue::Null)
             }),
-            OwnedFunction::throwing_parsed(c"__construct", &EMPTY, 0, |_| {
+            OwnedFunction::new(c"__construct", &EMPTY, 0, |_| {
                 Ok(PhpValue::Null)
             }),
-            OwnedFunction::throwing_parsed(c"balance", &BALANCE, 0, |call| {
+            OwnedFunction::new(c"balance", &BALANCE, 0, |call| {
                 Ok(PhpValue::Int(*call.this_state::<i64>()?))
             }),
-            OwnedFunction::throwing_parsed(c"balance", &BALANCE, 0, |call| {
+            OwnedFunction::new(c"balance", &BALANCE, 0, |call| {
                 Ok(PhpValue::Int(*call.this_state::<i64>()?))
             }),
         )

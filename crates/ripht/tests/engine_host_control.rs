@@ -418,9 +418,8 @@ async fn stops_short_of_the_execution_time_limit(
     Ok(())
 }
 
-/// A call that passes an argument does not reach the host: PHP sees no
-/// exception and receives the `internal_error` answer every native failure
-/// leaves. The same request asks for a drain and a recycle with an argument each,
+/// A call that passes an argument throws `ArgumentCountError` and does not reach
+/// the host. The same request asks for a drain and a recycle with an argument each,
 /// so the checks after it fail if either was sent.
 async fn refuses_an_argument_and_sends_nothing(address: SocketAddr) -> Result<(), Box<dyn Error>> {
     let before = get_json(address, "/?case=status").await?;
@@ -428,17 +427,13 @@ async fn refuses_an_argument_and_sends_nothing(address: SocketAddr) -> Result<()
 
     println!("engine_host_control: argument reply {reply}");
 
-    let internal_error = json!({"outcome": "unavailable", "reason": "internal_error"});
-
-    ensure(
-        reply["threw"] == false,
-        "PHP raised no exception for the extra argument",
-    )?;
-
-    for function in ["status", "drain", "recycle"] {
+    for function in ["status", "drain", "recycle_worker"] {
         ensure(
-            reply[function] == internal_error,
-            &format!("ripht_host_{function}(1) returned the internal_error answer"),
+            reply[function]
+                == format!(
+                    "ArgumentCountError: ripht_host_{function}() expects exactly 0 arguments, 1 given"
+                ),
+            &format!("ripht_host_{function}(1) throws ArgumentCountError"),
         )?;
     }
 
@@ -453,7 +448,7 @@ async fn refuses_an_argument_and_sends_nothing(address: SocketAddr) -> Result<()
         "the host still admits work, so no drain ran",
     )?;
 
-    println!("engine_host_control: extra argument answered internal_error, nothing sent ok");
+    println!("engine_host_control: extra argument threw, nothing sent ok");
 
     Ok(())
 }
@@ -849,7 +844,7 @@ fn write_application(root: &Path) -> io::Result<()> {
 
 /// The application: one script whose `case` query value picks the scenario.
 ///
-/// The `args` case calls each function with an argument and reports whether PHP
+/// The `args` case calls each function with an argument and reports what PHP
 /// threw.
 ///
 /// The `clamp` case sets a one-second limit, polls the host until a call is
@@ -886,19 +881,17 @@ switch ($_GET['case'] ?? '') {
         break;
 
     case 'args':
-        try {
-            $answers = [
-                'status' => ripht_host_status(1),
-                'drain' => ripht_host_drain(1),
-                'recycle' => ripht_host_recycle_worker(1),
-            ];
-            $threw = false;
-        } catch (Throwable $error) {
-            $answers = [];
-            $threw = get_class($error);
+        $thrown = [];
+
+        foreach (['status', 'drain', 'recycle_worker'] as $function) {
+            try {
+                $thrown[$function] = "ripht_host_$function"(1);
+            } catch (Throwable $error) {
+                $thrown[$function] = get_class($error) . ': ' . $error->getMessage();
+            }
         }
 
-        echo json_encode(['pid' => getmypid(), 'threw' => $threw] + $answers);
+        echo json_encode($thrown);
         break;
 
     case 'clamp':

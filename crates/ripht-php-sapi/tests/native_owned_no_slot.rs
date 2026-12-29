@@ -34,13 +34,9 @@ fn owned_natives_without_a_free_slot_refuse_startup() {
         .expect("the hook is configured before startup");
     // SAFETY: `NO_ARGS` is a static holding one `ArgInfo::return_type` row.
     let owned = unsafe {
-        OwnedFunction::new(
-            c"owned_unbound",
-            &NO_ARGS,
-            0,
-            PhpValue::Null,
-            |_| Ok(PhpValue::Null),
-        )
+        OwnedFunction::new(c"owned_unbound", &NO_ARGS, 0, |_| {
+            Ok(PhpValue::Null)
+        })
     }
     .expect("owned_unbound builds");
     native::Registrations::new()

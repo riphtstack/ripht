@@ -2,8 +2,8 @@
 //!
 //! Each [`OwnedFunction`] registers behind a shared C trampoline that reads
 //! the closure pointer from PHP's per-function reserved slot and dispatches
-//! through [`invoke`](super::invoke) or [`invoke_throwing`](super::invoke_throwing)
-//! with full panic and bailout containment.
+//! through [`invoke_throwing`](super::invoke_throwing) with full panic and
+//! bailout containment.
 
 use std::ffi::CStr;
 use std::fmt;
@@ -12,31 +12,22 @@ use std::panic::catch_unwind;
 use std::sync::Arc;
 
 use super::{
-    ArgInfo, Call, Function, NativeResult, PhpException, PhpResult, PhpValue,
-    ReturnValue, ffi, invoke_throwing, invoke_with_fallback,
+    ArgInfo, Call, Function, PhpException, PhpResult, PhpValue, ReturnValue,
+    ffi, invoke_throwing,
 };
 use crate::SapiError;
 use crate::sapi::forget_panic_or_else;
 
-type FallbackFn = dyn for<'frame> Fn(&'frame Call<'frame>) -> NativeResult<PhpValue>
-    + Send
-    + Sync;
-
-type ThrowingFn = dyn for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue>
-    + Send
-    + Sync;
-
-/// What the trampoline finds in a function's reserved slot.
-enum Closure {
-    Fallback {
-        fallback: PhpValue,
-        respond: Box<FallbackFn>,
-    },
-    Throwing(Box<ThrowingFn>),
-}
+/// What the trampoline finds in a function's reserved slot, which holds a thin
+/// pointer.
+type Closure = Box<
+    dyn for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue>
+        + Send
+        + Sync,
+>;
 
 /// A native PHP function implemented by an owned Rust closure
-/// (`Fn(&Call) -> ... + Send + Sync + 'static`).
+/// (`Fn(&Call) -> PhpResult<PhpValue> + Send + Sync + 'static`).
 ///
 /// Unlike [`Function`] (which requires a stateless `unsafe extern "C"`
 /// function), `OwnedFunction` lets your handler capture Rust state such as
@@ -45,15 +36,12 @@ enum Closure {
 /// or attach them to a class with [`OwnedClass`](super::OwnedClass) and
 /// [`Registrations::owned_classes`](super::Registrations::owned_classes), before PHP starts.
 ///
-/// # Lifetime and panic containment
+/// To PHP it behaves like one of PHP's own functions: PHP checks the arguments
+/// before the closure runs, and an `Err` or a panic is thrown as an exception
+/// ([`new`](Self::new)).
 ///
 /// Registered functions live for the lifetime of the PHP engine (until process
-/// exit); clones share the same underlying closure. Calls run inside
-/// [`invoke`](super::invoke) or [`invoke_throwing`](super::invoke_throwing):
-/// if the closure panics, the panic is contained — [`new`](Self::new) returns
-/// its fallback value, [`throwing`](Self::throwing) throws PHP `Error`
-/// (`"native function panicked"`), and subsequent requests keep working. Any
-/// captured state should remain valid after an interrupted call.
+/// exit); clones share the same underlying closure.
 ///
 /// A call made from an `opcache.preload` script is refused like any native's,
 /// because the engine reports ready only once startup returns: it returns
@@ -77,11 +65,23 @@ impl fmt::Debug for OwnedFunction {
 }
 
 impl OwnedFunction {
-    /// Creates a native PHP function whose closure returns `fallback` on
-    /// error, matching [`invoke`](super::invoke).
+    /// Creates the native PHP function `name`, implemented by `handler`.
     ///
     /// `arg_info` holds row 0 (return type + required argument count) followed
     /// by `num_args` parameter rows.
+    ///
+    /// PHP checks the arguments before `handler` runs, as it does for its own
+    /// functions: a wrong number throws `ArgumentCountError`, a wrong scalar or
+    /// array throws `TypeError`, and the calling file's `strict_types` decides
+    /// which scalars are converted. A call that fails the check never reaches
+    /// `handler`. PHP code a conversion runs, such as an object's
+    /// `__toString()`, cannot switch fibers: `Fiber::start()`, `suspend()`,
+    /// `resume()` and `throw()` there throw `FiberError`.
+    ///
+    /// An `Err` from `handler` is thrown as the [`PhpException`] it describes. A
+    /// panic is contained and thrown as `Error` (`"native function panicked"`);
+    /// later calls run `handler` again, so its captured state should remain
+    /// valid after an interrupted call.
     ///
     /// # Safety
     ///
@@ -101,98 +101,10 @@ impl OwnedFunction {
         name: &'static CStr,
         arg_info: &'static [ArgInfo],
         num_args: u32,
-        fallback: PhpValue,
-        handler: impl for<'frame> Fn(&'frame Call<'frame>) -> NativeResult<PhpValue>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Result<Self, SapiError> {
-        Self::build(
-            name,
-            arg_info,
-            num_args,
-            Closure::Fallback {
-                fallback,
-                respond: Box::new(handler),
-            },
-        )
-    }
-
-    /// Creates a native PHP function whose closure throws [`PhpException`] on
-    /// error, matching [`invoke_throwing`](super::invoke_throwing).
-    ///
-    /// # Safety
-    ///
-    /// Same `arg_info` contract as [`OwnedFunction::new`].
-    ///
-    /// # Errors
-    ///
-    /// Same as [`OwnedFunction::new`].
-    pub unsafe fn throwing(
-        name: &'static CStr,
-        arg_info: &'static [ArgInfo],
-        num_args: u32,
         handler: impl for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue>
         + Send
         + Sync
         + 'static,
-    ) -> Result<Self, SapiError> {
-        Self::build(
-            name,
-            arg_info,
-            num_args,
-            Closure::Throwing(Box::new(handler)),
-        )
-    }
-
-    /// Like [`OwnedFunction::throwing`], except PHP first checks argument
-    /// counts and coerces/validates scalar parameters using the calling file's
-    /// `strict_types` rules before invoking `handler`.
-    ///
-    /// PHP code a coercion runs, such as an object's `__toString()`, cannot
-    /// switch fibers: `Fiber::start()`, `suspend()`, `resume()` and `throw()`
-    /// there throw `FiberError`.
-    ///
-    /// # Safety
-    ///
-    /// Same `arg_info` contract as [`OwnedFunction::new`].
-    ///
-    /// # Errors
-    ///
-    /// Same as [`OwnedFunction::new`].
-    pub unsafe fn throwing_parsed(
-        name: &'static CStr,
-        arg_info: &'static [ArgInfo],
-        num_args: u32,
-        handler: impl for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Result<Self, SapiError> {
-        // SAFETY: the caller guarantees Zend-compatible arginfo. The closure
-        // runs only after the table has been validated and bound to PHP.
-        unsafe {
-            Self::throwing(name, arg_info, num_args, move |call| {
-                // No Call arguments have been borrowed when PHP parses the frame.
-                let parsed = ffi::ripht_parse_native_arguments(
-                    call.execute_data,
-                    arg_info[1..].as_ptr(),
-                    num_args,
-                );
-                if parsed {
-                    handler(call)
-                } else {
-                    Ok(PhpValue::Null)
-                }
-            })
-        }
-    }
-
-    fn build(
-        name: &'static CStr,
-        arg_info: &'static [ArgInfo],
-        num_args: u32,
-        closure: Closure,
     ) -> Result<Self, SapiError> {
         let invalid = |reason| SapiError::InvalidNativeFunction {
             name: name
@@ -205,32 +117,51 @@ impl OwnedFunction {
             return Err(invalid(reason));
         }
 
-        let Some(parameter_rows) = arg_info.len().checked_sub(1) else {
+        let Some((_, parameters)) = arg_info.split_first() else {
             return Err(invalid("arg_info has no return-type row"));
         };
 
-        if num_args as usize > parameter_rows {
+        if num_args as usize > parameters.len() {
             return Err(invalid(
                 "num_args exceeds the parameter rows arg_info holds",
             ));
         }
 
         // SAFETY: returns the address of a C function; no state is read.
-        let handler = unsafe { ffi::ripht_owned_trampoline_handler() };
-        let handler = handler
+        let trampoline = unsafe { ffi::ripht_owned_trampoline_handler() };
+        let trampoline = trampoline
             .ok_or_else(|| invalid("the owned trampoline is unavailable"))?;
         // SAFETY: `name` and `arg_info` are `'static`, and the table holds a
-        // row 0 plus `num_args` rows after it, checked above. The callers of
-        // `new` and `throwing` guarantee those rows are Zend-compatible
-        // arginfo. The trampoline follows PHP's `zif_handler` convention.
+        // row 0 plus `num_args` rows after it, checked above. The caller
+        // guarantees those rows are Zend-compatible arginfo. The trampoline
+        // follows PHP's `zif_handler` convention.
         let function = unsafe {
             Function::new_unchecked(
                 name.as_ptr(),
-                handler,
+                trampoline,
                 arg_info.as_ptr().cast(),
                 num_args,
             )
         };
+        let closure: Closure = Box::new(move |call| {
+            // SAFETY: `call` holds the frame of the active invocation, no
+            // argument of it is borrowed yet, and `parameters` holds
+            // `num_args` rows, checked above.
+            let passed = unsafe {
+                ffi::ripht_parse_native_arguments(
+                    call.execute_data,
+                    parameters.as_ptr(),
+                    num_args,
+                )
+            };
+
+            if passed {
+                handler(call)
+            } else {
+                // PHP has thrown, or a fatal error is latched.
+                Ok(PhpValue::Null)
+            }
+        });
 
         Ok(Self {
             name,
@@ -405,36 +336,14 @@ unsafe extern "C" fn ripht_owned_dispatch(
             .as_ref()
     };
 
-    match closure {
-        Some(Closure::Fallback { fallback, respond }) => {
-            // SAFETY: PHP supplies both pointers for the active invocation,
-            // and `respond` retains neither.
-            let _ = unsafe {
-                invoke_with_fallback(
-                    execute_data,
-                    return_value,
-                    fallback,
-                    |call| respond(call),
-                )
-            };
-        }
-        Some(Closure::Throwing(respond)) => {
-            // SAFETY: as above.
-            let _ = unsafe {
-                invoke_throwing(execute_data, return_value, |call| {
-                    respond(call)
-                })
-            };
-        }
-        None => {
-            // SAFETY: as above; the handler reads neither pointer.
-            let _ = unsafe {
-                invoke_throwing(execute_data, return_value, |_| {
-                    Err(PhpException::error(
-                        "native function has no bound handler",
-                    ))
-                })
-            };
-        }
-    }
+    // SAFETY: PHP supplies both pointers for the active invocation, and neither
+    // the closure nor the refusal retains them.
+    let _ = unsafe {
+        invoke_throwing(execute_data, return_value, |call| match closure {
+            Some(closure) => closure(call),
+            None => {
+                Err(PhpException::error("native function has no bound handler"))
+            }
+        })
+    };
 }

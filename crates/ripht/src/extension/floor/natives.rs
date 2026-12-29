@@ -27,17 +27,14 @@
 //!   the worker-local thread pool and streams its status-prefixed reply back on
 //!   a reactor handle ([`super::offload`]).
 //!
-//! Every handler runs inside [`native::invoke`] (or its owned-closure
-//! equivalent), catching panics and returning structured PHP array values
-//! (`['ok' => true, ...]` or `['protocol' => 1, 'kind' => 'refused', 'reason' => ...]`)
-//! without throwing exceptions across FFI. All names and Zend arginfo tables
-//! are `'static` for the process lifetime.
-//!
-//! The 24 functions that access floor state are registered as closure-backed
-//! owned natives in [`register`]; the remaining 3 stateless functions are
-//! static entries in [`FUNCTIONS`].
+//! Every function answers with a structured PHP array value (`['ok' => true, ...]`
+//! or `['protocol' => 1, 'kind' => 'refused', 'reason' => ...]`). An argument of the
+//! wrong type or number throws what PHP throws for its own functions, a name that is
+//! not UTF-8 throws `ValueError`, and a Rust panic throws `Error`. All names and Zend
+//! arginfo tables are `'static` for the process lifetime.
 
-use std::ffi::{CStr, c_void};
+use std::borrow::Cow;
+use std::ffi::CStr;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -49,7 +46,7 @@ use ripht_host::process::capabilities::CapabilityRuntime;
 use ripht_host::process::events::WakeStatus;
 use ripht_php_sapi::ExecutionControl;
 use ripht_php_sapi::native::{
-    self, ArgInfo, Call, Callback, Function, NativeResult, NativeType, PhpValue, ReturnValue,
+    self, ArgInfo, Call, NativeResult, NativeType, PhpException, PhpResult, PhpValue,
 };
 
 use super::children::{
@@ -65,54 +62,6 @@ use super::reactor::Reactor;
 use super::{Floor, ProcessFacts};
 use crate::extension::error::ExtensionError;
 use crate::extension::php::PhpRegistry;
-
-/// Static native PHP functions registered by the runtime floor that do not
-/// capture per-floor state (`ripht_process_kill`, `ripht_process_reap`, and
-/// `ripht_process_memory`).
-pub static FUNCTIONS: [Function; 3] = [
-    // --- spawned children: kill and reap exactly one pid ripht_process_run
-    //     spawned ---
-    native(
-        c"ripht_process_kill",
-        zif_process_kill,
-        &PROCESS_PID_ARGINFO,
-    ),
-    native(
-        c"ripht_process_reap",
-        zif_process_reap,
-        &PROCESS_PID_ARGINFO,
-    ),
-    // --- process memory: resident set size and its peak, read from the kernel ---
-    native(
-        c"ripht_process_memory",
-        zif_process_memory,
-        &PROCESS_MEMORY_ARGINFO,
-    ),
-];
-
-/// Builds one registration entry from `'static` metadata, deriving `num_args`
-/// from the arginfo table so the declared parameter count can never drift from
-/// the rows PHP reads. Row 0 of `arginfo` is the return-type row; every row
-/// after it is one parameter.
-const fn native(name: &'static CStr, handler: Callback, arginfo: &'static [ArgInfo]) -> Function {
-    assert!(!arginfo.is_empty(), "arginfo needs its return-type row");
-
-    // SAFETY: `name` and `arginfo` are `'static`, so PHP may keep both pointers
-    // for the life of the process. `ArgInfo` is `#[repr(C)]` Zend arginfo, and the
-    // assert above guarantees the return-type row PHP reads first. `handler` has
-    // the `Callback` type, which is PHP's `zif_handler` signature. `num_args` is
-    // the parameter-row count of that same table. The required count in row 0 is
-    // the caller's to keep at or below that parameter-row count, since `ArgInfo` has
-    // no public fields to check it here.
-    unsafe {
-        Function::new_unchecked(
-            name.as_ptr(),
-            handler,
-            arginfo.as_ptr().cast(),
-            (arginfo.len() - 1) as u32,
-        )
-    }
-}
 
 // Row 0 is the return-type row; its second field is the count of *required*
 // parameters.
@@ -260,8 +209,8 @@ fn time_remaining(call: &Call<'_>) -> Option<Duration> {
         .map(|left| left + TIMER_MARGIN)
 }
 
-fn capability_wait(facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
-    let waiter = call.arg_value(1)?.string()?;
+fn capability_wait(facts: &ProcessFacts, call: &Call<'_>) -> PhpResult<PhpValue> {
+    let waiter = name_arg(call, 1)?;
     let requested = optional_int(call, 2)?;
     let timeout = protocol::clamp_timeout(requested, time_remaining(call));
 
@@ -276,8 +225,8 @@ fn capability_wait(facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpVal
     return Ok(reactor_wait(&facts.clock, waiter, timeout));
 }
 
-fn capability_watch(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
-    let waiter = call.arg_value(1)?.string()?;
+fn capability_watch(_facts: &ProcessFacts, call: &Call<'_>) -> PhpResult<PhpValue> {
+    let waiter = name_arg(call, 1)?;
     let raw_pid = call.arg_value(2)?.int()?;
 
     #[cfg(unix)]
@@ -286,18 +235,18 @@ fn capability_watch(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpV
     return Ok(reactor_watch(waiter, raw_pid));
 }
 
-fn capability_unwatch(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
-    let waiter = call.arg_value(1)?.string()?;
-    let token = call.arg_value(2)?.string()?;
+fn capability_unwatch(_facts: &ProcessFacts, call: &Call<'_>) -> PhpResult<PhpValue> {
+    let waiter = name_arg(call, 1)?;
+    let token = checked_arg(call, 2)?;
 
     #[cfg(unix)]
-    return Ok(reactor_unwatch(&_facts.capabilities, waiter, token));
+    return Ok(reactor_unwatch(&_facts.capabilities, waiter, &token));
     #[cfg(windows)]
-    return Ok(reactor_unwatch(waiter, token));
+    return Ok(reactor_unwatch(waiter, &token));
 }
 
-fn capability_notify(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
-    let sender = call.arg_value(1)?.string()?;
+fn capability_notify(_facts: &ProcessFacts, call: &Call<'_>) -> PhpResult<PhpValue> {
+    let sender = name_arg(call, 1)?;
 
     #[cfg(unix)]
     return Ok(reactor_notify(&_facts.capabilities, sender));
@@ -305,18 +254,18 @@ fn capability_notify(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<Php
     return Ok(reactor_notify(sender));
 }
 
-fn capability_consume_work(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
-    let waiter = call.arg_value(1)?.string()?;
-    let token = call.arg_value(2)?.string()?;
+fn capability_consume_work(_facts: &ProcessFacts, call: &Call<'_>) -> PhpResult<PhpValue> {
+    let waiter = name_arg(call, 1)?;
+    let token = checked_arg(call, 2)?;
 
     #[cfg(unix)]
-    return Ok(reactor_consume_work(&_facts.capabilities, waiter, token));
+    return Ok(reactor_consume_work(&_facts.capabilities, waiter, &token));
     #[cfg(windows)]
-    return Ok(reactor_consume_work(waiter, token));
+    return Ok(reactor_consume_work(waiter, &token));
 }
 
-fn capability_close(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
-    let handle = call.arg_value(1)?.string()?;
+fn capability_close(_facts: &ProcessFacts, call: &Call<'_>) -> PhpResult<PhpValue> {
+    let handle = name_arg(call, 1)?;
 
     #[cfg(unix)]
     return Ok(reactor_close(&_facts.capabilities, handle));
@@ -429,7 +378,7 @@ fn reactor_close(_handle: &str) -> PhpValue {
 
 /// Reads an optional integer argument at 1-based position `n`: absent or PHP
 /// `null` → `None`.
-fn optional_int(call: &Call<'_>, n: usize) -> native::NativeResult<Option<i64>> {
+fn optional_int(call: &Call<'_>, n: usize) -> NativeResult<Option<i64>> {
     if call.num_args() < n as u32 {
         return Ok(None);
     }
@@ -446,11 +395,9 @@ fn optional_int(call: &Call<'_>, n: usize) -> native::NativeResult<Option<i64>> 
 // Owned natives: each closure captures the floor part it reaches
 // ---------------------------------------------------------------------------
 
-/// Registers the floor's natives on `php`: the plain [`FUNCTIONS`], then the owned
-/// natives, each closure capturing the exact part or process fact it uses.
+/// Registers the floor's natives on `php`, each closure capturing the exact part or
+/// process fact it uses.
 pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), ExtensionError> {
-    php.register_functions(&FUNCTIONS)?;
-
     let reactor = floor.reactor();
     let facts = floor.facts();
 
@@ -641,6 +588,25 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
             move |call: &Call<'_>| process_run(&process_facts, &process_reactor, call),
         )
     }?;
+    // SAFETY: `PROCESS_PID_ARGINFO` is a static of this module built only from
+    // `ArgInfo` constructors.
+    unsafe {
+        owned(
+            php,
+            c"ripht_process_kill",
+            &PROCESS_PID_ARGINFO,
+            process_kill,
+        )
+    }?;
+    // SAFETY: as above.
+    unsafe {
+        owned(
+            php,
+            c"ripht_process_reap",
+            &PROCESS_PID_ARGINFO,
+            process_reap,
+        )
+    }?;
     // SAFETY: `PROCESS_HARD_EXIT_ARGINFO` is a static of this module built only from
     // `ArgInfo` constructors.
     unsafe {
@@ -690,6 +656,18 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
 
+    // --- process memory: resident set size and its peak, read from the kernel ---
+    // SAFETY: `PROCESS_MEMORY_ARGINFO` is a static of this module built only from
+    // `ArgInfo` constructors.
+    unsafe {
+        owned(
+            php,
+            c"ripht_process_memory",
+            &PROCESS_MEMORY_ARGINFO,
+            process_memory,
+        )
+    }?;
+
     // --- offload jobs: a NAMED Rust job on the floor's pool ---
     let pool = floor.offload();
     // SAFETY: `OFFLOAD_CALL_ARGINFO` is a static of this module built only from
@@ -708,9 +686,9 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
 fn with<N>(
     reactor: &Arc<Reactor>,
     native: N,
-) -> impl for<'f> Fn(&'f Call<'f>) -> NativeResult<PhpValue> + Send + Sync + 'static
+) -> impl for<'f> Fn(&'f Call<'f>) -> PhpResult<PhpValue> + Send + Sync + 'static
 where
-    N: Fn(&Reactor, &Call<'_>) -> NativeResult<PhpValue> + Send + Sync + 'static,
+    N: Fn(&Reactor, &Call<'_>) -> PhpResult<PhpValue> + Send + Sync + 'static,
 {
     let reactor = Arc::clone(reactor);
 
@@ -720,17 +698,17 @@ where
 fn with_facts<N>(
     facts: &Arc<ProcessFacts>,
     native: N,
-) -> impl for<'f> Fn(&'f Call<'f>) -> NativeResult<PhpValue> + Send + Sync + 'static
+) -> impl for<'f> Fn(&'f Call<'f>) -> PhpResult<PhpValue> + Send + Sync + 'static
 where
-    N: Fn(&ProcessFacts, &Call<'_>) -> NativeResult<PhpValue> + Send + Sync + 'static,
+    N: Fn(&ProcessFacts, &Call<'_>) -> PhpResult<PhpValue> + Send + Sync + 'static,
 {
     let facts = Arc::clone(facts);
 
     move |call: &Call<'_>| native(&facts, call)
 }
 
-/// Registers `body` as the owned native `name`, answering `internal_error` when the
-/// body fails or panics.
+/// Registers `body` as the owned native `name`, with one parameter for each row of
+/// `arginfo` after the first.
 ///
 /// # Safety
 ///
@@ -741,21 +719,26 @@ unsafe fn owned(
     php: &mut PhpRegistry<'_>,
     name: &'static CStr,
     arginfo: &'static [ArgInfo],
-    body: impl for<'f> Fn(&'f Call<'f>) -> NativeResult<PhpValue> + Send + Sync + 'static,
+    body: impl for<'f> Fn(&'f Call<'f>) -> PhpResult<PhpValue> + Send + Sync + 'static,
 ) -> Result<(), ExtensionError> {
     let parameters = u32::try_from(arginfo.len().saturating_sub(1)).unwrap_or(u32::MAX);
 
     // SAFETY: the caller guarantees `arginfo` meets the contract; `parameters` is
     // its parameter-row count, so PHP reads no row past the table.
-    unsafe {
-        php.register_function(
-            name,
-            arginfo,
-            parameters,
-            protocol::refused_value("internal_error"),
-            body,
-        )
-    }
+    unsafe { php.register_function(name, arginfo, parameters, body) }
+}
+
+/// Reads argument `n`, a name the program chose, or throws `ValueError` when it is
+/// not UTF-8.
+fn name_arg<'frame>(call: &'frame Call<'frame>, n: usize) -> PhpResult<&'frame str> {
+    std::str::from_utf8(call.arg_value(n)?.bytes()?)
+        .map_err(|_| PhpException::argument_value(n, "must be valid UTF-8"))
+}
+
+/// Reads argument `n`, a token or a fingerprint to check. Bytes that are not UTF-8
+/// become U+FFFD, which none contains, so the answer is the one any wrong value gets.
+fn checked_arg<'frame>(call: &'frame Call<'frame>, n: usize) -> NativeResult<Cow<'frame, str>> {
+    Ok(String::from_utf8_lossy(call.arg_value(n)?.bytes()?))
 }
 
 /// Reads argument `n` as a non-negative handle id, or the refusal `bad_handle`.
@@ -782,12 +765,12 @@ fn handle_value(result: Result<u64, String>) -> PhpValue {
 }
 
 /// `ripht_fd_open(): array` — opens the floor's poller (idempotent).
-fn fd_open(reactor: &Reactor, _call: &Call<'_>) -> NativeResult<PhpValue> {
+fn fd_open(reactor: &Reactor, _call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(answered(reactor.open()))
 }
 
 /// `ripht_fd_socketpair(): array` → `{ok, read, write}` opaque int handles.
-fn fd_socketpair(reactor: &Reactor, _call: &Call<'_>) -> NativeResult<PhpValue> {
+fn fd_socketpair(reactor: &Reactor, _call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(match reactor.socketpair() {
         Ok((read, write)) => protocol::ok_value([
             ("read", PhpValue::from(read as i64)),
@@ -798,7 +781,7 @@ fn fd_socketpair(reactor: &Reactor, _call: &Call<'_>) -> NativeResult<PhpValue> 
 }
 
 /// `ripht_fd_arm(int $handle, bool $readable, bool $writable): array`
-fn fd_arm(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
+fn fd_arm(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     let handle = handle_arg(call, 1)?;
     let readable = call.arg_value(2)?.bool()?;
     let writable = call.arg_value(3)?.bool()?;
@@ -810,7 +793,7 @@ fn fd_arm(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 }
 
 /// `ripht_fd_disarm(int $handle): array`
-fn fd_disarm(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
+fn fd_disarm(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
         Ok(id) => answered(reactor.disarm(id)),
         Err(refused) => refused,
@@ -819,7 +802,7 @@ fn fd_disarm(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 
 /// `ripht_fd_poll(?int $timeout_ns = null): array` → `{ok, events:[{handle,readable,writable}]}`,
 /// with no events once the timeout or the time this run may take is over.
-fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
+fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     let requested = optional_int(call, 1)?;
     let timeout = protocol::clamp_timeout(requested, time_remaining(call))
         .map(|ns| Duration::from_nanos(ns.max(0) as u64));
@@ -845,9 +828,10 @@ fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 
 /// `ripht_fd_read(int $handle, int $max): array` → `{ok, data}`
 ///
-/// A child's handle blocks until its data arrives, and no time limit ends that wait,
-/// so PHP reads after `ripht_fd_poll` reported the handle readable.
-fn fd_read(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
+/// A child's handle blocks until its data arrives, and only on macOS does the run's
+/// time limit end that wait, so PHP reads after `ripht_fd_poll` reported the handle
+/// readable.
+fn fd_read(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     let handle = handle_arg(call, 1)?;
     let max = call.arg_value(2)?.int()?;
     let id = match handle {
@@ -858,14 +842,14 @@ fn fd_read(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
         return Ok(protocol::refused_value("bad_max"));
     };
 
-    Ok(match reactor.read(id, max) {
+    Ok(match reactor.read(id, max, time_remaining(call)) {
         Ok(bytes) => protocol::ok_value([("data", PhpValue::string(bytes))]),
         Err(reason) => protocol::refused_value(&reason),
     })
 }
 
 /// `ripht_fd_write(int $handle, string $data): array` → `{ok, written}`
-fn fd_write(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
+fn fd_write(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     let handle = handle_arg(call, 1)?;
     let data = call.arg_value(2)?.bytes()?;
     let id = match handle {
@@ -880,7 +864,7 @@ fn fd_write(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 }
 
 /// `ripht_fd_close(int $handle): array`
-fn fd_close(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
+fn fd_close(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
         Ok(id) => answered(reactor.close(id)),
         Err(refused) => refused,
@@ -891,7 +875,7 @@ fn fd_close(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 ///
 /// Half-closes a socket handle's write side; a std-stream handle refuses with
 /// `not_socket`.
-fn fd_shutdown_write(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
+fn fd_shutdown_write(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
         Ok(id) => answered(reactor.shutdown_write(id)),
         Err(refused) => refused,
@@ -906,8 +890,8 @@ fn fd_shutdown_write(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValu
 /// sets the duplicate non-blocking + CLOEXEC, and registers it; repeated asks return
 /// that handle until it is closed or the request ends ([`Reactor::adopt_std`]). An
 /// invalid `which`, or a dup/fcntl failure, is a refusal value (`bad_which` / the
-/// syscall reason), never a throw across the boundary.
-fn std_stream(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
+/// syscall reason).
+fn std_stream(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     let raw_which = call.arg_value(1)?.int()?;
     let Ok(which) = i32::try_from(raw_which) else {
         return Ok(protocol::refused_value("bad_which"));
@@ -923,8 +907,8 @@ fn std_stream(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 /// polls ([`Reactor::connect`]). An address that does not answer is given up only
 /// after the system's own connect timeout. TLS is not supported and is refused with
 /// `tls_unsupported`; an out-of-range port is refused with `bad_port`.
-fn net_connect(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
-    let host = call.arg_value(1)?.string()?;
+fn net_connect(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
+    let host = name_arg(call, 1)?;
     let raw_port = call.arg_value(2)?.int()?;
     let tls = call.arg_value(3)?.bool()?;
 
@@ -945,7 +929,7 @@ fn net_connect(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 /// PHP calls it after `ripht_fd_poll` reported the handle writable, and is refused
 /// with `connect_pending` before that. `connect_failed: ` is followed by each
 /// address and why it failed. A bad handle is refused with `bad_handle`.
-fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
+fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
         Ok(id) => answered(reactor.connect_result(id)),
         Err(refused) => refused,
@@ -965,12 +949,12 @@ fn process_run(
     facts: &super::ProcessFacts,
     reactor: &Reactor,
     call: &Call<'_>,
-) -> NativeResult<PhpValue> {
+) -> PhpResult<PhpValue> {
     let deadline = match call.num_args() {
         0 => None,
-        1 => match call.arg_value(1)?.owned_value()? {
-            PhpValue::List(items) if items.is_empty() => None,
-            PhpValue::Array(items) => match items.as_slice() {
+        _ => match call.arg_value(1)?.owned_value() {
+            Ok(PhpValue::List(items)) if items.is_empty() => None,
+            Ok(PhpValue::Array(items)) => match items.as_slice() {
                 [(native::PhpKey::String(key), PhpValue::Int(ms))]
                     if key == b"timeout_ms" && (1..=3_600_000).contains(ms) =>
                 {
@@ -980,7 +964,6 @@ fn process_run(
             },
             _ => return Ok(protocol::refused_value("invalid_options")),
         },
-        _ => return Ok(protocol::refused_value("invalid_options")),
     };
     let control = call.request_state::<Weak<ExecutionControl>>().cloned();
     Ok(
@@ -1005,7 +988,7 @@ fn process_run(
 /// itself on Unix, `TerminateProcess` on itself on Windows, which closes the
 /// reactor's handles first. No engine teardown, shutdown function, destructor, or
 /// exit handler runs.
-fn process_hard_exit(reactor: &Reactor, _call: &Call<'_>) -> NativeResult<PhpValue> {
+fn process_hard_exit(reactor: &Reactor, _call: &Call<'_>) -> PhpResult<PhpValue> {
     running::hard_exit(reactor)
 }
 
@@ -1020,21 +1003,22 @@ fn duplex_open(
     endpoints: &DuplexEndpoints,
     reactor: &Reactor,
     call: &Call<'_>,
-) -> NativeResult<PhpValue> {
-    let endpoint = call.arg_value(1)?.string()?;
+) -> PhpResult<PhpValue> {
+    let endpoint = name_arg(call, 1)?;
 
     Ok(handle_value(endpoints.open(reactor, endpoint)))
 }
 
 /// `ripht_offload_call(string $job, string $input): array` → `{ok: true, handle: int}`
-/// or a refusal VALUE (`unknown_job`, a socketpair reason, or `offload_queue: …`).
+/// or a refusal VALUE (`unknown_job` for a valid name no extension registered, a
+/// socketpair reason, or `offload_queue: …`).
 ///
 /// Queues the NAMED job with a copy of `$input` on the floor's thread pool and returns
 /// the reactor handle PHP parks on and reads the one reply from
 /// ([`OffloadPool::call`]). Both strings are borrowed only for this call; the job
 /// never enters the engine.
-fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
-    let job = call.arg_value(1)?.bytes()?;
+fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
+    let job = name_arg(call, 1)?;
     let input = call.arg_value(2)?.bytes()?;
 
     Ok(handle_value(pool.call(reactor, job, input)))
@@ -1047,23 +1031,10 @@ fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> Nativ
 /// child's process handle on Windows (exit code 1). A pid reaped here is answered
 /// `{ok: true}` without a signal, since the pid may now belong to another
 /// process. Any other pid is refused `unknown_process`.
-unsafe extern "C" fn zif_process_kill(execute_data: *mut c_void, return_value: *mut ReturnValue) {
-    // SAFETY: PHP supplies both pointers for this active native invocation.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let pid = call.arg_value(1)?.int()?;
+fn process_kill(call: &Call<'_>) -> PhpResult<PhpValue> {
+    let pid = call.arg_value(1)?.int()?;
 
-                Ok(match super::process_kill(pid) {
-                    Ok(()) => protocol::ok_value([]),
-                    Err(reason) => protocol::refused_value(&reason),
-                })
-            },
-        )
-    };
+    Ok(answered(super::process_kill(pid)))
 }
 
 /// `ripht_process_reap(int $pid): array` → `{ok: true, exit: int}`,
@@ -1075,37 +1046,27 @@ unsafe extern "C" fn zif_process_kill(execute_data: *mut c_void, return_value: *
 /// handle is closed. A child reaped before (here, or by a reaper outside the
 /// floor) is `{ok: true}`. Any other pid is refused `unknown_process` without a
 /// wait.
-unsafe extern "C" fn zif_process_reap(execute_data: *mut c_void, return_value: *mut ReturnValue) {
-    // SAFETY: PHP supplies both pointers for this active native invocation.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let pid = call.arg_value(1)?.int()?;
+fn process_reap(call: &Call<'_>) -> PhpResult<PhpValue> {
+    let pid = call.arg_value(1)?.int()?;
 
-                Ok(match super::process_reap(pid) {
-                    Ok(Exit::Exited(status)) => {
-                        protocol::ok_value([("exit", PhpValue::from(i64::from(status)))])
-                    }
-                    Ok(Exit::Signaled(signal)) => {
-                        protocol::ok_value([("signal", PhpValue::from(i64::from(signal)))])
-                    }
-                    Ok(Exit::Unobserved) => protocol::ok_value([]),
-                    Ok(Exit::TimedOut) => protocol::ok_value([("timed_out", PhpValue::Bool(true))]),
-                    Err(reason) => protocol::refused_value(&reason),
-                })
-            },
-        )
-    };
+    Ok(match super::process_reap(pid) {
+        Ok(Exit::Exited(status)) => {
+            protocol::ok_value([("exit", PhpValue::from(i64::from(status)))])
+        }
+        Ok(Exit::Signaled(signal)) => {
+            protocol::ok_value([("signal", PhpValue::from(i64::from(signal)))])
+        }
+        Ok(Exit::Unobserved) => protocol::ok_value([]),
+        Ok(Exit::TimedOut) => protocol::ok_value([("timed_out", PhpValue::Bool(true))]),
+        Err(reason) => protocol::refused_value(&reason),
+    })
 }
 
 /// `ripht_fingerprint_mint(string $canonical_body): array` → `{ok: true, fp: string}`
 /// or a refusal `{…reason: 'secret_unavailable'}` when no secret is installed
 /// (FAIL-CLOSED). The MAC is HMAC-SHA256 over the exact bytes PHP hands us; Rust never
 /// sees the wire's structure.
-fn fingerprint_mint(state: &FingerprintState, call: &Call<'_>) -> NativeResult<PhpValue> {
+fn fingerprint_mint(state: &FingerprintState, call: &Call<'_>) -> PhpResult<PhpValue> {
     let body = call.arg_value(1)?.bytes()?;
 
     Ok(match state.mint(body) {
@@ -1117,12 +1078,12 @@ fn fingerprint_mint(state: &FingerprintState, call: &Call<'_>) -> NativeResult<P
 /// `ripht_fingerprint_verify(string $canonical_body, string $fp): array` →
 /// `{ok: true}` when a fresh MAC of the body matches `$fp` (CONSTANT-TIME compare), a
 /// refusal `fingerprint_invalid` when it does not, or `secret_unavailable` when no
-/// secret is installed. Never throws across the boundary.
-fn fingerprint_verify(state: &FingerprintState, call: &Call<'_>) -> NativeResult<PhpValue> {
+/// secret is installed.
+fn fingerprint_verify(state: &FingerprintState, call: &Call<'_>) -> PhpResult<PhpValue> {
     let body = call.arg_value(1)?.bytes()?;
-    let fp = call.arg_value(2)?.string()?;
+    let fp = checked_arg(call, 2)?;
 
-    Ok(match state.verify(body, fp) {
+    Ok(match state.verify(body, &fp) {
         VerifyOutcome::Valid => protocol::ok_value([]),
         VerifyOutcome::Invalid => protocol::refused_value("fingerprint_invalid"),
         VerifyOutcome::SecretUnavailable => protocol::refused_value("secret_unavailable"),
@@ -1136,21 +1097,12 @@ fn fingerprint_verify(state: &FingerprintState, call: &Call<'_>) -> NativeResult
 ///
 /// Reads the kernel's figures for the whole process ([`memory::read`]) and the Rust
 /// heap counters; it takes no PHP value and holds nothing past the call.
-unsafe extern "C" fn zif_process_memory(execute_data: *mut c_void, return_value: *mut ReturnValue) {
-    // SAFETY: PHP supplies both pointers for this active native invocation.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |_call| Ok(memory::value(memory::read(), crate::alloc::counters())),
-        )
-    };
+fn process_memory(_call: &Call<'_>) -> PhpResult<PhpValue> {
+    Ok(memory::value(memory::read(), crate::alloc::counters()))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CStr;
     #[cfg(unix)]
     use std::io::{Read, Write};
     #[cfg(unix)]
@@ -1165,7 +1117,6 @@ mod tests {
     #[cfg(unix)]
     use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
-    use super::FUNCTIONS;
     #[cfg(unix)]
     use super::{
         Duration, Instant, reactor_close, reactor_consume_work, reactor_notify, reactor_unwatch,
@@ -1449,45 +1400,18 @@ mod tests {
         "ripht_offload_call",
     ];
 
-    /// Verifies that both static and closure-backed natives register in the
-    /// expected canonical order and cover all 27 runtime-floor functions.
     #[test]
     fn natives_register_in_contract_order() {
         let registered = ExtensionSet::new()
             .add(RuntimeFloorExtension)
             .build()
             .expect("the floor builds");
-        let plain: Vec<&str> = FUNCTIONS
-            .iter()
-            .map(|function| {
-                // SAFETY: every entry is built by `native()` from a `&'static CStr`,
-                // so the pointer is a non-null, process-lifetime, nul-terminated name.
-                let name = unsafe { CStr::from_ptr(function.registered_name()) };
-                name.to_str().expect("native names are ASCII")
-            })
-            .collect();
-        let owned: Vec<&str> = registered
+        let names: Vec<&str> = registered
             .owned_native_functions()
             .iter()
             .map(|function| function.name().to_str().expect("native names are ASCII"))
             .collect();
-        let in_contract_order = |names: &[&str]| {
-            CONTRACT_ORDER
-                .iter()
-                .filter(|name| names.contains(name))
-                .copied()
-                .collect::<Vec<_>>()
-        };
 
-        assert_eq!(plain.len(), 3);
-        assert_eq!(owned.len(), 24);
-        assert_eq!(plain, in_contract_order(&plain));
-        assert_eq!(owned, in_contract_order(&owned));
-        assert_eq!(registered.native_functions().len(), plain.len());
-        assert!(
-            CONTRACT_ORDER
-                .iter()
-                .all(|name| plain.contains(name) || owned.contains(name))
-        );
+        assert_eq!(names, CONTRACT_ORDER);
     }
 }

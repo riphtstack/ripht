@@ -229,6 +229,10 @@ async fn calls_return_bytes_and_name_their_failures(address: SocketAddr) -> Test
 
     assert_eq!(names["exists"], true, "{names}");
     assert_eq!(names["reply"], "case-blind", "{names}");
+    assert_eq!(
+        names["extra"], r"Ripht\Host\Native\call() expects at most 3 arguments, 4 given",
+        "{names}"
+    );
 
     Ok(())
 }
@@ -664,6 +668,13 @@ $result = match ($case) {
     'names' => [
         'exists' => function_exists('Ripht\Host\Native\call'),
         'reply' => \ripht\host\native\CALL('echo', 'case-blind'),
+        'extra' => (function (): string {
+            try {
+                return call('echo', 'x', 1.0, 'extra');
+            } catch (\ArgumentCountError $error) {
+                return $error->getMessage();
+            }
+        })(),
     ],
     'timeout' => (function (): array {
         $started = hrtime(true);
