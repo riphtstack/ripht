@@ -6,29 +6,26 @@
 
 - `Config::unknown_variables` lists unrecognized `RIPHT_*` environment
   variables.
+- `ProjectRoot::declared` returns the project directory as it was given, with
+  its links. For a link such as `current`, it follows the link to a new release.
+- `ConfigSourceSite::described` says in words where a setting came from.
 - `DotenvProblem` (`SpaceWithoutQuotes`, `TextAfterQuote`, `MissingQuote`,
-  `UnknownEscape`, `NulByte`, `NotUtf8`) and
-  `EnvVarInputError::{InvalidDotenvName, InvalidDotenvValue}`.
-- `PsrRoot` (replacing `Psr0Root` and `Psr4Root`).
+  `UnknownEscape`, `NulByte`, `NotUtf8`) names what is wrong in a `.env` file.
 
 ### Changed
 
-- `Project::discover` takes a path of only spaces as a directory with that name,
-  not as the current directory. An empty path is still the current directory.
 - **Breaking:** Merged `ripht_app::App` and `ProjectDescriptor` into
   `ripht_app::Project` (`ripht_app::Project` is what is on disk; `ripht::App`
   is the application you configure and run).
 - **Breaking:** `RiphtConfig` -> `Config`; `[runtime] store` -> `[build] store`;
   `RIPHT_RUNTIME_STORE` -> `RIPHT_BUILD_STORE`; `ConfigOverrides::runtime_store`
-  -> `build_store`; `Config::build_store(&self)` now returns `Option<&Path>`
-  with no default `.ripht/runtime/default`.
+  -> `build_store`. `Config::build_store` returns `Option<&Path>`: `None` when
+  no store is set.
 - **Breaking:** `PhpSelection::Builtin { explicit }` split into
   `PhpSelection::ExplicitBuiltin` and `PhpSelection::FallbackBuiltin`.
 - **Breaking:** `ApplicationPlan::{require_console -> console_entrypoint,
   require_web -> web_entrypoint, descriptor -> project}`.
 - **Breaking:** `VarError::NotUnicode` -> `VarError::NotUtf8`.
-- **Breaking:** `ConfigError` Display now formats keys, directories, and line
-  locations with `Display` instead of `Debug` formatting.
 - **Breaking:** `Config::address()` returns `SocketAddr` instead of `&str` and
   accepts IP addresses or `localhost` with a port (other hostnames are
   refused).
@@ -39,6 +36,13 @@
 - **Breaking:** `PsrRoot` replaces `Psr0Root` and `Psr4Root`;
   `EnvVarInputError::{InvalidDotenvName, InvalidDotenvValue}` replace
   `EnvVarInputError::InvalidFileEncoding`.
+- **Breaking:** `locate_composer_from` takes only the directory, and skips a
+  directory named `composer.json`.
+- **Breaking:** `DiscoveryError::ResolveCurrentDirectory` holds the `io::Error`
+  alone.
+- `ConfigError` messages write keys, directories and lines as plain text.
+- `Project::discover` takes a path of only spaces as a directory with that name.
+  An empty path is the current directory.
 - When neither `[app] public` nor `[app] front_controller` is explicitly set,
   `Config` defaults to the first of `public`, `web`, `htdocs`, and `www`
   containing `index.php` (falling back to `public` / `public/index.php`).
@@ -52,47 +56,47 @@
 - `Redactor` hides `PHP_AUTH_USER`, `PHP_AUTH_PW`, and `PHP_AUTH_DIGEST` in
   full, and treats names ending in `pw` as sensitive.
 
+### Removed
+
+- **Breaking:** `ConfigOverrides::entry_script`,
+  `ConfigError::ConflictingScripts` and `"config_scripts_conflict"`. Use
+  `front_controller`, relative to the application root.
+- **Breaking:** `ApplicationPlan::new`. Use `Project::into_plan`.
+- **Breaking:** `ProjectRoot::try_from_path`. `Project::discover` and
+  `Project::at` return the project, and `Project::root` its root.
+- **Breaking:** `ComposerProject::declares_requirement`. Search
+  `ComposerProject::requirements`.
+- **Breaking:** `DotenvFile::source`, `DotenvFile::is_required`,
+  `EntrypointPolicy::console_candidates` and
+  `EntrypointPolicy::public_root_candidates`, which returned the values passed
+  to the constructor.
+- **Breaking:** `discover_from`, `ProjectDiscovery`, `ProjectSelection` and
+  `ProjectCandidate`. `Project::discover` reads the Composer project at or above
+  a directory, and `Project::at` reads the one in it.
+- **Breaking:** `ComposerManifestMatch` and
+  `DiscoveryError::CurrentDirectoryNotDirectory`.
+- **Breaking:** `SourceIdentity`, `ApplicationPlan::with_source`,
+  `ApplicationPlan::source` and four `PlanError` variants:
+  `InvalidSourceFingerprint`, `InvalidSourceGeneration`, `SourceRootMismatch`
+  and `SourceAlreadyAttached`.
+- **Breaking:** `EnvVars::history` and `EnvVars::histories`. `EnvVars::get`
+  returns the value in effect, and `EnvVar::source` the layer that set it.
+- **Breaking:** `EnvVars::issues`, `EnvVarIssue`, `EnvVarIssueKind`,
+  `EnvVarIssueSeverity`, `EnvVarsBuilder::issue`,
+  `EnvVarsBuilder::duplicate_keys` and `DuplicateKeyPolicy`. A key set twice in
+  a `.env` file keeps its later value.
+- **Breaking:** `EnvVars::select`, `EnvVarSelection`, `EnvVarPattern`,
+  `EnvVarsView` and `EnvVarInputError::InvalidPattern`. Filter
+  `EnvVars::entries` instead.
+- **Breaking:** `RiphtConfig::to_toml_string` and `ConfigError::NotPortable`.
+  `Config::origin` names the layer that set a value.
+
 ### Fixed
 
 - Console script detection checks `.php` case-insensitively.
 - `[php.ini]` errors never print array values or sensitive directive values
   (including in `Debug`).
 - Unclosed `${` sequences in `.env` files scan in linear time.
-
-### Removed
-
-- `ConfigOverrides::entry_script`, `ConfigError::ConflictingScripts`, and
-  `"config_scripts_conflict"`; use app-relative `front_controller`.
-
-- `ApplicationPlan::new`. Use `Project::into_plan`.
-- `ProjectRoot::try_from_path`. `Project::discover` and `Project::at` return
-  the project root.
-- `ComposerProject::declares_requirement`. Search
-  `ComposerProject::requirements`.
-- `DotenvFile::source`, `DotenvFile::is_required`,
-  `EntrypointPolicy::console_candidates` and
-  `EntrypointPolicy::public_root_candidates`, which returned the values passed to
-  the constructor.
-- `discover_from`, `ProjectDiscovery`, `ProjectSelection` and
-  `ProjectCandidate`. `Project::discover` reads the Composer project at or above
-  a directory, and `Project::at` reads the one in it.
-- `ComposerManifestMatch`. `locate_composer_from` takes only the directory, and
-  skips a directory named `composer.json`.
-- `DiscoveryError::CurrentDirectoryNotDirectory`, and the path in
-  `DiscoveryError::ResolveCurrentDirectory`, which holds the `io::Error` alone.
-- `SourceIdentity`, `ApplicationPlan::with_source`, `ApplicationPlan::source`
-  and four `PlanError` variants: `InvalidSourceFingerprint`,
-  `InvalidSourceGeneration`, `SourceRootMismatch` and `SourceAlreadyAttached`.
-  Nothing read a plan's source identity.
-- `EnvVars::history` and `EnvVars::histories`. `EnvVars::get` returns the value
-  in effect, and `EnvVar::source` the layer that set it.
-- `EnvVars::issues`, `EnvVarIssue`, `EnvVarIssueKind`, `EnvVarIssueSeverity`,
-  `EnvVarsBuilder::issue`, `EnvVarsBuilder::duplicate_keys` and
-  `DuplicateKeyPolicy`. A key set twice in a `.env` file keeps its later value.
-- `EnvVars::select`, `EnvVarSelection`, `EnvVarPattern`, `EnvVarsView` and
-  `EnvVarInputError::InvalidPattern`. Filter `EnvVars::entries` instead.
-- `RiphtConfig::to_toml_string` and `ConfigError::NotPortable`.
-  `Config::origin` names the layer that set a value.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

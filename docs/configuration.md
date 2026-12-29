@@ -9,10 +9,10 @@ Two kinds of settings meet in a Ripht app. `ripht.toml` is Ripht's own: where th
 | `[app] public` | first of `public`, `web`, `htdocs`, `www` containing `index.php` (otherwise `public`) | the directory requests are served from |
 | `[app] front_controller` | `<public>/index.php` | the script that answers requests for paths that are not files |
 | `[php] build` | none | the PHP build `ripht use` selected (`"builtin"` is reserved for the PHP built into the executable and cannot be set in `[php] build`) |
-| `[build] store` | `$RIPHT_HOME/builds` (unset in `ripht.toml`) | where the project keeps PHP builds. On Windows, it holds the builds `ripht use` installs for Cargo; `ripht setup --from`, `ripht serve`, `ripht doctor` and `ripht ext` keep theirs in `<RIPHT_HOME>\runtimes`, which only `RIPHT_HOME` moves |
+| `[build] store` | `$RIPHT_HOME/builds` | where the project keeps PHP builds. On Windows, it holds the builds `ripht use` installs for Cargo; `ripht setup --from`, `ripht serve`, `ripht doctor` and `ripht ext` keep theirs in `<RIPHT_HOME>\runtimes`, which only `RIPHT_HOME` moves |
 | `[serve] address` | `127.0.0.1:8747` | the address `ripht serve` listens on (accepts an IP address or `localhost` with a port; other hostnames are refused) |
 | `[serve] workers` | 1 | the worker count when the program doesn't set one |
-| `[serve] write_timeout` | off | how long a connection's writes may stay stuck before it's closed, such as `"30s"` ([Serving](serving.md#what-each-setting-does)) |
+| `[serve] write_timeout` | `60s` | how long a client may take no bytes of its answers before its connection is closed, such as `"30s"` ([Serving](serving.md#what-each-setting-does)) |
 | `[serve.trace] include`, `exclude` | none | trace patterns for a served app |
 | `[php.ini]` | none | INI directives PHP starts with, such as `memory_limit = "512M"` |
 

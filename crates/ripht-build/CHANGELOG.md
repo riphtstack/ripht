@@ -17,44 +17,46 @@
 
 ### Changed
 
-- `RESOLVED_BUILD_LOCK_SCHEMA_VERSION` -> `RUNTIME_BUILD_LOCK_SCHEMA_VERSION`.
-- `RuntimeBuildLock::new` and `new_with_resolved_extensions` -> unified
-  `RuntimeBuildLock::new(recipe, provider, built_extensions, artifacts)`;
-  `RuntimeBuildLock::resolved_extensions` -> `built_extensions` (saved JSON key
-  `"resolved_extensions"` unchanged); `RuntimeBuildLock::{validate,
-  validate_recipe, validate_runtime_profile}` -> `{ensure_valid, ensure_recipe,
-  ensure_runtime_profile}`.
-- `RuntimeRecipe::validate` -> `ensure_valid`; `ApplicationCache::verify` ->
-  `ensure_valid`.
-- `BuildStore::gc(RuntimeGcOptions { dry_run })` ->
+- **Breaking:** `RESOLVED_BUILD_LOCK_SCHEMA_VERSION` ->
+  `RUNTIME_BUILD_LOCK_SCHEMA_VERSION`.
+- **Breaking:** `RuntimeBuildLock::new` and `new_with_resolved_extensions` ->
+  unified `RuntimeBuildLock::new(recipe, provider, built_extensions,
+  artifacts)`; `RuntimeBuildLock::resolved_extensions` -> `built_extensions`
+  (saved JSON key `"resolved_extensions"` unchanged);
+  `RuntimeBuildLock::{validate, validate_recipe, validate_runtime_profile}` ->
+  `{ensure_valid, ensure_recipe, ensure_runtime_profile}`.
+- **Breaking:** `RuntimeRecipe::validate` -> `ensure_valid`;
+  `ApplicationCache::verify` -> `ensure_valid`.
+- **Breaking:** `BuildStore::gc(RuntimeGcOptions { dry_run })` ->
   `BuildStore::clean(BuildCleanMode::{Apply, DryRun})`; `RuntimeGcReport` ->
   `BuildCleanReport` (`dry_run: bool` -> `mode: BuildCleanMode`, `retired` ->
   `removed`); `RuntimeGcKeepReason` -> `BuildKeepReason`; `RuntimeGcKept` ->
   `KeptBuild`; `RuntimeGcLeftover` -> `CleanLeftover`;
   `RuntimeGcLeftoverOutcome` -> `CleanLeftoverOutcome`.
-- `BuildStore::install(source, Option<mode>)` -> `BuildStore::install(source)`
-  plus `#[cfg(unix)] BuildStore::install_and_activate(source, mode)`.
-- `BuildStore::{acquire_lease, acquire_named, acquire_build, acquire_default,
-  lease_worker, generation_path}` -> `{lease_current, lease_named, lease_build,
-  lease_default, lease_build_worker, build_path}`.
-- `RuntimeActivationMode` -> `BuildActivationMode`; `RuntimePublicationOutcome`
-  -> `BuildPublicationOutcome`; `RuntimePublicationDisposition` ->
-  `BuildPublicationDisposition`; `RuntimePublicationInputsError` ->
-  `BuildPublicationInputsError`; `RuntimePublicationStoreError` ->
-  `BuildPublicationStoreError`; `RuntimeVerification` ->
-  `BuildVerificationMode`; `RuntimeSelectDisposition` ->
-  `BuildSelectDisposition`; `RuntimeSelectOutcome` -> `BuildSelectOutcome`;
+- **Breaking:** `BuildStore::install(source, Option<mode>)` ->
+  `BuildStore::install(source)` plus `#[cfg(unix)]
+  BuildStore::install_and_activate(source, mode)`.
+- **Breaking:** `BuildStore::{acquire_lease, acquire_named, acquire_build,
+  acquire_default, lease_worker, generation_path}` -> `{lease_current,
+  lease_named, lease_build, lease_default, lease_build_worker, build_path}`.
+- **Breaking:** `RuntimeActivationMode` -> `BuildActivationMode`;
+  `RuntimePublicationOutcome` -> `BuildPublicationOutcome`;
+  `RuntimePublicationDisposition` -> `BuildPublicationDisposition`;
+  `RuntimePublicationInputsError` -> `BuildPublicationInputsError`;
+  `RuntimePublicationStoreError` -> `BuildPublicationStoreError`;
+  `RuntimeVerification` -> `BuildVerificationMode`; `RuntimeSelectDisposition`
+  -> `BuildSelectDisposition`; `RuntimeSelectOutcome` -> `BuildSelectOutcome`;
   `RuntimeAssemblyError` -> `BuildTreeError`;
   `validate_runtime_publication_inputs` -> `ensure_build_publication_inputs`.
-- Error codes: `runtime_not_found` -> `build_not_found`;
+- **Breaking:** Error codes: `runtime_not_found` -> `build_not_found`;
   `runtime_identity_mismatch` -> `build_identity_mismatch`; `runtime_invalid` ->
   `build_invalid`; `runtime_not_ready` -> `build_not_ready`;
   `runtime_tree_invalid` -> `build_tree_invalid`; `runtime_build_failed` ->
   `build_failed`.
-- Surviving `static-php-cli` APIs grouped under `pub mod static_php_cli` without
-  the repeated `StaticPhpCli` prefix: `SourceBuild`, `SourceBuildError`
-  (`Cancelled` -> `Canceled`), `Source`, `SourceError`, `source_commit`,
-  `Output`, `OutputError`, `OutputReadError`, `read_output`,
+- **Breaking:** The `static-php-cli` APIs are in `pub mod static_php_cli`,
+  without the repeated `StaticPhpCli` prefix: `SourceBuild`,
+  `SourceBuildError` (`Cancelled` -> `Canceled`), `Source`, `SourceError`,
+  `source_commit`, `Output`, `OutputError`, `OutputReadError`, `read_output`,
   `source_build_lock`, `LicenseError` (`Bundle` -> `Notices`),
   `ingest_licenses`, `Prefix`, `PrefixError`, `PrefixIdentity`,
   `PlatformInputs`, `materialize_prefix`, `StagedPrefix`, `StageError`,
@@ -63,13 +65,12 @@
   `HostTargetError`, `import_craft`, `ImportedCraft`, `CraftImportError`,
   `render_craft`, `CraftRenderError`, `WindowsProvenanceError`,
   `record_windows_provenance`.
-- Error type renames in `static_php_cli`: `ProviderPlanError` ->
+- **Breaking:** Error type renames in `static_php_cli`: `ProviderPlanError` ->
   `CraftRenderError`, `ProviderExecutableError` -> `HostTargetError`, and
   `ProviderOutputError` -> `OutputError`.
-- User-facing `"StaticPHP"` / `"Static PHP CLI"` / `"SPC"` strings ->
-  `"static-php-cli"`; `"runtime generation"` / `"generation selector"` /
-  `"runtime store"` -> `"PHP build"` / `"build selector"` / `"build store"`.
-- **Breaking:** `CleanLeftoverOutcome` is no longer `Copy` and
+- Error messages say `static-php-cli`, `PHP build`, `build selector` and
+  `build store`.
+- **Breaking:** `CleanLeftoverOutcome` is not `Copy`, and
   `CleanLeftoverOutcome::code(&self)` borrows `self`.
 - **Breaking:** `static_php_cli::SourceError::next_command` takes
   `(repository, build_arguments)`.
@@ -82,8 +83,8 @@
 
 ### Fixed
 
-- Unrecognized files such as `.DS_Store` no longer fail store listing,
-  activation, or cleanup.
+- Store listing, activation and cleanup work with unrecognized files such as
+  `.DS_Store` in the store.
 - An interrupted transaction that wrote no intent record is discarded instead of
   blocking later commands.
 - Reinstalling a build whose directory became writable validates and restores
@@ -93,8 +94,8 @@
 - Looking up a build succeeds concurrently while another process activates it.
 - A damaged build already in the store reports `store_failed` naming its
   directory instead of blaming the incoming build.
-- Directory timestamp resets during staging (such as from backup tools) no
-  longer trigger `UnsafePath`.
+- Staging accepts a directory whose timestamps are reset meanwhile, such as by a
+  backup tool.
 - Unreadable `static-php-cli` checkouts surface Git's error message.
 - Unsupported extensions are rejected by name and `ext-zend-opcache` is
   accepted.
@@ -103,7 +104,8 @@
 
 ### Removed
 
-- Downloading static-php-cli: `acquire_reviewed_static_php_cli_provider`,
+- **Breaking:** Downloading static-php-cli:
+  `acquire_reviewed_static_php_cli_provider`,
   `bootstrap_reviewed_static_php_cli_provider`,
   `reuse_reviewed_static_php_cli_provider`, `reviewed_static_php_cli_provider`,
   `ReviewedStaticPhpCliProvider`, `ReviewedProviderAcquisitionTools`,
@@ -114,28 +116,29 @@
   `StaticPhpCliBootstrapOutput`, `StaticPhpCliBootstrapTools` and
   `StaticPhpCliCommandFailure`. `static_php_cli::SourceBuild`, with the
   `custom-build` feature, builds PHP from a static-php-cli checkout.
-- Running a static-php-cli executable: `StaticPhpCliProvider`,
+- **Breaking:** Running a static-php-cli executable: `StaticPhpCliProvider`,
   `StaticPhpCliBuildPlan`, `ProviderCommandPlan`, `ProviderCommandCancellation`,
   `ProviderCommandExecution`, `ProviderCommandExecutionError`,
   `ProviderCommandOutcome`, `ProviderCommandOutput`, `CapturedBuildTool` and
   `resolve_macos_developer_tool`. Use `static_php_cli::SourceBuild`.
-- Assembling a build from static-php-cli's output: `BuildAssembly`,
-  `BuildStore::build` and `RuntimeBuildError`. Use
+- **Breaking:** Assembling a build from static-php-cli's output:
+  `BuildAssembly`, `BuildStore::build` and `RuntimeBuildError`. Use
   `BuildTree::from_prefix_artifact`, then `BuildStore::install`.
-- Publishing into a store without `BuildStore`: `BuildPublicationStore`,
-  `BuildPublisher`, `BuildStage` and `RuntimePublicationError`. Use
-  `BuildStore::install`.
-- Activating a prefix: `activate_static_php_cli_prefix`,
+- **Breaking:** Publishing into a store without `BuildStore`:
+  `BuildPublicationStore`, `BuildPublisher`, `BuildStage` and
+  `RuntimePublicationError`. Use `BuildStore::install`.
+- **Breaking:** Activating a prefix: `activate_static_php_cli_prefix`,
   `StaticPhpCliPrefixActivation`, `StaticPhpCliPrefixActivationError` and
   `StaticPhpCliPrefixBackup`. `BuildStore::select` sets the default build.
-- Custom limits for running a prefix's PHP: `StaticPhpCliProbeExecution`,
-  `StaticPhpCliPrefix::open_with_execution` and
+- **Breaking:** Custom limits for running a prefix's PHP:
+  `StaticPhpCliProbeExecution`, `StaticPhpCliPrefix::open_with_execution` and
   `materialize_static_php_cli_prefix_with_execution`. Use
   `static_php_cli::Prefix::open` and `static_php_cli::materialize_prefix`, which
   allow 15 seconds and 1 MiB of output.
-- `ResolvedArtifact::representation`, `ResolvedArtifact::replay_sha256` and
-  `ResolvedArtifactRepresentation`. A build lock's JSON holds both fields.
-- Error variants:
+- **Breaking:** `ResolvedArtifact::representation`,
+  `ResolvedArtifact::replay_sha256` and `ResolvedArtifactRepresentation`. A
+  build lock's JSON holds both fields.
+- **Breaking:** Error variants:
   - `BuildStoreError::Selector`. `BuildSelector::parse` returns
     `BuildSelectorError`.
   - `StaticPhpCliPrefixError::{InvalidActivationIdentity,
@@ -149,8 +152,8 @@
     ReplayArtifactDigestMismatch, ReplayArtifactRead,
     ReplayDirectoryDigestMismatch, ReplayRecipe, SourceOverridesRequireStaging,
     UnexpectedReplayArtifact, UnsupportedBuildTarget, WorkingDirectory}`.
-- Error codes: `provider_output_invalid` from `RuntimeAssemblyError`, and
-  `selector_invalid` from `BuildStoreError`.
+- **Breaking:** Error codes: `provider_output_invalid` from
+  `RuntimeAssemblyError`, and `selector_invalid` from `BuildStoreError`.
 - **Breaking:** `ApplicationCache::remove_orphaned_stages`,
   `ApplicationManifest::php_extensions`, `BuildStore::show`,
   `BuildState::is_ready`, `BuildSelector::MINIMUM_LENGTH`,
