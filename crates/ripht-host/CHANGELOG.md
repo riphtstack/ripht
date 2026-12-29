@@ -70,9 +70,9 @@
   `HostSnapshot::phase()` and `ShutdownPhase::{admits_work, is_terminal}`).
 - **Breaking:** `RequestOutcome::Cancelled` -> `Canceled` (`"canceled"`);
   `HostFact::RequestTrace` -> `RequestTraced` (`request_trace` ->
-  `request_traced`); `PhpExecutionReport::php_success` -> `succeeded`; log
-  field `slot` -> `slot_id`; new field `trace_revision`; `"cancelling"` /
-  `"cancelled"` -> `"canceling"` / `"canceled"`.
+  `request_traced`); `PhpExecutionReport::php_success` -> `succeeded`; log field
+  `slot` -> `slot_id`, `selection_generation` -> `trace_revision`;
+  `"cancelling"` / `"cancelled"` -> `"canceling"` / `"canceled"`.
 - **Breaking:** `TraceSelection` -> `TracePatterns` (`new()` empty builder,
   `include()`, `exclude()`, `capture_types()`, plus `from_lists()`);
   `set_trace_selection` -> `set_trace_patterns`;
@@ -109,9 +109,11 @@
   `ProcessOutputBatch::{known -> is_known, captured -> is_captured, more ->
   has_more}`; `FailureCredentials::generation` -> `run_id`;
   `CapabilityError::receiver_consumed` -> `is_receiver_consumed`.
-- **Breaking:** Dropped `ManagedService*` prefix across all 21 exports in
-  `managed_service`; `Service::controller` -> `control`; `Control::generation`
-  -> `run_id`; `Status::generation` -> `run_id` (`forced` unchanged).
+- **Breaking:** `managed_service::{ManagedService -> Service,
+  ManagedServiceController -> Control}`, and the other 19 names of the module
+  lose the prefix `ManagedService`; `Service::controller` -> `control`;
+  `Control::generation` -> `run_id`; `Status::generation` -> `run_id` (`forced`
+  unchanged).
 - **Breaking:** Managed-service endpoint protocol v2 -> v3 with version-first
   decoding in both directions: `"generation"` -> `"run_id"`,
   `ErrorCode::WrongGeneration` -> `WrongRunId` (`"wrong_run_id"`),

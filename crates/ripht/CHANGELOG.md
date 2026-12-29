@@ -73,10 +73,10 @@
   - Cargo feature `native-functions` -> `native`.
   - `EmbedApp` -> `AppEmbedder`; `EmbedAppError` -> `EmbedError`;
     `AppRequestError` -> `RequestError`.
-  - `PhpFunctionError` -> `PhpNativeError` (variants: `InvalidFunction`,
-    `InvalidNamespace`, `InvalidParameter`, `ParameterCountMismatch`,
-    `DuplicateFunction`, `InvalidClass`, `InvalidMethod`);
-    `php_function::Handler` -> `Callable`.
+  - `PhpFunctionError` -> `PhpNativeError`, with the variants `{Name ->
+    InvalidFunction, Namespace -> InvalidNamespace, Parameter ->
+    InvalidParameter, Arity -> ParameterCountMismatch, Duplicate ->
+    DuplicateFunction, Class -> InvalidClass, Method -> InvalidMethod}`.
   - `EngineExtension` -> `Extension`; `ExtensionSet::extension` -> `add`;
     `ExtensionRegistry::declared` -> `capabilities`;
     `HostCallRegistry::handler`, `DuplexRegistry::endpoint`, and
@@ -156,7 +156,7 @@
     `HostFact::RequestTrace` -> `RequestTraced` (`request_trace` ->
     `request_traced`); `PhpExecutionReport::php_success` -> `succeeded`;
     `PoolConfigError::InvalidIdleTimeout` -> `IdleTimeoutRequired`; log field
-    `slot` -> `slot_id`; new field `trace_revision`.
+    `slot` -> `slot_id`, `selection_generation` -> `trace_revision`.
   - `ResolverConfig::{entry -> front_controller, router -> router_script,
     try_files: Vec<TryFile>}` (exported `TryFile`);
     `ResolverBuildError::{Entry* -> FrontController*, RouterNotAFile ->
@@ -166,8 +166,9 @@
     `is_tls`; `HostCalls::handler` -> `register`.
   - `ripht::host::{ManagedServiceExit -> Exit, ManagedServiceOutcome -> Outcome,
     ManagedServiceReadiness -> Readiness, ManagedServiceRefusal -> Refusal}`,
-    and the other names of `ripht::advanced::serve::managed_service` also lose
-    the prefix `ManagedService`; `service_endpoint` v3 renames
+    `ripht::advanced::serve::managed_service::{ManagedService -> Service,
+    ManagedServiceController -> Control}`, and the other names of that module
+    lose the prefix `ManagedService`; `service_endpoint` v3 renames
     (`ENDPOINT_GENERATION_ENV` -> `ENDPOINT_RUN_ID_ENV`, public `ErrorCode`,
     `Client::request_stop(Stop)`); `child_output::{Cancel -> CancelSignal, Woken
     -> OutputWait}`.

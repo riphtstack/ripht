@@ -23,8 +23,8 @@
   the reader of its standard error falls more than 4 MiB behind. The server
   never waits for that reader.
 - JSON keys: `builds[].made_by_newer_ripht` in `ripht builds --json`,
-  `downloads` and `leftovers[].detail` in `ripht clean --json`, and
-  `unknown_variables` in `ripht doctor --json`.
+  `downloads` and `leftovers[].detail` in `ripht clean --json`, `build_store` in
+  `ripht use --json`, and `unknown_variables` in `ripht doctor --json`.
 
 ### Changed
 
