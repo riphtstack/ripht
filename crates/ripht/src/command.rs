@@ -1183,8 +1183,12 @@ impl CommandStartup {
     }
 
     /// Builds a CLI [`SapiConfig`](ripht_php_sapi::SapiConfig) like
-    /// [`sapi_config`](Self::sapi_config), starting from `base`'s existing
-    /// settings while applying `-c` / `-n` and `-d` entries on top.
+    /// [`sapi_config`](Self::sapi_config), with `base`'s other settings kept and
+    /// `-c` / `-n` and `-d` entries applied on top.
+    ///
+    /// `php-cli`'s defaults replace those in `base`: its
+    /// [`ini_defaults`](ripht_php_sapi::SapiConfig::ini_defaults) and its
+    /// `display_errors` and `log_errors` entries are dropped.
     ///
     /// # Errors
     ///
