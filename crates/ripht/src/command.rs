@@ -1126,8 +1126,10 @@ pub fn exit_code(result: &ExecutionResult) -> u8 {
 /// Call it first in `main` and return the code it gives. A link to your program
 /// named `php` (`php.exe` on Windows) then takes the arguments that `php` takes,
 /// and `PHP_BINARY` is the path it was started by, so a tool that starts PHP
-/// again stays on the PHP in your program. A name with a version, such as
-/// `php8.5`, counts too. Under any other name this returns `None`.
+/// again stays on the PHP in your program. When it was started as plain `php`
+/// and `PATH` has no such program, `PHP_BINARY` is your program's own path. A
+/// name with a version, such as `php8.5`, counts too. Under any other name this
+/// returns `None`.
 ///
 /// Scripts run on plain PHP, without the functions, classes and settings your
 /// program registers. `php -S` ends with exit code 1: the development server is
