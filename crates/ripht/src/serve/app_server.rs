@@ -1450,7 +1450,7 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
         return ServeError::with_source(
             ServeErrorKind::WorkerNotReady,
             format!(
-                "PHP worker was not ready: {error}. It exited, timed out or wrote to stdout before its handshake: check its stderr for details."
+                "PHP worker was not ready: {error}. It exited, timed out, or wrote to stdout before its handshake: check its stderr for details."
             ),
             error,
         );
