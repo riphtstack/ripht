@@ -4,7 +4,6 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
-#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -70,30 +69,6 @@ impl Drop for ChildGuard {
             let _ = self.terminate(Duration::from_secs(2));
         }
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn extension_list_json_uses_a_leaf_local_flag() {
-    let temp = tempdir().unwrap();
-    let store = temp.path().join("runtime/default");
-    install_current_build(&store, write_bundle);
-
-    let output = support::ripht_command(temp.path())
-        .args([
-            "ext",
-            "list",
-            "--json",
-            "--build-store",
-            store.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(output.status.success());
-    let report = json_report(&output, "ext.list", true);
-    assert!(report["data"]["extensions"].is_array());
-    assert!(report["error"].is_null());
 }
 
 #[cfg(unix)]
@@ -191,61 +166,6 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
         String::from_utf8(text.stderr).unwrap(),
         format!("error: {message}\n{next_line}")
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn doctor_json_reports_a_missing_lock_file() {
-    let temp = tempdir().unwrap();
-    let store = temp.path().join("runtime/default");
-    install_current_build(&store, write_bundle);
-    let app = temp.path().join("app");
-    fs::create_dir(&app).unwrap();
-    fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
-
-    let output = support::ripht_command(temp.path())
-        .args([
-            "doctor",
-            "--json",
-            "--build-store",
-            store.to_str().unwrap(),
-            app.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let report = json_report(&output, "doctor", false);
-    assert_eq!(report["data"]["composer"]["status"], "failed");
-    assert_eq!(report["data"]["composer"]["lock"], "missing");
-}
-
-#[cfg(unix)]
-#[test]
-fn doctor_human_failures_use_stderr_without_profile_stdout() {
-    let temp = tempdir().unwrap();
-    let store = temp.path().join("runtime/default");
-    install_current_build(&store, write_bundle);
-    let app = temp.path().join("app");
-    fs::create_dir(&app).unwrap();
-    fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
-
-    let output = support::ripht_command(temp.path())
-        .args([
-            "doctor",
-            "--build-store",
-            store.to_str().unwrap(),
-            app.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Generate composer.lock"));
-    assert!(stderr.contains("ripht serve: PHP"));
-    assert_eq!(stderr.matches("error:").count(), 1);
 }
 
 #[cfg(unix)]
@@ -773,36 +693,6 @@ fn ext_check_without_composer_metadata_is_not_applicable() {
 
 #[cfg(unix)]
 #[test]
-fn ext_check_json_reports_a_missing_lock() {
-    let temp = tempdir().unwrap();
-    let store = temp.path().join("runtime/default");
-    install_current_build(&store, write_bundle);
-
-    let app = temp.path().join("app");
-    fs::create_dir(&app).unwrap();
-    fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
-
-    let output = support::ripht_command(temp.path())
-        .args([
-            "ext",
-            "check",
-            "--json",
-            "--build-store",
-            store.to_str().unwrap(),
-            app.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let report = json_report(&output, "ext.check", false);
-    assert_eq!(report["data"]["composer"]["status"], "failed");
-    assert_eq!(report["data"]["composer"]["lock"], "missing");
-    assert_eq!(report["error"]["code"], "composer_unsatisfied");
-}
-
-#[cfg(unix)]
-#[test]
 fn serve_json_redacts_external_composer_diagnostics() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1021,10 +911,13 @@ fn an_application_path_that_cannot_be_served_is_named_with_its_setting() {
 
 #[cfg(unix)]
 #[test]
-fn an_address_that_serve_cannot_listen_on_is_named() {
+fn an_address_that_serve_cannot_listen_on_is_named_before_a_worker_starts() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_build(&store, write_bundle);
+    let worker_marker = temp.path().join("worker-started.log");
+    install_current_build(&store, |generation| {
+        write_bundle_with_worker_marker(generation, Some(&worker_marker))
+    });
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
@@ -1047,6 +940,7 @@ fn an_address_that_serve_cannot_listen_on_is_named() {
         let stderr = String::from_utf8(output.stderr).unwrap();
         let expected = format!("The address {address} {reason}. Choose another with --address.");
         assert!(stderr.contains(&expected), "{stderr}");
+        assert!(!worker_marker.exists(), "{address}");
     }
 }
 
@@ -1074,54 +968,60 @@ fn doctor_names_the_option_of_a_path_it_cannot_request() {
 
 #[cfg(unix)]
 #[test]
-fn serve_rejects_a_missing_lock_before_binding() {
+fn a_missing_lock_file_fails_each_command_that_checks_it() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
     install_current_build(&store, write_bundle);
-
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
-    fs::write(app.join("composer.json"), r#"{"require":{"php":"^8.5"}}"#).unwrap();
+    fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
+    let run = |args: &[&str]| {
+        let output = support::ripht_command(temp.path())
+            .args(args)
+            .arg("--build-store")
+            .arg(&store)
+            .arg(&app)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        output
+    };
 
-    let output = support::ripht_command(temp.path())
-        .args([
-            "serve",
-            "--build-store",
-            store.to_str().unwrap(),
-            "--address",
-            "127.0.0.1:0",
-            app.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    for (command, args, code) in [
+        (
+            "ext.check",
+            &["ext", "check", "--json"][..],
+            "composer_unsatisfied",
+        ),
+        ("doctor", &["doctor", "--json"], "doctor_failed"),
+    ] {
+        let report = json_report(&run(args), command, false);
+        assert_eq!(report["data"]["composer"]["status"], "failed", "{command}");
+        assert_eq!(report["data"]["composer"]["lock"], "missing", "{command}");
+        assert_eq!(report["error"]["code"], code, "{command}");
+    }
 
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Generate composer.lock"));
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("listening"));
+    let doctor = run(&["doctor"]);
+    assert!(doctor.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&doctor.stderr);
+    assert!(stderr.contains("Generate composer.lock"), "{stderr}");
+    assert!(stderr.contains("ripht serve: PHP"), "{stderr}");
+    assert_eq!(stderr.matches("error:").count(), 1, "{stderr}");
 
-    let json_output = support::ripht_command(temp.path())
-        .args([
-            "serve",
-            "--log-format",
-            "json",
-            "--build-store",
-            store.to_str().unwrap(),
-            "--address",
-            "127.0.0.1:0",
-            app.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!json_output.status.success());
-    assert!(json_output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&json_output.stderr);
+    let serve = run(&["serve", "--address", "127.0.0.1:0"]);
+    assert!(serve.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&serve.stderr);
+    assert!(stderr.contains("Generate composer.lock"), "{stderr}");
+    assert!(!stderr.contains("listening"), "{stderr}");
+
+    let serve = run(&["serve", "--log-format", "json", "--address", "127.0.0.1:0"]);
+    assert!(serve.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&serve.stderr);
     let event = stderr
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find(|event| event["event"] == "server.error")
         .unwrap_or_else(|| panic!("no server.error event: {stderr}"));
-    assert_eq!(event["event"], "server.error");
     assert_eq!(event["error_code"], "serve_failed");
     assert_eq!(event["reason_code"], "composer_lock_missing");
     assert!(
@@ -1130,38 +1030,6 @@ fn serve_rejects_a_missing_lock_before_binding() {
             .unwrap()
             .contains("Generate composer.lock")
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn serve_binds_before_starting_workers() {
-    let temp = tempdir().unwrap();
-    let store = temp.path().join("runtime/default");
-    let worker_marker = temp.path().join("worker-started.log");
-    install_current_build(&store, |generation| {
-        write_bundle_with_worker_marker(generation, Some(&worker_marker))
-    });
-
-    let app = temp.path().join("app");
-    fs::create_dir_all(app.join("public")).unwrap();
-    fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
-
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = occupied.local_addr().unwrap().to_string();
-    let output = support::ripht_command(temp.path())
-        .args([
-            "serve",
-            "--build-store",
-            store.to_str().unwrap(),
-            "--address",
-            &address,
-            app.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    assert!(!worker_marker.exists());
 }
 
 #[cfg(unix)]
@@ -1283,7 +1151,7 @@ fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown()
 
 #[cfg(unix)]
 #[test]
-fn serve_starts_shutdown_before_an_active_request_finishes() {
+fn serve_stops_although_a_request_never_finishes() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
     install_current_build(&store, write_bundle);

@@ -24,7 +24,8 @@ use tokio::sync::oneshot;
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 type ControlSlot = Arc<Mutex<Option<WorkerRequestControl>>>;
 
-const CYCLES: usize = 50;
+/// A descriptor left open by each request shows in the second cycle.
+const CYCLES: usize = 10;
 const MARKERS: [&str; 4] = ["shutdown", "destructor", "ready", "release"];
 /// No passing test reaches it.
 const LIMIT: Duration = Duration::from_secs(30);
@@ -248,7 +249,7 @@ async fn prove_request_ends() -> Outcome {
     for end in ENDS {
         // Every deadline cycle takes the whole timeout.
         let (timeout, cycles) = if end == "deadline" {
-            (Duration::from_secs(3), CYCLES / 5)
+            (Duration::from_secs(3), 3)
         } else {
             (LIMIT, CYCLES)
         };

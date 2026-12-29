@@ -271,7 +271,7 @@ jobs:
 
       - name: Lint the build crates
         shell: pwsh
-        run: cargo clippy --locked -p ripht-build --features cli --all-targets -- -D warnings
+        run: cargo clippy --locked -p ripht-build -p ripht-runtime-manifest --features ripht-build/cli --all-targets -- -D warnings
 
       - name: Test the build crate
         shell: pwsh

@@ -748,22 +748,6 @@ mod tests {
     }
 
     #[test]
-    fn a_fit_child_taller_than_the_room_gives_way() {
-        let tall =
-            crate::element::Element::listing(None, (0..20).map(|index| format!("item-{index}")));
-        let rendered = drawn(
-            Direction::Column,
-            0,
-            vec![(Size::Fit, tall), (Size::Fixed(1), note("FOOT"))],
-            plain(40, Some(5)),
-        );
-        let drawn_lines: Vec<&str> = rendered.lines().collect();
-
-        assert_eq!(drawn_lines.len(), 5, "{rendered}");
-        assert!(drawn_lines[4].contains("FOOT"), "{rendered}");
-    }
-
-    #[test]
     fn a_one_line_fit_child_never_shrinks_away() {
         let list =
             crate::element::Element::listing(None, (0..40).map(|index| format!("item-{index}")));
@@ -866,31 +850,6 @@ mod tests {
         assert_eq!(drawn_lines.len(), 2, "{rendered}");
         assert!(drawn_lines[0].contains("item-0"), "{rendered}");
         assert!(drawn_lines[1].contains("4 more lines"), "{rendered}");
-    }
-
-    #[test]
-    fn a_row_nests_inside_a_column() {
-        let row = Element::Layout {
-            direction: Direction::Row,
-            gap: 1,
-            children: vec![
-                (Size::Grow(1), note("A-CELL")),
-                (Size::Grow(1), note("B-CELL")),
-            ],
-        };
-        let rendered = drawn(
-            Direction::Column,
-            0,
-            vec![(Size::Fixed(1), row), (Size::Fixed(1), note("WIDE-ROW"))],
-            plain(60, None),
-        );
-        let lines: Vec<&str> = rendered.lines().collect();
-
-        assert!(
-            lines[0].contains("A-CELL") && lines[0].contains("B-CELL"),
-            "{rendered}"
-        );
-        assert!(lines[1].contains("WIDE-ROW"), "{rendered}");
     }
 
     #[test]

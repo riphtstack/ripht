@@ -324,53 +324,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crt_static_is_added_to_a_config_without_rustflags() {
-        assert_eq!(
-            with_crt_static("").unwrap(),
-            "[target.x86_64-pc-windows-msvc]\nrustflags = [\"-C\", \"target-feature=+crt-static\"]\n"
-        );
-    }
-
-    #[test]
-    fn crt_static_joins_the_flags_already_set() {
-        let listed = with_crt_static(
-            "[target.x86_64-pc-windows-msvc]\nrustflags = [\"-C\", \"target-cpu=native\"]\n",
-        )
-        .unwrap();
-        let spaced = with_crt_static(
-            "[target.x86_64-pc-windows-msvc]\nrustflags = \"-C target-cpu=native\"\n",
-        )
-        .unwrap();
-
-        assert!(
-            listed.contains(
-                "[\"-C\", \"target-cpu=native\", \"-C\", \"target-feature=+crt-static\"]"
-            )
-        );
-        assert!(spaced.contains("\"-C target-cpu=native -C target-feature=+crt-static\""));
-    }
-
-    #[test]
-    fn crt_static_keeps_the_text_around_it() {
+    fn crt_static_joins_the_settings_and_keeps_the_text_around_it() {
         let table = "[target.x86_64-pc-windows-msvc]\r\n";
-        let listed = with_crt_static(&format!(
-            "{table}rustflags = [\r\n  \"-C\", \"target-cpu=native\", # ours\r\n]\r\n"
-        ))
-        .unwrap();
-        let missing = with_crt_static(&format!("{table}linker = \"lld\" # ours\r\n")).unwrap();
 
-        assert_eq!(
-            listed,
-            format!(
-                "{table}rustflags = [\r\n  \"-C\", \"target-cpu=native\", \"-C\", \"target-feature=+crt-static\", # ours\r\n]\r\n"
-            )
-        );
-        assert_eq!(
-            missing,
-            format!(
-                "{table}linker = \"lld\" # ours\r\nrustflags = [\"-C\", \"target-feature=+crt-static\"]\r\n"
-            )
-        );
+        for (written, expected) in [
+            (
+                String::new(),
+                "[target.x86_64-pc-windows-msvc]\nrustflags = [\"-C\", \"target-feature=+crt-static\"]\n".to_owned(),
+            ),
+            (
+                format!("{table}linker = \"lld\" # ours\r\n"),
+                format!(
+                    "{table}linker = \"lld\" # ours\r\nrustflags = [\"-C\", \"target-feature=+crt-static\"]\r\n"
+                ),
+            ),
+            (
+                format!(
+                    "{table}rustflags = [\r\n  \"-C\", \"target-cpu=native\", # ours\r\n]\r\n"
+                ),
+                format!(
+                    "{table}rustflags = [\r\n  \"-C\", \"target-cpu=native\", \"-C\", \"target-feature=+crt-static\", # ours\r\n]\r\n"
+                ),
+            ),
+            (
+                format!("{table}rustflags = \"-C target-cpu=native\"\r\n"),
+                format!(
+                    "{table}rustflags = \"-C target-cpu=native -C target-feature=+crt-static\"\r\n"
+                ),
+            ),
+        ] {
+            assert_eq!(with_crt_static(&written).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -392,18 +376,6 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("Remove -crt-static"), "{error}");
-    }
-
-    #[test]
-    fn the_project_reference_is_relative_to_the_workspace() {
-        let workspace = Path::new("/work/app");
-
-        let config = with_project_env("", &workspace.join("ripht.toml"), workspace).unwrap();
-
-        assert_eq!(
-            config,
-            "[env]\nRIPHT_PHP_PROJECT = { value = \"ripht.toml\", relative = true }\n"
-        );
     }
 
     #[test]

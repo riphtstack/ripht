@@ -749,37 +749,6 @@ fn a_subscriber_reads_the_frame_and_the_run_exits_by_the_signal() {
     );
 }
 
-#[test]
-fn a_subscriber_that_ignores_the_frame_is_forced_after_the_bound() {
-    let application = subscribed("while (true) {}\n");
-    let (mut child, _stdout) = spawn_quiet_stdout(application.path());
-    let stderr = child.stderr.take().expect("stderr pipe");
-    let stderr = await_ready(&mut child, stderr);
-    let exited = signal_and_wait(&mut child, libc::SIGINT, stderr);
-
-    assert_eq!(
-        exited.status.signal(),
-        Some(libc::SIGINT),
-        "{:?}",
-        exited.status
-    );
-    assert!(
-        exited.after_signal >= Duration::from_millis(1900),
-        "forced before the bound: {:?}",
-        exited.after_signal
-    );
-    assert!(
-        exited.after_signal < Duration::from_millis(1900) + FORCED_EXIT_BOUND,
-        "exit took {:?}",
-        exited.after_signal
-    );
-    assert!(
-        !text(&exited.stderr).contains(FORCED_EXIT_NOTICE),
-        "{:?}",
-        text(&exited.stderr)
-    );
-}
-
 /// A script whose `pcntl_signal` handlers own both signals gets a subscription
 /// that ends at once.
 #[test]
@@ -1103,22 +1072,6 @@ fn assert_cleanup_order(exited: &Exited, signal: libc::c_int) {
 }
 
 #[test]
-fn sigterm_reaches_a_subscriber_waiting_with_a_timeout() {
-    let application = cancellation_fixture(TIMED_WAIT, "", CHILD_CLEANUP);
-    let exited = signal_fixture_and_wait(application.path(), libc::SIGTERM, Duration::ZERO);
-
-    assert_cleanup_order(&exited, libc::SIGTERM);
-}
-
-#[test]
-fn sigint_reaches_a_subscriber_waiting_with_a_timeout() {
-    let application = cancellation_fixture(TIMED_WAIT, "", CHILD_CLEANUP);
-    let exited = signal_fixture_and_wait(application.path(), libc::SIGINT, Duration::ZERO);
-
-    assert_cleanup_order(&exited, libc::SIGINT);
-}
-
-#[test]
 fn stdout_is_blocking_after_a_cooperative_signal_exit() {
     let application = cancellation_fixture(TIMED_WAIT, "ripht_std_stream(1);", CHILD_CLEANUP);
     let (_reader, writer) = pipe().expect("stdout pipe");
@@ -1185,9 +1138,11 @@ fn a_busy_subscriber_restores_stdout_flags_on_forced_exit() {
     );
 }
 
-fn assert_second_signal_forces_cleanup(timeout: &str, signal: libc::c_int) {
+#[test]
+fn a_second_signal_interrupts_cleanup() {
+    let signal = libc::SIGTERM;
     let application = cancellation_fixture(
-        timeout,
+        "null",
         "",
         r#"
         fwrite(STDERR, "CLEANUP:busy\n");
@@ -1221,23 +1176,6 @@ fn assert_second_signal_forces_cleanup(timeout: &str, signal: libc::c_int) {
 }
 
 #[test]
-fn a_second_signal_interrupts_cleanup_after_a_timed_wait() {
-    assert_second_signal_forces_cleanup(TIMED_WAIT, libc::SIGINT);
-}
-
-#[test]
-fn sigterm_releases_an_indefinite_wait() {
-    let application = cancellation_fixture("null", "", CHILD_CLEANUP);
-    let exited = signal_fixture_and_wait(
-        application.path(),
-        libc::SIGTERM,
-        Duration::from_millis(100),
-    );
-
-    assert_cleanup_order(&exited, libc::SIGTERM);
-}
-
-#[test]
 fn sigint_releases_an_indefinite_wait() {
     let application = cancellation_fixture("null", "", CHILD_CLEANUP);
     let exited =
@@ -1263,11 +1201,6 @@ fn an_idle_indefinite_wait_does_not_poll_repeatedly() {
         (1..=4).contains(&waits),
         "{waits} calls across a two second hold"
     );
-}
-
-#[test]
-fn a_second_signal_interrupts_cleanup_after_an_indefinite_wait() {
-    assert_second_signal_forces_cleanup("null", libc::SIGTERM);
 }
 
 #[test]

@@ -332,16 +332,7 @@ async fn a_connection_that_sends_no_whole_request_is_closed() {
         .await
         .expect("server");
 
-    for (phase, sent) in [
-        ("nothing", &b""[..]),
-        ("half a request line", b"GET /asset"),
-        ("half a header", b"GET /asset.txt HTTP/1.1\r\nHost: local"),
-        ("half an HTTP/2 preface", b"PRI * HTTP/2.0\r\n\r\nS"),
-        (
-            "an HTTP/2 preface and no request",
-            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00",
-        ),
-    ] {
+    let closes_after = async |phase: &str, sent: &[u8]| {
         let started = Instant::now();
         let mut client = connect(&server).await;
 
@@ -354,16 +345,29 @@ async fn a_connection_that_sends_no_whole_request_is_closed() {
             (IDLE..IDLE + LATE).contains(&open),
             "{phase}: closed after {open:?}"
         );
-    }
+    };
+
+    tokio::join!(
+        closes_after("nothing", b""),
+        closes_after("half a request line", b"GET /asset"),
+        closes_after("half a header", b"GET /asset.txt HTTP/1.1\r\nHost: local"),
+        closes_after("half an HTTP/2 preface", b"PRI * HTTP/2.0\r\n\r\nS"),
+        closes_after(
+            "an HTTP/2 preface and no request",
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+        ),
+    );
 
     stop(server).await;
 }
 
+/// The write limit, which is shorter, does not run while it is idle.
 #[tokio::test]
 async fn an_answered_connection_is_closed_once_idle() {
     let temp = TempDir::new().expect("tempdir");
     let server = server(&temp)
-        .connection_idle_timeout(IDLE)
+        .connection_idle_timeout(IDLE * 2)
+        .write_timeout(IDLE)
         .start()
         .await
         .expect("server");
@@ -375,7 +379,7 @@ async fn an_answered_connection_is_closed_once_idle() {
 
     let open = started.elapsed();
 
-    assert!((IDLE * 4..IDLE * 4 + LATE).contains(&open), "{open:?}");
+    assert!((IDLE * 5..IDLE * 5 + LATE).contains(&open), "{open:?}");
 
     stop(server).await;
 }
@@ -453,18 +457,13 @@ async fn pings_keep_no_http2_connection_open() {
         .await
         .expect("server");
     let pings = frame(0x6, 0, 0, b"any data").repeat(4);
+    let download = http2_get("/large.bin");
 
-    for (phase, request) in [
-        ("without a request", Vec::new()),
-        (
-            "with a response it takes nothing of",
-            http2_get("/large.bin"),
-        ),
-    ] {
+    let closes = async |phase: &str, request: &[u8]| {
         let mut client = connect(&server).await;
 
         client.write_all(&http2_start()).await.expect("send");
-        client.write_all(&request).await.expect("send");
+        client.write_all(request).await.expect("send");
         tokio::time::timeout(IDLE + LATE, async {
             while client.write_all(&pings).await.is_ok() {
                 tokio::time::sleep(IDLE / 8).await;
@@ -472,7 +471,12 @@ async fn pings_keep_no_http2_connection_open() {
         })
         .await
         .unwrap_or_else(|_| panic!("a connection {phase} stayed open"));
-    }
+    };
+
+    tokio::join!(
+        closes("without a request", b""),
+        closes("with a response it takes nothing of", &download,),
+    );
 
     stop(server).await;
 }
@@ -693,13 +697,15 @@ async fn an_http2_client_that_reads_slowly_gets_everything() {
         .await
         .expect("server");
 
-    for path in ["/large.bin", "/whole"] {
+    let gets_everything = async |path: &str| {
         let started = Instant::now();
         let (_client, body, _connection) = http2_body(&server, path).await;
 
         assert_eq!(read_slowly(body).await, LARGE, "{path}");
         assert!(started.elapsed() > WRITE_TIMEOUT * 3);
-    }
+    };
+
+    tokio::join!(gets_everything("/large.bin"), gets_everything("/whole"));
 
     stop(server).await;
 }

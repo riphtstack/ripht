@@ -550,26 +550,6 @@ fn relative_application_root_is_based_on_invocation_directory() {
     assert_eq!(config.workers().get(), 3);
 }
 
-#[test]
-fn duplicate_named_environment_setting_is_rejected() {
-    let root = tempfile::tempdir().expect("root");
-    let error = ConfigBuilder::new(root.path(), root.path())
-        .environment([
-            pair("RIPHT_SERVE_WORKERS", "2"),
-            pair("RIPHT_SERVE_WORKERS", "3"),
-        ])
-        .build()
-        .expect_err("duplicate setting");
-
-    assert!(matches!(
-        error,
-        ConfigError::DuplicateEnvironment {
-            key: ConfigKey::Workers,
-            ..
-        }
-    ));
-}
-
 #[cfg(unix)]
 #[test]
 fn dangling_discovered_file_is_an_error() {

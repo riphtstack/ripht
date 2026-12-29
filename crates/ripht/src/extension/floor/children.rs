@@ -1302,33 +1302,23 @@ mod tests {
 
     #[test]
     fn a_preamble_round_trips() {
-        let frame = encode_preamble(AUTOLOAD, Some(b"key-bytes"), &defaults()).expect("bounded");
-        let preamble = read_preamble(&mut Cursor::new(frame)).expect("valid");
+        for (secret, ini) in [(Some(&b"key-bytes"[..]), host_ini()), (None, defaults())] {
+            let frame = encode_preamble(AUTOLOAD, secret, &ini).expect("bounded");
+            let preamble = read_preamble(&mut Cursor::new(frame)).expect("valid");
 
-        assert_eq!(
-            preamble,
-            Preamble {
-                program: Program {
-                    autoload: AUTOLOAD.to_vec(),
-                    entry: ENTRY.to_string(),
-                    ..Program::default()
-                },
-                secret: Some(b"key-bytes".to_vec()),
-                ini: defaults(),
-            }
-        );
-    }
-
-    #[test]
-    fn no_secret_crosses_as_an_empty_field() {
-        let frame = encode_preamble(AUTOLOAD, None, &defaults()).expect("bounded");
-
-        assert_eq!(
-            read_preamble(&mut Cursor::new(frame))
-                .expect("valid")
-                .secret,
-            None
-        );
+            assert_eq!(
+                preamble,
+                Preamble {
+                    program: Program {
+                        autoload: AUTOLOAD.to_vec(),
+                        entry: ENTRY.to_string(),
+                        ..Program::default()
+                    },
+                    secret: secret.map(<[u8]>::to_vec),
+                    ini,
+                }
+            );
+        }
     }
 
     /// The init frame PHP writes after the preamble must still be in the stream.
@@ -1347,11 +1337,13 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_version_is_refused() {
-        assert!(matches!(
-            read_preamble(&mut Cursor::new(body_with(VERSION + 1))),
-            Err(PreambleError::Version(version)) if version == VERSION + 1
-        ));
+    fn another_version_is_refused() {
+        for version in (1..VERSION).chain([VERSION + 1]) {
+            assert!(matches!(
+                read_preamble(&mut Cursor::new(body_with(version))),
+                Err(PreambleError::Version(refused)) if refused == version
+            ));
+        }
     }
 
     #[test]
@@ -1398,14 +1390,6 @@ mod tests {
         assert!(matches!(
             read_preamble(&mut Cursor::new(padded)),
             Err(PreambleError::Layout)
-        ));
-    }
-
-    #[test]
-    fn an_empty_stream_is_refused() {
-        assert!(matches!(
-            read_preamble(&mut Cursor::new(Vec::new())),
-            Err(PreambleError::Read(_))
         ));
     }
 
@@ -1457,16 +1441,6 @@ mod tests {
     }
 
     #[test]
-    fn an_older_frame_is_refused() {
-        for version in 1..VERSION {
-            assert!(matches!(
-                read_preamble(&mut Cursor::new(body_with(version))),
-                Err(PreambleError::Version(older)) if older == version
-            ));
-        }
-    }
-
-    #[test]
     fn the_host_identity_crosses_and_reaches_the_child_config() {
         let ini = InheritedIni::of(
             &SapiConfig::new()
@@ -1489,16 +1463,6 @@ mod tests {
         assert_eq!(config.server_software, "host/1");
     }
 
-    #[test]
-    fn an_unset_executable_location_stays_unset() {
-        assert_eq!(
-            defaults()
-                .child_config(SapiConfig::new())
-                .executable_location,
-            None
-        );
-    }
-
     fn host_ini() -> InheritedIni {
         InheritedIni::of(
             &SapiConfig::new()
@@ -1509,17 +1473,6 @@ mod tests {
                 .ignore_ini_errors(true)
                 .ini_path("/etc/host"),
         )
-    }
-
-    #[test]
-    fn host_ini_round_trips_through_the_preamble() {
-        let ini = host_ini();
-        let frame = encode_preamble(AUTOLOAD, None, &ini).expect("bounded");
-
-        assert_eq!(
-            read_preamble(&mut Cursor::new(frame)).expect("valid").ini,
-            ini
-        );
     }
 
     #[test]

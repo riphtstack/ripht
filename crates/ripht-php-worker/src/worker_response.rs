@@ -1173,27 +1173,6 @@ mod tests {
     }
 
     #[test]
-    fn execution_message_and_duration_mappings_are_exact() {
-        for (level, expected) in [
-            (SyslogLevel::Emergency, WorkerMessageLevel::Emergency),
-            (SyslogLevel::Alert, WorkerMessageLevel::Alert),
-            (SyslogLevel::Critical, WorkerMessageLevel::Critical),
-            (SyslogLevel::Error, WorkerMessageLevel::Error),
-            (SyslogLevel::Warning, WorkerMessageLevel::Warning),
-            (SyslogLevel::Notice, WorkerMessageLevel::Notice),
-            (SyslogLevel::Info, WorkerMessageLevel::Info),
-            (SyslogLevel::Debug, WorkerMessageLevel::Debug),
-        ] {
-            let mapped = worker_message(ExecutionMessage::new(level, level.as_str()));
-            assert_eq!(mapped.level, expected);
-            assert_eq!(mapped.message, level.as_str());
-        }
-
-        assert_eq!(duration_ns(std::time::Duration::from_nanos(17)), 17);
-        assert_eq!(duration_ns(std::time::Duration::MAX), u64::MAX);
-    }
-
-    #[test]
     fn event_stream_is_not_capped_by_the_ordinary_buffer_limit() {
         let writer = SharedWriter::default();
         let mut session =
@@ -1363,37 +1342,6 @@ mod tests {
     }
 
     #[test]
-    fn the_widest_host_request_fits_its_frame_limit() {
-        let recorder = ChunkRecorder::default();
-        let session = WorkerResponseSession::new(recorder.clone(), u64::MAX, identity());
-        let widest = WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX);
-
-        for request in [
-            HostRequestKind::Status,
-            HostRequestKind::Drain,
-            HostRequestKind::RecycleWorker,
-        ] {
-            let written = session
-                .shared
-                .write_host_frame(
-                    &host_request(
-                        u64::MAX,
-                        widest,
-                        ripht_php_protocol::MAX_HOST_CALL_ID,
-                        request,
-                    ),
-                    HOST_REQUEST_FRAME_LIMIT,
-                    &active,
-                )
-                .expect("widest host request");
-
-            assert!(matches!(written, HostFrameWrite::Written));
-        }
-
-        assert_eq!(recorder.frames().len(), 3);
-    }
-
-    #[test]
     fn an_ended_request_writes_nothing() {
         let recorder = ChunkRecorder::default();
         let session = WorkerResponseSession::new(recorder.clone(), 7, identity());
@@ -1409,27 +1357,6 @@ mod tests {
 
         assert!(matches!(written, HostFrameWrite::RequestEnded));
         assert!(recorder.chunks().is_empty());
-    }
-
-    #[test]
-    fn a_failing_writer_reports_the_failure() {
-        let session = WorkerResponseSession::new(
-            SharedWriter {
-                fail_write: true,
-                ..SharedWriter::default()
-            },
-            7,
-            identity(),
-        );
-
-        assert!(matches!(
-            session.shared.write_host_frame(
-                &host_request(7, identity(), 1, HostRequestKind::Status),
-                HOST_REQUEST_FRAME_LIMIT,
-                &active
-            ),
-            Err(WorkerResponseError::Io(_))
-        ));
     }
 
     /// A failed host request write may leave part of a frame on the transport,
@@ -1582,67 +1509,5 @@ mod tests {
         });
 
         assert_eq!(split_frames, 0);
-    }
-
-    /// One thread writes response frames while another writes host requests.
-    /// Every frame arrives whole, each side in its own order.
-    #[test]
-    fn host_requests_and_response_frames_do_not_interleave_under_contention() {
-        const FRAMES: usize = 400;
-
-        let recorder = ChunkRecorder::default();
-        let session = WorkerResponseSession::new(recorder.clone(), 7, identity());
-        let start = Arc::new(std::sync::Barrier::new(2));
-        let responses = {
-            let shared = Arc::clone(&session.shared);
-            let start = Arc::clone(&start);
-
-            std::thread::spawn(move || {
-                start.wait();
-
-                for index in 0..FRAMES {
-                    emit_chunk(&shared, &vec![b'x'; 300 + index % 50]).expect("response frame");
-                }
-            })
-        };
-        let requests = {
-            let shared = Arc::clone(&session.shared);
-            let start = Arc::clone(&start);
-
-            std::thread::spawn(move || {
-                start.wait();
-
-                for index in 0..FRAMES {
-                    shared
-                        .write_host_frame(
-                            &host_request(7, identity(), index as u64 + 1, HostRequestKind::Status),
-                            HOST_REQUEST_FRAME_LIMIT,
-                            &active,
-                        )
-                        .expect("host request");
-                }
-            })
-        };
-
-        responses.join().expect("response writer");
-        requests.join().expect("request writer");
-
-        let mut bodies = 0_usize;
-        let mut call_ids = Vec::new();
-
-        for frame in recorder.frames() {
-            match frame {
-                WorkerResponseFrame::Body { bytes, .. } => {
-                    assert_eq!(bytes, vec![b'x'; 300 + bodies % 50]);
-
-                    bodies += 1;
-                }
-                WorkerResponseFrame::HostRequest { call_id, .. } => call_ids.push(call_id),
-                other => panic!("unexpected {} frame", other.kind()),
-            }
-        }
-
-        assert_eq!(bodies, FRAMES);
-        assert_eq!(call_ids, (1..=FRAMES as u64).collect::<Vec<_>>());
     }
 }

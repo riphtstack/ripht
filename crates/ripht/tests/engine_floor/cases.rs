@@ -2224,7 +2224,11 @@ fn a_child_runs_the_program_of_its_parent_after_an_update(process: EngineProcess
         let copy = directory
             .path()
             .join(format!("program{}", env::consts::EXE_SUFFIX));
-        fs::copy(env::current_exe()?, &copy)?;
+        // macOS takes seconds to check a new file before it runs it, and Windows
+        // deletes no name of a file that still runs.
+        if cfg!(windows) || fs::hard_link(env::current_exe()?, &copy).is_err() {
+            fs::copy(env::current_exe()?, &copy)?;
+        }
         let copy = Command::new(copy)
             .env(COPY_ENV, "1")
             .stdin(Stdio::null())

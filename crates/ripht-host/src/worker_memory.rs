@@ -136,19 +136,6 @@ impl Default for SystemWorkerMemoryProbe {
 }
 
 impl SystemWorkerMemoryProbe {
-    #[cfg(test)]
-    fn with_readers<T, M>(start_tokens: T, memory_reader: M) -> Self
-    where
-        T: StartTokenReader + Send + 'static,
-        M: ProcessMemoryReader + Send + 'static,
-    {
-        Self {
-            start_tokens: Box::new(start_tokens),
-            memory_reader: Box::new(memory_reader),
-            registrations: HashMap::new(),
-        }
-    }
-
     /// Registers a worker, or leaves it unregistered when its start token
     /// cannot be read, so the next sample registers it again.
     fn register_one(&mut self, identity: WorkerIdentity) {
@@ -538,32 +525,27 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_registration_replaces_older_generations_and_prunes_dead_slots() {
-        let mut probe = SystemWorkerMemoryProbe::default();
-        for generation in 1..=100 {
-            let worker = identity(7, generation, generation as u32);
-            probe.registrations.insert(
-                worker.slot_id(),
-                RegistrationState::Registered(RegisteredWorker {
-                    identity: worker,
-                    start_token: generation,
-                }),
-            );
+    fn scripted_probe(
+        start_tokens: ScriptedStartTokens,
+        memory_reader: ScriptedMemoryReader,
+    ) -> SystemWorkerMemoryProbe {
+        SystemWorkerMemoryProbe {
+            start_tokens: Box::new(start_tokens),
+            memory_reader: Box::new(memory_reader),
+            registrations: HashMap::new(),
         }
+    }
 
-        assert_eq!(probe.registrations.len(), 1);
-        probe.registrations.insert(
-            8,
-            RegistrationState::Registered(RegisteredWorker {
-                identity: identity(8, 1, 101),
-                start_token: 1,
-            }),
-        );
-        probe.observe(&[identity(7, 100, 100)]);
+    #[test]
+    fn a_sample_forgets_workers_it_does_not_name() {
+        let live = identity(7, 1, 100);
+        let start_tokens = ScriptedStartTokens::new(std::iter::repeat_n(Ok(Some(1)), 4));
+        let mut probe = scripted_probe(start_tokens, ScriptedMemoryReader { result: Ok(1) });
+        probe.register(&[live, identity(8, 1, 101)]);
 
-        assert_eq!(probe.registrations.len(), 1);
-        assert!(probe.registrations.contains_key(&7));
+        probe.observe(&[live]);
+
+        assert!(probe.registrations.keys().eq([&7]));
     }
 
     struct ScriptedStartTokens {
@@ -600,7 +582,7 @@ mod tests {
     async fn a_worker_whose_identity_could_not_be_read_is_registered_by_the_next_sample() {
         let worker = identity(0, 1, 42);
         let known = || Ok(Some(100));
-        let probe = SystemWorkerMemoryProbe::with_readers(
+        let probe = scripted_probe(
             ScriptedStartTokens::new([Err("busy".to_string()), known(), known(), known()]),
             ScriptedMemoryReader { result: Ok(123) },
         );
@@ -625,7 +607,7 @@ mod tests {
         let worker = identity(0, 1, 42);
         let start_tokens = ScriptedStartTokens::new([Ok(Some(100)), Ok(Some(101))]);
         let memory_reader = ScriptedMemoryReader { result: Ok(1) };
-        let mut probe = SystemWorkerMemoryProbe::with_readers(start_tokens, memory_reader);
+        let mut probe = scripted_probe(start_tokens, memory_reader);
 
         probe.register(&[worker]);
         let observations = probe.observe(&[worker]);
@@ -648,7 +630,7 @@ mod tests {
         let worker = identity(0, 1, 42);
         let start_tokens = ScriptedStartTokens::new([Ok(Some(100)), Ok(Some(100)), Ok(Some(101))]);
         let memory_reader = ScriptedMemoryReader { result: Ok(1) };
-        let mut probe = SystemWorkerMemoryProbe::with_readers(start_tokens, memory_reader);
+        let mut probe = scripted_probe(start_tokens, memory_reader);
 
         probe.register(&[worker]);
         let observations = probe.observe(&[worker]);
@@ -671,7 +653,7 @@ mod tests {
         let worker = identity(0, 1, 42);
         let start_tokens = ScriptedStartTokens::new([Ok(Some(100)), Ok(Some(100)), Ok(Some(100))]);
         let memory_reader = ScriptedMemoryReader { result: Ok(0) };
-        let mut probe = SystemWorkerMemoryProbe::with_readers(start_tokens, memory_reader);
+        let mut probe = scripted_probe(start_tokens, memory_reader);
 
         probe.register(&[worker]);
         let observations = probe.observe(&[worker]);
@@ -682,22 +664,6 @@ mod tests {
                 reason: WorkerMemoryUnavailableReason::ZeroRss,
                 ..
             }]
-        ));
-    }
-
-    #[test]
-    fn matching_identity_before_and_after_allows_measurement() {
-        let worker = identity(0, 1, 42);
-        let start_tokens = ScriptedStartTokens::new([Ok(Some(100)), Ok(Some(100)), Ok(Some(100))]);
-        let memory_reader = ScriptedMemoryReader { result: Ok(123) };
-        let mut probe = SystemWorkerMemoryProbe::with_readers(start_tokens, memory_reader);
-
-        probe.register(&[worker]);
-        let observations = probe.observe(&[worker]);
-
-        assert!(matches!(
-            observations.as_slice(),
-            [WorkerMemoryObservation::Measured { rss_bytes: 123, .. }]
         ));
     }
 

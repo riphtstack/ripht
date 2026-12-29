@@ -17,7 +17,6 @@ use ripht_php_worker::{
     PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -29,8 +28,7 @@ const SIZES: [usize; 5] = [1, 8 * MIB, 31 * MIB, 33 * MIB, MAX_BODY_BYTES.get()]
 
 const BOUNDARY: &str = "between-the-parts";
 
-/// Responds with the digest of the upload, or with the upload itself, in one
-/// piece at the end or flushed piece by piece.
+/// Responds with the upload, in one piece at the end or flushed piece by piece.
 const SCRIPT: &str = r#"<?php
 
 declare(strict_types=1);
@@ -38,9 +36,6 @@ declare(strict_types=1);
 $upload = $_FILES['upload']['tmp_name'] ?? 'php://input';
 
 switch ($_SERVER['REQUEST_URI']) {
-    case '/digest':
-        echo hash_file('sha256', $upload);
-        break;
     case '/whole':
         readfile($upload);
         break;
@@ -140,25 +135,14 @@ async fn bodies_and_headers_arrive_whole() -> TestResult {
         let upload = &content[..size.min(room)];
         let file = [before.as_bytes(), upload, after.as_bytes()];
 
-        for (kind, parts, sent) in [
-            (
-                "application/octet-stream",
-                raw.as_slice(),
-                content.as_slice(),
-            ),
-            (&multipart(), file.as_slice(), upload),
+        for (path, kind, parts, sent) in [
+            ("/whole", "application/octet-stream", &raw[..], &content[..]),
+            ("/flushed", "application/octet-stream", &raw, &content),
+            ("/whole", &multipart(), &file, upload),
         ] {
-            let received = send(address, "/digest", kind, parts).await?;
-            assert_eq!(
-                (received.status, String::from_utf8(received.body)?),
-                (200, hex(&Sha256::digest(sent))),
-                "{size} bytes as {kind}"
-            );
-        }
-        for path in ["/whole", "/flushed"] {
-            let returned = send(address, path, "application/octet-stream", &raw).await?;
-            assert_eq!(returned.status, 200, "{size} bytes from {path}");
-            assert!(returned.body == content, "{size} bytes from {path}");
+            let returned = send(address, path, kind, parts).await?;
+            assert_eq!(returned.status, 200, "{size} bytes as {kind} from {path}");
+            assert!(returned.body == sent, "{size} bytes as {kind} from {path}");
         }
     }
 
@@ -174,7 +158,7 @@ async fn bodies_and_headers_arrive_whole() -> TestResult {
     let refused = exchange(
         address,
         format!(
-            "PUT /digest HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            "PUT /whole HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
             MAX_BODY_BYTES.get() + 1
         )
         .as_bytes(),

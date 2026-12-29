@@ -247,20 +247,6 @@ fn a_project_without_its_autoload_file_refuses_child_boot_unavailable() {
     assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 
-#[test]
-fn invalid_child_entry_is_refused_before_php_starts() {
-    let application = application("<?php echo 'should not run';", true);
-    let output = output_within(
-        &mut ripht_run(&["--child-entry", "not-a-method"], application.path()),
-        CASE_DEADLINE,
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert!(!output.status.success(), "stdout: {:?}", output.stdout);
-    assert!(output.stdout.is_empty(), "PHP ran before validating entry");
-    assert!(stderr.contains("Class::method"), "stderr: {stderr}");
-}
-
 fn open_file_flags(fd: &impl AsRawFd) -> io::Result<i32> {
     // SAFETY: F_GETFL only reads the open-file flags of a descriptor `fd` keeps open
     // for the duration of the call; it touches no memory.

@@ -12,9 +12,9 @@ use tracing_subscriber::prelude::*;
 use super::{
     ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
     RETAINED_RETRY_DELAY, Rolls, ShutdownScope, SlotEventContext, SpawnIntent, StopIntent,
-    StopRecord, Stopping, SupervisorRuntime, finalize_shutdown_lifecycle, flush_pending_spawns,
-    handle_slot_event, host_status, publish_status_if_changed, publish_terminal_shutdown,
-    send_stop, test_snapshot_origin,
+    StopRecord, Stopping, SupervisorDirective, SupervisorRuntime, apply_slot_event,
+    finalize_shutdown_lifecycle, flush_pending_spawns, host_snapshot, publish_status_if_changed,
+    publish_terminal_shutdown, send_stop,
 };
 use crate::access::ObserverLease;
 use crate::host::slot::{SlotCommand, SlotEvent};
@@ -26,7 +26,7 @@ use crate::host_call::HostCalls;
 use crate::logged_events::LoggedEvents;
 use crate::pool::{CompletionAction, ExitAction, Job, Lease, WorkerPool, WorkerStopReason};
 use crate::runtime::RuntimeError;
-use crate::status::HostSnapshotPublication;
+use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
 use crate::stream::StreamHub;
 use crate::traced_slots::TracedSlots;
 use crate::worker_memory::WorkerMemoryProbe;
@@ -36,7 +36,8 @@ use crate::{
     ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerMemoryPolicy, WorkerState,
     fact_channel,
 };
-use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
+use ripht_php_protocol::{FrameBytes, HostDecision, HostRefusal, WorkerIdentity};
+use serde::Serialize;
 #[cfg(unix)]
 use {
     super::{Supervisor, cleanup_bootstrap_children},
@@ -78,7 +79,25 @@ fn test_streams() -> StreamHub {
     StreamHub::new(MaintenanceWake::channel().0)
 }
 
-#[cfg(all(test, unix))]
+fn host_status<P>(pool: &WorkerPool<P>) -> HostSnapshotPublication {
+    HostSnapshotPublication::Snapshot(Arc::new(host_snapshot(
+        pool,
+        0,
+        &test_streams(),
+        HostSnapshotOrigin::allocate().initial_cursor(),
+    )))
+}
+
+async fn handle_slot_event<P: Serialize + FrameBytes + Send + Sync + 'static>(
+    event: SlotEvent<P>,
+    context: SlotEventContext<'_, P>,
+) -> SupervisorDirective {
+    let mut directive = SupervisorDirective::None;
+    apply_slot_event(event, context, &mut directive).await;
+    directive
+}
+
+#[cfg(unix)]
 fn published_phase(status: &watch::Receiver<HostSnapshotPublication>) -> Option<ShutdownPhase> {
     match &*status.borrow() {
         HostSnapshotPublication::Snapshot(snapshot) => Some(snapshot.phase()),
@@ -385,7 +404,7 @@ fn deadline_runtime(
         status_tx,
         facts: test_fact_publisher(),
         background_failures,
-        snapshot_origin: test_snapshot_origin(),
+        snapshot_origin: HostSnapshotOrigin::allocate(),
         streams: test_streams(),
         drain: Drain::new(MaintenanceWake::channel().0),
         capacity: AdmissionCapacity::new(1),
@@ -467,7 +486,7 @@ fn unchanged_status_is_not_published() {
         &test_fact_publisher(),
         &pool,
         &test_background_failures(),
-        &test_snapshot_origin(),
+        &HostSnapshotOrigin::allocate(),
         &test_streams(),
     );
 
@@ -486,7 +505,7 @@ fn first_complete_status_uses_initial_revision() {
         &test_fact_publisher(),
         &pool,
         &test_background_failures(),
-        &test_snapshot_origin(),
+        &HostSnapshotOrigin::allocate(),
         &test_streams(),
     );
 
@@ -510,7 +529,7 @@ fn background_failure_commits_in_the_next_snapshot_revision() {
         &test_fact_publisher(),
         &pool,
         &failures,
-        &test_snapshot_origin(),
+        &HostSnapshotOrigin::allocate(),
         &test_streams(),
     );
 
@@ -545,7 +564,7 @@ fn maintenance_wakes_coalesce_while_failure_state_remains_durable() {
 #[test]
 fn revision_exhaustion_replaces_the_cached_snapshot_with_a_typed_failure() {
     let mut pool = WorkerPool::<()>::from_fixed(test_config()).expect("fixed pool");
-    let exhausted_cursor = HostSnapshotCursor::maximum(test_snapshot_origin());
+    let exhausted_cursor = HostSnapshotCursor::maximum(HostSnapshotOrigin::allocate());
     let exhausted = HostSnapshot::new(
         exhausted_cursor.clone(),
         ShutdownPhase::Running,
@@ -566,7 +585,7 @@ fn revision_exhaustion_replaces_the_cached_snapshot_with_a_typed_failure() {
         &test_fact_publisher(),
         &pool,
         &test_background_failures(),
-        &test_snapshot_origin(),
+        &HostSnapshotOrigin::allocate(),
         &test_streams(),
     );
 
@@ -592,7 +611,7 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
         &facts,
         &pool,
         &test_background_failures(),
-        &test_snapshot_origin(),
+        &HostSnapshotOrigin::allocate(),
         &test_streams(),
     );
     let worker = match subscriber.try_receive().expect("worker fact") {
@@ -613,7 +632,7 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
         &facts,
         &pool,
         &test_background_failures(),
-        &test_snapshot_origin(),
+        &HostSnapshotOrigin::allocate(),
         &test_streams(),
     );
 
@@ -662,7 +681,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
         capacity: AdmissionCapacity::new(2),
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
-        snapshot_origin: test_snapshot_origin(),
+        snapshot_origin: HostSnapshotOrigin::allocate(),
         streams: test_streams(),
         drain: Drain::new(MaintenanceWake::channel().0),
     };
@@ -732,7 +751,7 @@ async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_
         capacity: AdmissionCapacity::new(2),
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
-        snapshot_origin: test_snapshot_origin(),
+        snapshot_origin: HostSnapshotOrigin::allocate(),
         streams: test_streams(),
         drain: Drain::new(MaintenanceWake::channel().0),
     };

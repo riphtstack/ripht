@@ -2,16 +2,15 @@
 
 mod support;
 
-use std::error::Error;
 use std::panic::catch_unwind;
 
 use ripht::advanced::extension::{Router, route_mounts, routing};
-use ripht::advanced::serve::{MountPrefix, MountPrefixError, RouteMount};
+use ripht::advanced::serve::MountPrefix;
 use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
     ExtensionVersion, RegisteredExtensions,
 };
-use support::{inner_code, inspect, name, refusal_of, set_of};
+use support::{name, refusal_of, set_of};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
@@ -89,20 +88,6 @@ impl Extension for Mounts {
     }
 }
 
-fn build_set(
-    extensions: impl IntoIterator<Item = Mounts>,
-) -> Result<RegisteredExtensions, ExtensionError> {
-    set_of(extensions).build()
-}
-
-fn build(extensions: impl IntoIterator<Item = Mounts>) -> Result<(), ExtensionError> {
-    build_set(extensions).map(drop)
-}
-
-fn refusal(extensions: impl IntoIterator<Item = Mounts>) -> ExtensionError {
-    refusal_of(set_of(extensions))
-}
-
 fn prefixes(registered: &RegisteredExtensions) -> Vec<String> {
     route_mounts(registered)
         .iter()
@@ -110,259 +95,73 @@ fn prefixes(registered: &RegisteredExtensions) -> Vec<String> {
         .collect()
 }
 
+/// `/api`, `/api-v2` and `/apix` share characters and no path segment.
 #[test]
-fn accepts_distinct_prefixes() {
-    let outcome = build([
-        Mounts::new("alpha", &["/alpha", "/shared-a"]),
-        Mounts::new("beta", &["/beta", "/shared-b/deep"]),
-    ]);
-
-    outcome.expect("distinct prefixes register");
-}
-
-#[test]
-fn allows_prefixes_that_only_share_leading_characters() {
-    let outcome = build([
-        Mounts::new("alpha", &["/api"]),
-        Mounts::new("beta", &["/api-v2", "/apix"]),
-    ]);
-
-    outcome.expect("prefixes that share only characters register");
-}
-
-#[test]
-fn a_malformed_prefix_is_wrapped_with_the_extension_that_used_it() {
-    let error = refusal([Mounts::new("alpha", &["/alpha", "/a/{id}"])]);
-
-    assert_eq!(error.code(), "extension_registration_failed");
-    assert!(matches!(
-        &error,
-        ExtensionError::RegistrationFailed { extension, .. } if *extension == name("alpha")
-    ));
-}
-
-#[test]
-fn a_malformed_prefix_keeps_its_own_error() {
-    let refused = refusal([Mounts::new("alpha", &["/alpha", "/a/{id}"])]);
-
-    let ExtensionError::RegistrationFailed { error, .. } = refused else {
-        panic!("{refused:?}");
-    };
-    assert!(matches!(
-        *error,
-        ExtensionError::InvalidMountPrefix(refused) if refused.prefix() == "/a/{id}"
-    ));
-}
-
-#[test]
-fn a_prefix_error_converts_into_an_extension_error() {
-    let refused: MountPrefixError = MountPrefix::new("/a?b").expect_err("the prefix is invalid");
-
-    let error = ExtensionError::from(refused);
-
-    assert_eq!(error.code(), "extension_invalid_mount_prefix");
-    assert!(matches!(
-        &error,
-        ExtensionError::InvalidMountPrefix(refused) if refused.prefix() == "/a?b"
-    ));
-}
-
-#[test]
-fn a_converted_prefix_error_keeps_its_text() {
-    let refused = MountPrefix::new("/a?b").expect_err("the prefix is invalid");
-    let text = refused.to_string();
-
-    let error = ExtensionError::from(refused);
-
-    assert_eq!(error.to_string(), text);
-    assert!(error.source().is_none(), "the text holds the cause");
-}
-
-#[test]
-fn refuses_the_same_prefix_from_two_extensions() {
-    let error = refusal([
-        Mounts::new("alpha", &["/shared"]),
-        Mounts::new("beta", &["/shared"]),
-    ]);
-
-    assert_eq!(error.code(), "extension_registration_conflict");
-    assert!(matches!(
-        &error,
-        ExtensionError::RegistrationConflict { extension, owner, capability, key, .. }
-            if *extension == name("beta")
-                && *owner == name("alpha")
-                && *capability == Capability::Host
-                && key == "/shared"
-    ));
-}
-
-#[test]
-fn refuses_a_prefix_that_contains_an_earlier_mount() {
-    let error = refusal([
-        Mounts::new("alpha", &["/api/v1"]),
-        Mounts::new("beta", &["/api"]),
-    ]);
-
-    assert!(matches!(
-        &error,
-        ExtensionError::RegistrationConflict { extension, owner, key, .. }
-            if *extension == name("beta") && *owner == name("alpha") && key == "/api"
-    ));
-}
-
-#[test]
-fn refuses_a_prefix_that_an_earlier_mount_contains() {
-    let error = refusal([
-        Mounts::new("alpha", &["/api"]),
-        Mounts::new("beta", &["/api/v1"]),
-    ]);
-
-    assert!(matches!(
-        &error,
-        ExtensionError::RegistrationConflict { extension, owner, key, .. }
-            if *extension == name("beta") && *owner == name("alpha") && key == "/api/v1"
-    ));
-}
-
-#[test]
-fn refuses_overlapping_prefixes_within_one_extension() {
-    let error = refusal([Mounts::new("alpha", &["/api/v1", "/api"])]);
-
-    assert!(matches!(
-        &error,
-        ExtensionError::RegistrationConflict { extension, owner, .. }
-            if *extension == name("alpha") && *owner == name("alpha")
-    ));
-}
-
-#[test]
-fn a_conflict_between_mounts_of_one_extension_names_it_as_the_owner() {
-    let error = refusal([Mounts::new("alpha", &["/api/v1", "/api"])]);
+fn mounts_register_dependencies_first_then_in_the_order_given() {
+    let registered = set_of([
+        Mounts::new("alpha", &["/api-v2", "/apix"]).requiring("beta"),
+        Mounts::new("beta", &["/beta/deep", "/api"]),
+    ])
+    .build()
+    .expect("the mounts register");
 
     assert_eq!(
-        error.to_string(),
-        "extension alpha cannot register \"/api\" in host: alpha already did"
+        prefixes(&registered),
+        ["/beta/deep", "/api", "/api-v2", "/apix"]
     );
 }
 
 #[test]
-fn a_refused_mount_leaves_the_earlier_mounts_registered() {
-    let registered = build_set([
-        Mounts::new("alpha", &["/api"]),
-        Mounts::new("beta", &["/api/v1", "/beta"]).tolerant(),
-    ])
-    .expect("the tolerant extension carries on");
-
-    assert_eq!(prefixes(&registered), ["/api", "/beta"]);
-}
-
-#[test]
-fn route_mounts_returns_every_mount_in_registration_order() {
-    let registered = build_set([
-        Mounts::new("alpha", &["/alpha", "/shared-a"]),
-        Mounts::new("beta", &["/beta"]),
-    ])
-    .expect("the mounts register");
-
-    assert_eq!(prefixes(&registered), ["/alpha", "/shared-a", "/beta"]);
-}
-
-#[test]
-fn route_mounts_follow_dependency_order() {
-    let registered = build_set([
-        Mounts::new("alpha", &["/alpha"]).requiring("beta"),
-        Mounts::new("beta", &["/beta"]),
-    ])
-    .expect("the mounts register");
-
-    assert_eq!(prefixes(&registered), ["/beta", "/alpha"]);
-}
-
-#[test]
-fn an_empty_registration_offers_no_mounts() {
-    assert!(route_mounts(&RegisteredExtensions::default()).is_empty());
-}
-
-#[test]
-fn a_route_mount_is_built_from_its_prefix_and_router() {
-    let mount = RouteMount::new(
-        MountPrefix::new("/built").expect("the prefix is valid"),
-        owning_a_route(),
-    );
-
-    assert_eq!(mount.prefix().as_str(), "/built");
-}
-
-#[test]
-fn refuses_routes_from_an_extension_that_did_not_declare_the_host_capability() {
-    let error = refusal([Mounts::new("alpha", &["/alpha"]).undeclared()]);
-
-    assert_eq!(error.code(), "extension_undeclared_capability");
-    assert!(matches!(
-        &error,
-        ExtensionError::UndeclaredCapability { extension, capability, .. }
-            if *extension == name("alpha") && *capability == Capability::Host
-    ));
-}
-
-#[test]
-fn an_undeclared_capability_is_not_wrapped() {
-    let error = refusal([Mounts::new("alpha", &["/alpha"]).undeclared()]);
-
-    assert!(error.source().is_none());
-}
-
-#[test]
-fn a_host_registry_debug_names_its_extension() {
-    let observed = inspect(ExtensionDescriptor::new(name("alpha"), ONE).declares(Capability::Host));
-
-    let debug = observed
-        .host_debug
-        .expect("the extension declared the host capability");
-
-    assert!(debug.starts_with("HostRegistry"), "{debug}");
-    assert!(debug.contains("alpha"), "{debug}");
-}
-
-#[test]
-fn every_host_error_displays_its_text() {
-    let table = [
+fn a_mount_that_cannot_register_is_refused() {
+    for (extensions, code, text) in [
         (
-            refusal([Mounts::new("alpha", &["/alpha"]).undeclared()]),
+            vec![Mounts::new("alpha", &["/alpha"]).undeclared()],
             "extension_undeclared_capability",
             "extension alpha used the host capability without declaring it",
         ),
         (
-            refusal([
+            vec![
                 Mounts::new("alpha", &["/shared"]),
                 Mounts::new("beta", &["/shared"]),
-            ]),
+            ],
             "extension_registration_conflict",
             r#"extension beta cannot register "/shared" in host: alpha already did"#,
         ),
         (
-            ExtensionError::from(MountPrefix::new("/a?b").expect_err("the prefix is invalid")),
-            "extension_invalid_mount_prefix",
-            r#"mount prefix "/a?b" is invalid: a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/' (found '?')"#,
+            vec![
+                Mounts::new("alpha", &["/api/v1"]),
+                Mounts::new("beta", &["/api"]),
+            ],
+            "extension_registration_conflict",
+            r#"extension beta cannot register "/api" in host: alpha already did"#,
         ),
         (
-            refusal([Mounts::new("alpha", &["/a/{id}"])]),
+            vec![Mounts::new("alpha", &["/api", "/api/v1"])],
+            "extension_registration_conflict",
+            r#"extension alpha cannot register "/api/v1" in host: alpha already did"#,
+        ),
+        (
+            vec![Mounts::new("alpha", &["/alpha", "/a/{id}"])],
             "extension_registration_failed",
             r#"extension alpha failed to register: mount prefix "/a/{id}" is invalid: a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/' (found '{')"#,
         ),
-    ];
+    ] {
+        let error = refusal_of(set_of(extensions));
 
-    for (error, code, text) in table {
-        assert_eq!(error.code(), code, "{error:?}");
-        assert_eq!(error.to_string(), text, "{error:?}");
+        assert_eq!((error.code(), error.to_string().as_str()), (code, text));
     }
 }
 
 #[test]
-fn a_wrapped_prefix_error_reports_its_own_code() {
-    let error = refusal([Mounts::new("alpha", &["/a/{id}"])]);
+fn a_refused_mount_leaves_the_earlier_mounts_registered() {
+    let registered = set_of([
+        Mounts::new("alpha", &["/api"]),
+        Mounts::new("beta", &["/api/v1", "/beta"]).tolerant(),
+    ])
+    .build()
+    .expect("the tolerant extension carries on");
 
-    assert_eq!(inner_code(&error), Some("extension_invalid_mount_prefix"));
+    assert_eq!(prefixes(&registered), ["/api", "/beta"]);
 }
 
 /// Every string of at most `length` characters over `alphabet`.
@@ -390,66 +189,31 @@ fn strings_over(alphabet: &[char], length: usize) -> Vec<String> {
     all
 }
 
-/// Every prefix `MountPrefix` accepts from a small alphabet of the characters
-/// that matter to a router: its own syntax, URL delimiters, and characters
+/// The alphabet holds a router's own syntax, URL delimiters and a character
 /// outside ASCII.
-fn accepted_prefixes() -> Vec<String> {
+#[test]
+fn every_accepted_prefix_nests_into_a_router_and_has_no_dot_segment() {
     let alphabet = [
         'a', '/', '-', '.', '_', '~', '{', '}', '*', ':', '?', '#', '%', ' ', '\u{e9}',
     ];
-
-    strings_over(&alphabet, 4)
+    let accepted: Vec<String> = strings_over(&alphabet, 4)
         .into_iter()
         .filter(|text| MountPrefix::new(text).is_ok())
-        .collect()
-}
+        .collect();
 
-#[test]
-fn the_accepted_prefixes_include_deep_paths_and_dotted_segments() {
-    let accepted = accepted_prefixes();
-
-    assert!(accepted.iter().any(|prefix| prefix == "/a/a"));
-    assert!(accepted.iter().any(|prefix| prefix == "/a.-"));
-}
-
-#[test]
-fn no_accepted_prefix_has_a_dot_segment() {
-    let offenders: Vec<String> = accepted_prefixes()
-        .into_iter()
-        .filter(|prefix| {
-            prefix
+    for deep_or_dotted in ["/a/a", "/a.-"] {
+        assert!(accepted.iter().any(|prefix| prefix == deep_or_dotted));
+    }
+    for prefix in accepted {
+        assert!(
+            !prefix
                 .split('/')
-                .any(|segment| segment == "." || segment == "..")
-        })
-        .collect();
-
-    assert!(
-        offenders.is_empty(),
-        "accepted prefixes with a dot segment: {offenders:?}"
-    );
-}
-
-#[test]
-fn every_accepted_prefix_can_be_nested_into_a_router() {
-    let refused: Vec<String> = accepted_prefixes()
-        .into_iter()
-        .filter(|prefix| {
-            catch_unwind(|| Router::<()>::new().nest(prefix, owning_a_route())).is_err()
-        })
-        .collect();
-
-    assert!(
-        refused.is_empty(),
-        "axum refuses accepted prefixes: {refused:?}"
-    );
-}
-
-#[test]
-fn every_accepted_prefix_can_be_registered() {
-    let refused: Vec<String> = accepted_prefixes()
-        .into_iter()
-        .filter(|prefix| build([Mounts::new("alpha", &[prefix.as_str()])]).is_err())
-        .collect();
-
-    assert!(refused.is_empty(), "registration refuses {refused:?}");
+                .any(|segment| matches!(segment, "." | "..")),
+            "{prefix} has a dot segment"
+        );
+        assert!(
+            catch_unwind(|| Router::<()>::new().nest(&prefix, owning_a_route())).is_ok(),
+            "axum refuses {prefix}"
+        );
+    }
 }

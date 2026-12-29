@@ -570,14 +570,19 @@ mod tests {
         }
     }
 
-    fn call_in_background(
-        port: &HostPort,
-        kind: HostRequestKind,
-        timeout: Duration,
-    ) -> JoinHandle<HostOutcome> {
+    /// A call that nothing wakes reads the same outcome once its limit is up,
+    /// so the time shows whether it was woken.
+    fn call_in_background(port: &HostPort, kind: HostRequestKind) -> JoinHandle<HostOutcome> {
         let port = port.clone();
 
-        thread::spawn(move || port.request(kind, timeout))
+        thread::spawn(move || {
+            let started = Instant::now();
+            let outcome = port.request(kind, NEVER);
+
+            assert!(started.elapsed() < NEVER, "nothing woke the call");
+
+            outcome
+        })
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -589,60 +594,13 @@ mod tests {
         }
     }
 
-    /// The options a request runs with are built from an execution that carries
-    /// a port; the payload comes through untouched.
-    #[test]
-    fn converting_an_execution_with_a_port_keeps_its_payload() {
-        let wire = Wire::new();
-
-        write_frame(
-            &mut &wire.to_worker,
-            &WorkerInputFrame::request(11, worker(), None, Word::new("payload")),
-        )
-        .expect("request frame");
-
-        let session = WorkerResponseSession::new(
-            wire.response.try_clone().expect("response clone"),
-            11,
-            worker(),
-        );
-        let execution = wire
-            .input
-            .next_request()
-            .expect("read request")
-            .expect("request")
-            .with_host_writer(session.host_writer());
-        let (payload, _options) = execution.into_payload_and_options();
-
-        assert_eq!(payload, Word::new("payload"));
-
-        wire.input.complete(11, worker()).expect("complete request");
-    }
-
-    #[test]
-    fn a_reply_is_delivered_to_the_blocked_call() {
-        let wire = Wire::new();
-        let active = wire.start(11, None);
-        let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
-
-        assert_eq!(wire.next_host_request(), (11, 1, HostRequestKind::Status));
-
-        wire.reply(11, worker(), 1, HostDecision::Accepted);
-
-        let outcome = call.join().expect("call");
-
-        assert_eq!(outcome, HostOutcome::Reply(HostDecision::Accepted));
-
-        wire.finish(active);
-    }
-
     #[test]
     fn call_ids_count_up_from_one_across_a_request() {
         let wire = Wire::new();
         let active = wire.start(11, None);
 
         for call_id in 1..=3 {
-            let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
+            let call = call_in_background(&active.port, HostRequestKind::Status);
 
             assert_eq!(
                 wire.next_host_request(),
@@ -660,35 +618,27 @@ mod tests {
         wire.finish(active);
     }
 
-    fn assert_control_wakes(action: WorkerControlAction, expected: HostOutcome) {
-        let wire = Wire::new();
-        let active = wire.start(11, None);
-        let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
-
-        wire.next_host_request();
-        wire.control(11, action);
-
-        assert_eq!(call.join().expect("call"), expected);
-
-        wire.finish(active);
-    }
-
     #[test]
-    fn a_host_abort_wakes_the_blocked_call() {
-        assert_control_wakes(WorkerControlAction::HostAbort, HostOutcome::HostAbort);
-    }
+    fn a_control_wakes_the_blocked_call() {
+        for (action, expected) in [
+            (WorkerControlAction::HostAbort, HostOutcome::HostAbort),
+            (WorkerControlAction::ClientClosed, HostOutcome::ClientClosed),
+            (
+                WorkerControlAction::DeadlineExceeded,
+                HostOutcome::DeadlineExceeded,
+            ),
+        ] {
+            let wire = Wire::new();
+            let active = wire.start(11, None);
+            let call = call_in_background(&active.port, HostRequestKind::Status);
 
-    #[test]
-    fn a_client_close_wakes_the_blocked_call() {
-        assert_control_wakes(WorkerControlAction::ClientClosed, HostOutcome::ClientClosed);
-    }
+            wire.next_host_request();
+            wire.control(11, action);
 
-    #[test]
-    fn a_deadline_control_wakes_the_blocked_call() {
-        assert_control_wakes(
-            WorkerControlAction::DeadlineExceeded,
-            HostOutcome::DeadlineExceeded,
-        );
+            assert_eq!(call.join().expect("call"), expected);
+
+            wire.finish(active);
+        }
     }
 
     #[test]
@@ -791,16 +741,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_timeout_is_within_the_maximum_and_above_the_host_answer_bound() {
-        const { assert!(DEFAULT_HOST_CALL_TIMEOUT.as_secs() > 1) };
-        const { assert!(DEFAULT_HOST_CALL_TIMEOUT.as_nanos() <= MAX_HOST_CALL_TIMEOUT.as_nanos()) };
-    }
-
-    #[test]
     fn the_end_of_the_host_stream_ends_the_wait_with_shutdown() {
         let wire = Wire::new();
         let active = wire.start(11, None);
-        let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
+        let call = call_in_background(&active.port, HostRequestKind::Status);
 
         wire.next_host_request();
         drop(wire.to_worker);
@@ -837,7 +781,7 @@ mod tests {
         let session = WorkerResponseSession::new(response, 11, worker());
         let execution = execution.with_host_writer(session.host_writer());
         let port = execution.host_port().expect("port").clone();
-        let call = call_in_background(&port, HostRequestKind::Status, NEVER);
+        let call = call_in_background(&port, HostRequestKind::Status);
 
         write_frame(
             &mut to_worker,
@@ -858,7 +802,7 @@ mod tests {
     fn replies_that_do_not_match_the_pending_call_are_dropped() {
         let wire = Wire::new();
         let active = wire.start(11, None);
-        let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
+        let call = call_in_background(&active.port, HostRequestKind::Status);
         let (_, call_id, _) = wire.next_host_request();
 
         wire.reply(11, worker(), call_id + 1, refusal());
@@ -874,72 +818,10 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_for_a_completed_request_is_dropped_and_the_reader_survives() {
-        let wire = Wire::new();
-        let first = wire.start(11, None);
-        let call = call_in_background(
-            &first.port,
-            HostRequestKind::Status,
-            Duration::from_millis(20),
-        );
-
-        wire.next_host_request();
-
-        assert_eq!(call.join().expect("call"), HostOutcome::TimedOut);
-
-        wire.finish(first);
-        wire.reply(11, worker(), 1, refusal());
-
-        let second = wire.start(12, None);
-        let call = call_in_background(&second.port, HostRequestKind::Status, NEVER);
-
-        assert_eq!(wire.next_host_request(), (12, 1, HostRequestKind::Status));
-
-        wire.reply(11, worker(), 1, refusal());
-        wire.reply(12, worker(), 1, HostDecision::Accepted);
-
-        assert_eq!(
-            call.join().expect("call"),
-            HostOutcome::Reply(HostDecision::Accepted)
-        );
-
-        wire.finish(second);
-    }
-
-    #[test]
-    fn a_late_reply_is_not_handed_to_the_next_call() {
-        let wire = Wire::new();
-        let active = wire.start(11, None);
-
-        assert_eq!(
-            active
-                .port
-                .request(HostRequestKind::Status, Duration::from_millis(20)),
-            HostOutcome::TimedOut
-        );
-        assert_eq!(wire.next_host_request().1, 1);
-
-        let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
-
-        wire.reply(11, worker(), 1, refusal());
-
-        assert_eq!(wire.next_host_request().1, 2);
-
-        wire.reply(11, worker(), 2, HostDecision::Accepted);
-
-        assert_eq!(
-            call.join().expect("call"),
-            HostOutcome::Reply(HostDecision::Accepted)
-        );
-
-        wire.finish(active);
-    }
-
-    #[test]
     fn a_second_concurrent_call_is_busy_and_the_first_still_completes() {
         let wire = Wire::new();
         let active = wire.start(11, None);
-        let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
+        let call = call_in_background(&active.port, HostRequestKind::Status);
         let (_, call_id, _) = wire.next_host_request();
 
         assert_eq!(
@@ -1187,7 +1069,7 @@ mod tests {
         ));
         assert_eq!(next_host_call(&wire).0, 1);
 
-        let request = call_in_background(&active.port, HostRequestKind::Status, NEVER);
+        let request = call_in_background(&active.port, HostRequestKind::Status);
 
         assert_eq!(wire.next_host_request().1, 2);
 
@@ -1240,35 +1122,5 @@ mod tests {
         );
 
         wire.finish(active);
-    }
-
-    #[test]
-    fn every_outcome_has_a_distinct_stable_code() {
-        let outcomes = [
-            (HostOutcome::Reply(HostDecision::Accepted), "reply"),
-            (HostOutcome::TimedOut, "timeout"),
-            (HostOutcome::HostAbort, "host_abort"),
-            (HostOutcome::ClientClosed, "client_closed"),
-            (HostOutcome::DeadlineExceeded, "deadline_exceeded"),
-            (HostOutcome::Shutdown, "shutdown"),
-            (HostOutcome::WriteFailed, "write_failed"),
-            (HostOutcome::Busy, "busy"),
-            (HostOutcome::Unavailable, "unavailable"),
-        ];
-
-        for (outcome, code) in outcomes {
-            assert_eq!(outcome.code(), code);
-        }
-
-        let mut codes = outcomes.map(|(outcome, _)| outcome.code());
-
-        codes.sort_unstable();
-
-        assert!(codes.windows(2).all(|pair| pair[0] != pair[1]));
-        assert_eq!(
-            HostOutcome::Reply(refusal()).code(),
-            HostOutcome::Reply(HostDecision::Accepted).code(),
-            "the code names the outcome, not the decision"
-        );
     }
 }

@@ -853,67 +853,45 @@ async fn refused(mounts: Vec<RouteMount>, router: HostRouterConfig) -> RouteMoun
 }
 
 #[tokio::test]
-async fn overlapping_mounts_are_refused_before_bind_and_worker_spawn() {
-    let error = refused(
-        vec![
-            mount("/api", "a"),
-            mount("/other", "b"),
-            mount("/api/v1", "c"),
-        ],
-        router(),
-    )
-    .await;
-
-    match error {
-        RouteMountError::Overlap { first, second, .. } => {
-            assert_eq!(first.as_str(), "/api");
-            assert_eq!(second.as_str(), "/api/v1");
-        }
-        other => panic!("expected an overlap refusal, got {other}"),
-    }
-}
-
-#[tokio::test]
-async fn a_mount_on_the_status_path_is_refused_before_bind_and_worker_spawn() {
-    let router = router()
+async fn mounts_that_cannot_be_served_are_refused_before_bind_and_worker_spawn() {
+    let with_status = router()
         .with_status_path("/_ripht/status")
         .expect("status path");
+    let no_axum_path = RouteMount::new(
+        MountPrefix::new("/legacy").expect("prefix"),
+        Router::new()
+            .without_v07_checks()
+            .route("/:id", get(|| async { "x" })),
+    );
 
-    let error = refused(vec![mount("/_ripht", "a")], router).await;
+    for (mounts, router, code, refusal) in [
+        (
+            vec![
+                mount("/api", "a"),
+                mount("/other", "b"),
+                mount("/api/v1", "c"),
+            ],
+            router(),
+            "route_mount_overlap",
+            "route mount /api overlaps route mount /api/v1",
+        ),
+        (
+            vec![mount("/_ripht", "a")],
+            with_status,
+            "route_mount_status_path",
+            "route mount /_ripht overlaps the host status path /_ripht/status",
+        ),
+        (
+            vec![mount("/fine", "a"), no_axum_path],
+            router(),
+            "route_mount_nesting",
+            "route mount /legacy cannot be nested: Path segments must not start with `:`",
+        ),
+    ] {
+        let error = refused(mounts, router).await;
 
-    match error {
-        RouteMountError::StatusPath {
-            prefix,
-            status_path,
-            ..
-        } => {
-            assert_eq!(prefix.as_str(), "/_ripht");
-            assert_eq!(status_path, "/_ripht/status");
-        }
-        other => panic!("expected a status path refusal, got {other}"),
-    }
-}
-
-#[tokio::test]
-async fn a_router_axum_cannot_nest_is_refused_with_the_panic_text() {
-    let legacy = Router::new()
-        .without_v07_checks()
-        .route("/:id", get(|| async { "x" }));
-    let mounts = vec![
-        mount("/fine", "a"),
-        RouteMount::new(MountPrefix::new("/legacy").expect("prefix"), legacy),
-    ];
-
-    let error = refused(mounts, router()).await;
-
-    match error {
-        RouteMountError::Nesting {
-            prefix, message, ..
-        } => {
-            assert_eq!(prefix.as_str(), "/legacy");
-            assert!(message.contains("must not start with `:`"), "{message}");
-        }
-        other => panic!("expected a nesting refusal, got {other}"),
+        assert_eq!(error.code(), code);
+        assert!(error.to_string().starts_with(refusal), "{error}");
     }
 }
 

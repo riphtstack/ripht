@@ -64,27 +64,36 @@ fn main() -> TestResult {
     write_php_build(&root.join("build"), &std::env::current_exe()?)?;
 
     tokio::runtime::Runtime::new()?.block_on(async {
-        for separate_build in [false, true] {
-            these_settings_apply(server(root, separate_build)?.start().await?).await?;
-            a_method_overrides_the_configuration(server(root, separate_build)?).await?;
-            an_unusable_setting_is_refused(|| server(root, separate_build)).await?;
-        }
+        let build = PhpBuild::open(root.join("build"))?;
+        let with_workers_of = async |build: Option<&PhpBuild>| {
+            tokio::try_join!(
+                async { these_settings_apply(server(root, build)?.start().await?).await },
+                async { a_method_overrides_the_configuration(server(root, build)?).await },
+                an_unusable_setting_is_refused(|| server(root, build)),
+            )
+        };
 
-        a_setting_the_configuration_lacks_stays(root).await
+        tokio::try_join!(
+            with_workers_of(None),
+            with_workers_of(Some(&build)),
+            a_setting_the_configuration_lacks_stays(root, &build),
+        )?;
+
+        Ok(())
     })
 }
 
 /// It allows held streams, for which a default connection limit has room.
-fn server(root: &Path, separate_build: bool) -> TestResult<AppServer> {
+fn server(root: &Path, build: Option<&PhpBuild>) -> TestResult<AppServer> {
     let server = App::discover(root)?
         .load_config()?
         .serve("127.0.0.1:0")
         .workers(1)
         .held_streams(HeldStreams::default());
 
-    Ok(match separate_build {
-        true => server.worker_source(PhpBuild::open(root.join("build"))?),
-        false => server,
+    Ok(match build {
+        Some(build) => server.worker_source(build.clone()),
+        None => server,
     })
 }
 
@@ -117,13 +126,13 @@ async fn these_settings_apply(server: RunningServer) -> TestResult {
     stop(server, control).await
 }
 
-async fn a_setting_the_configuration_lacks_stays(root: &Path) -> TestResult {
+async fn a_setting_the_configuration_lacks_stays(root: &Path, build: &PhpBuild) -> TestResult {
     let bytes = |count| NonZeroUsize::new(count).ok_or("zero");
     let proxies = TrustedProxies::new(
         [ProxyNetwork::new([127, 0, 0, 0].into(), 8)?],
         [ForwardedHeader::For, ForwardedHeader::Proto],
     );
-    let server = PhpBuildServer::directory(root, PhpBuild::open(root.join("build"))?)
+    let server = PhpBuildServer::directory(root, build.clone())
         .bind(([127, 0, 0, 1], 0).into())
         .connection_idle_timeout(Duration::from_secs(1))
         .max_connections(bytes(2)?)

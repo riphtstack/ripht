@@ -840,17 +840,20 @@ mod tests {
                 .collect();
             assert_eq!(values, [(name, value.as_bytes())]);
         }
+
+        let c_strings = context
+            .server_vars
+            .into_cstring_pairs()
+            .expect("no NUL");
         assert_eq!(
-            context
-                .server_vars
-                .get_cookie(),
-            Some(b"theme=dark; sid=1; lang=en".as_slice())
+            c_strings.cookie.as_deref(),
+            Some(c"theme=dark; sid=1; lang=en")
         );
         assert_eq!(
-            context
-                .server_vars
-                .get_content_type(),
-            Some(b"application/json".as_slice())
+            c_strings
+                .content_type
+                .as_deref(),
+            Some(c"application/json")
         );
     }
 
@@ -928,44 +931,5 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[cfg(feature = "http")]
-    #[test]
-    fn free_http_constructors_delegate_without_narrowing_method() {
-        let request = http::Request::builder()
-            .method("MKCOL")
-            .uri("/collection")
-            .body(Vec::<u8>::new())
-            .expect("HTTP request");
-        let (parts, body) = request.into_parts();
-        let from_parts =
-            from_http_parts(parts, body, php_script_path("hello.php"))
-                .expect("context from parts");
-
-        let request = http::Request::builder()
-            .method("MKCOL")
-            .uri("/collection")
-            .body(Vec::<u8>::new())
-            .expect("HTTP request");
-        let from_request =
-            from_http_request(request, php_script_path("hello.php"))
-                .expect("context from request");
-
-        assert_eq!(server_var(&from_parts, "REQUEST_METHOD"), Some("MKCOL"));
-        assert_eq!(server_var(&from_request, "REQUEST_METHOD"), Some("MKCOL"));
-    }
-
-    #[test]
-    fn test_web_request_sets_log_to_stderr_false() {
-        let script_path = php_script_path("hello.php");
-        let ctx = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build Web request");
-
-        assert!(
-            !ctx.log_to_stderr,
-            "Web request should set log_to_stderr to false"
-        );
     }
 }

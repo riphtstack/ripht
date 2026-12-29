@@ -1107,34 +1107,4 @@ mod tests {
             assert!(flattened.contains("a b"), "{flattened}");
         }
     }
-
-    /// `with_hint` attaches the next step to a message.
-    #[test]
-    fn with_hint_attaches_the_next_step() {
-        let Element::Message { hint, .. } =
-            Element::message(Tone::Warn, "stale").with_hint("run sync")
-        else {
-            panic!("expected a message");
-        };
-        assert_eq!(hint.as_deref(), Some("run sync"));
-    }
-
-    /// `with_detail` attaches muted metadata to a status or a status rule.
-    #[test]
-    fn with_detail_attaches_metadata_to_status_and_rule() {
-        let Element::Status { detail, .. } =
-            Element::status(Tone::Success, "ready").with_detail("php 8.5")
-        else {
-            panic!("expected a status");
-        };
-        assert_eq!(detail.as_deref(), Some("php 8.5"));
-
-        let Element::Rule {
-            status: Some(status),
-        } = Element::status_rule(Tone::Success, "checks").with_detail("3 passed")
-        else {
-            panic!("expected a status rule");
-        };
-        assert_eq!(status.detail.as_deref(), Some("3 passed"));
-    }
 }

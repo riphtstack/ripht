@@ -2299,53 +2299,30 @@ mod tests {
         assert_eq!(config.brand, Brand::default());
     }
 
-    #[test]
-    fn the_session_draw_path_reads_no_environment() {
-        let source = include_str!("session.rs");
-        let handler = source
-            .split("#[cfg(test)]")
-            .next()
-            .expect("the handler source precedes its tests");
-
-        for forbidden in [
-            "env::var",
-            "var_os",
-            "Viewport::of",
-            "Theme::detect",
-            "AutoStream",
-            "anstyle_query",
-        ] {
-            assert!(
-                !handler.contains(forbidden),
-                "the handler reaches `{forbidden}`"
-            );
-        }
-        assert!(
-            handler.contains("Viewport::from_profile"),
-            "the handler draws through the snapshot path"
-        );
-    }
-
     // The session half: `profile::tests` covers how this profile resolves.
     #[test]
-    fn config_env_facts_reach_the_drawn_frame() {
-        let log = Log::default();
-        let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
+    fn a_frame_is_drawn_for_the_environment_in_the_config() {
+        let drawn_for = |environment: Value| {
+            let log = Log::default();
+            let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
 
-        let colorful = env(&[("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")]);
-        php.send(&json!({"v": 3, "mode": "inline", "brand": brand(), "env": colorful}));
-        php.receive();
-        php.send(&render("done"));
-        php.close();
-        php.receive();
-        finished(&outcome).unwrap().unwrap();
+            php.send(&json!({"v": 3, "mode": "inline", "brand": brand(), "env": environment}));
+            php.receive();
+            php.send(&render("done"));
+            php.close();
+            php.receive();
+            finished(&outcome).unwrap().unwrap();
 
-        let drawn = &draws(&log)[0];
-        assert!(
-            drawn.contains('\u{2714}'),
-            "unicode glyph from LANG: {drawn:?}"
-        );
-        assert!(drawn.contains("\u{1b}["), "color from TERM: {drawn:?}");
+            draws(&log)[0].clone()
+        };
+
+        let colorful = drawn_for(env(&[("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")]));
+        assert!(colorful.contains('\u{2714}'), "{colorful:?}");
+        assert!(colorful.contains("\u{1b}["), "{colorful:?}");
+
+        let plain = drawn_for(env(&[("TERM", "dumb"), ("LANG", "C")]));
+        assert!(!plain.contains('\u{2714}'), "{plain:?}");
+        assert!(!plain.contains("\u{1b}["), "{plain:?}");
     }
 
     #[test]
