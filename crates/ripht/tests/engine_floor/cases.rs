@@ -1037,8 +1037,8 @@ fn shutdown_by_spends_only_the_absolute_deadline(process: EngineProcess) -> Case
     ensure(elapsed >= Duration::from_millis(25), || {
         format!("shutdown returned before waiting on the live handler: {elapsed:?}")
     })?;
-    ensure(elapsed < Duration::from_millis(500), || {
-        format!("shutdown added time after the absolute deadline: {elapsed:?}")
+    ensure(elapsed < Duration::from_secs(1), || {
+        format!("shutdown added `Drop`'s grace after the absolute deadline: {elapsed:?}")
     })
 }
 

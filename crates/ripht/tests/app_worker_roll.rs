@@ -452,15 +452,10 @@ async fn cached_code_changes_only_with_a_roll(root: &Path, model: ProcessModel) 
         .roll_workers(RollRequest::default())
         .await?;
     let after_roll = get(address, "/").await?;
-    eprintln!(
-        "app_worker_roll: {model:?} OPcache cached: {}",
-        first.cached
-    );
 
     assert_eq!(first.version, "v1");
-    if first.cached {
-        assert_eq!(before_roll.version, "v1", "{model:?}: OPcache keeps v1");
-    }
+    assert!(first.cached, "{model:?}: OPcache holds the script");
+    assert_eq!(before_roll.version, "v1", "{model:?}: OPcache keeps v1");
     assert_ne!(after_roll.pid, first.pid);
     assert_eq!(after_roll.version, "v2", "{model:?}: the roll reads v2");
 
