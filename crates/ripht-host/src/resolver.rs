@@ -420,17 +420,17 @@ impl std::fmt::Display for ResolverBuildError {
             Self::PublicRootInvalid { path, source } => write!(
                 formatter,
                 "[serve] public-root `{}` is invalid: {source}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::PublicRootUnresolvable { path, source } => write!(
                 formatter,
                 "[serve] public-root `{}` is invalid: {source}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::PublicRootOpen { path, source } => write!(
                 formatter,
                 "[serve] public-root `{}` could not be opened: {source}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::FrontControllerInvalid {
                 front_controller,
@@ -447,7 +447,7 @@ impl std::fmt::Display for ResolverBuildError {
                 formatter,
                 "[serve] front controller `{}` must resolve inside public-root `{}`",
                 front_controller.display(),
-                public_root.display()
+                dunce::simplified(public_root).display()
             ),
             Self::FrontControllerEscapesPublicRoot {
                 front_controller,
