@@ -1,4 +1,4 @@
-//! Runs the examples of the crates that link PHP, the way their readers do.
+//! Runs the examples of every crate, the way their readers do.
 
 use std::io;
 use std::process::{Command, Stdio};
@@ -8,13 +8,6 @@ use cargo_metadata::MetadataCommand;
 
 use super::release_check::{ServerProcess, exit_before, stdout, stop_server};
 use super::{DynResult, workspace_root};
-
-/// The packages whose examples run, and the features that build all of them.
-const PACKAGES: [(&str, &[&str]); 3] = [
-    ("ripht-php-sapi", &["--features", "tracing"]),
-    ("ripht", &["--features", "full"]),
-    ("ripht-host", &[]),
-];
 
 const EXAMPLE_DEADLINE: Duration = Duration::from_secs(120);
 
@@ -28,7 +21,22 @@ pub(crate) fn run() -> DynResult<()> {
     let programs = metadata.target_directory.join("debug/examples");
     let mut ran = 0;
 
-    for (name, features) in PACKAGES {
+    for package in &metadata.packages {
+        let name = package.name.as_str();
+        let examples: Vec<&str> = package
+            .targets
+            .iter()
+            .filter(|target| target.is_example())
+            .map(|target| target.name.as_str())
+            .collect();
+        if examples.is_empty() {
+            continue;
+        }
+        let features: &[&str] = match name {
+            "ripht" => &["--features", "full"],
+            "ripht-php-sapi" => &["--features", "tracing"],
+            _ => &[],
+        };
         let built = Command::new("cargo")
             .current_dir(&workspace)
             .args(["build", "--locked", "--package", name, "--examples"])
@@ -41,13 +49,7 @@ pub(crate) fn run() -> DynResult<()> {
             .into());
         }
 
-        let package = metadata
-            .packages
-            .iter()
-            .find(|package| package.name == name)
-            .ok_or_else(|| io::Error::other(format!("the workspace has no package {name}")))?;
-        for target in package.targets.iter().filter(|target| target.is_example()) {
-            let example = target.name.as_str();
+        for example in examples {
             // The first measures a release build. The second serves the app and the
             // installed PHP build its arguments name.
             if matches!(example, "alloc_overhead" | "serve_application") {
@@ -68,6 +70,11 @@ pub(crate) fn run() -> DynResult<()> {
                     "http://127.0.0.1:9088/api/v1/users/getUser/2",
                     r#""argument": "2""#,
                 ),
+                "request_map" => {
+                    let public = "crates/ripht/examples/project/public";
+                    command.args([public, &format!("{public}/index.php")]);
+                    ensure_ends(&mut command, EXAMPLE_DEADLINE)
+                }
                 _ => ensure_ends(&mut command, EXAMPLE_DEADLINE),
             };
             result.map_err(|error| format!("{name}'s example {example}: {error}"))?;

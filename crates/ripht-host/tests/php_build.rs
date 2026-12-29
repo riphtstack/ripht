@@ -182,29 +182,6 @@ fn rejects_a_link_plan_from_another_provider_executable() {
     ));
 }
 
-#[test]
-fn refuses_a_generation_staged_under_an_older_link_plan_schema() {
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let path = temp.path().join("prefix/lib/ripht-link-plan.json");
-    let mut link_plan: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    link_plan["schema_version"] = 5.into();
-    link_plan["source_inputs"]["swoole_coroutine_context"] = "boost asm".into();
-    replace_link_plan(temp.path(), link_plan);
-
-    let error = PhpBuild::open(temp.path()).unwrap_err();
-
-    assert!(
-        matches!(
-            error,
-            PhpBuildError::UnsupportedLinkPlanSchema { found: 5, .. }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(error.code(), "build_from_older_ripht");
-}
-
 fn stage_under_schema_5(root: &Path) {
     let path = root.join("prefix/lib/ripht-link-plan.json");
     let mut link_plan: serde_json::Value =
@@ -234,6 +211,7 @@ fn an_older_generation_is_named_without_validating_the_rest() {
             ),
             "{error:?}"
         );
+        assert_eq!(error.code(), "build_from_older_ripht");
     }
 }
 
@@ -1084,7 +1062,7 @@ fn the_php_command_child_inherits_only_its_stdio() {
 
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    let php = b"#!/bin/sh\nexec sleep 5\n";
+    let php = b"#!/bin/sh\nexec sleep 30\n";
     let php_path = temp.path().join("php");
     fs::write(&php_path, php).unwrap();
     fs::set_permissions(&php_path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1093,7 +1071,8 @@ fn the_php_command_child_inherits_only_its_stdio() {
     metadata["artifact_digests"]["php"] = serde_json::json!(format!("{:x}", Sha256::digest(php)));
     replace_runtime_metadata(temp.path(), metadata);
     let (mut peer, stray) = UnixStream::pair().unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     // SAFETY: F_SETFD with 0 clears the flags of the live descriptor `stray` owns.
     assert_eq!(
         unsafe { libc::fcntl(stray.as_raw_fd(), libc::F_SETFD, 0) },

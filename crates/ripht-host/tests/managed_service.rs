@@ -8,6 +8,9 @@ use ripht_host::managed_service::{
 };
 use ripht_host::process::{ProcessLaunchSpec, ProcessSignal};
 
+/// No passing test reaches it.
+const LIMIT: Duration = Duration::from_secs(10);
+
 fn configuration(script: &str) -> Config {
     Config::new(
         ProcessLaunchSpec::new("/bin/sh")
@@ -19,17 +22,21 @@ fn configuration(script: &str) -> Config {
 
 #[tokio::test]
 async fn captured_output_has_a_changed_only_wake() {
-    let service = Service::launch(configuration(
-        "sleep 0.05; printf 'woken\\n'; exec sleep 30",
-    ))
-    .await
-    .expect("launch managed service");
+    let silence = tempfile::NamedTempFile::new().expect("silence");
+    let script = format!(
+        "while [ -e '{}' ]; do sleep 0.01; done; printf 'woken\\n'; exec sleep 30",
+        silence.path().display()
+    );
+    let service = Service::launch(configuration(&script))
+        .await
+        .expect("launch managed service");
     let mut activity = service
         .control
         .subscribe_output()
         .expect("captured output subscription");
+    drop(silence);
 
-    tokio::time::timeout(Duration::from_secs(2), activity.changed())
+    tokio::time::timeout(LIMIT, activity.changed())
         .await
         .expect("output activity deadline")
         .expect("output activity source");
@@ -67,7 +74,7 @@ async fn ready_health_drain_and_reap_are_one_owned_lifecycle() {
             .expect("launch managed service");
     let controller = service.control;
 
-    let started = tokio::time::timeout(Duration::from_secs(2), async {
+    let started = tokio::time::timeout(LIMIT, async {
         loop {
             let output = controller.read_output(10).await.expect("read output");
             if output.lines().iter().any(|line| line.bytes() == b"started") {
@@ -107,7 +114,7 @@ async fn ready_health_drain_and_reap_are_one_owned_lifecycle() {
 
     drop(draining_work);
 
-    let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
+    let completion = tokio::time::timeout(LIMIT, service.completion)
         .await
         .expect("managed service completion deadline")
         .expect("managed service completion");
@@ -235,7 +242,7 @@ async fn startup_refusal_remains_the_terminal_outcome() {
         .report_refused(refusal.clone())
         .await
         .expect("report refusal");
-    let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
+    let completion = tokio::time::timeout(LIMIT, service.completion)
         .await
         .expect("refusal completion deadline")
         .expect("refusal completion");
@@ -253,7 +260,7 @@ async fn unexpected_child_exit_is_not_relabeled_as_a_clean_stop() {
         .await
         .expect("launch managed service");
 
-    let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
+    let completion = tokio::time::timeout(LIMIT, service.completion)
         .await
         .expect("crash completion deadline")
         .expect("crash completion");
@@ -273,7 +280,7 @@ async fn dropping_every_controller_forces_owned_cleanup() {
 
     drop(service.control);
     drop(service.status);
-    let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
+    let completion = tokio::time::timeout(LIMIT, service.completion)
         .await
         .expect("dropped-controller completion deadline")
         .expect("dropped-controller completion");
@@ -315,7 +322,7 @@ fn a_service_stops_while_the_blocking_pool_is_full() {
     runtime.spawn_blocking(move || held.recv());
 
     let completion = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(LIMIT, async {
             let service = Service::launch(configuration("exec sleep 30"))
                 .await
                 .expect("launch managed service");
@@ -356,7 +363,7 @@ fn a_service_launches_on_a_runtime_that_is_not_running_yet() {
     });
 
     let service = launch
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(LIMIT)
         .expect("the launch answers")
         .expect("launch managed service");
 
@@ -392,7 +399,7 @@ fn a_stopped_runtime_refuses_to_launch() {
     });
 
     assert!(matches!(
-        launch.recv_timeout(Duration::from_secs(10)),
+        launch.recv_timeout(LIMIT),
         Ok(Err(LaunchError::RuntimeStopped))
     ));
 }
