@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
 
