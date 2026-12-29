@@ -13,6 +13,8 @@ use crate::execution::{
     CliRequest, ExecutionContext, ExecutionResult, Method, TraceError, WebRequest,
 };
 use crate::run;
+#[cfg(feature = "serve")]
+use crate::serve::ApplicationWorkerBootstrapError;
 
 /// The process has one PHP engine; this mirrors what an app's first request or
 /// a linked worker configured it with, which every later request needs.
@@ -123,23 +125,31 @@ pub(crate) fn has_configured_php() -> bool {
 
 /// Configures the PHP of a linked worker that serves `app`. When a request in
 /// this process already configured PHP, the worker serves with that PHP, which
-/// needs the same INI entries and transforms.
+/// needs the same INI entries and transforms. PHP that the program itself
+/// configured or started has other settings.
 #[cfg(feature = "serve")]
 pub(crate) fn configure_linked_worker(
     app: Option<&App>,
     ini: &[PhpIniEntry],
     config: SapiConfig,
-) -> crate::Result<()> {
+) -> Result<(), ApplicationWorkerBootstrapError> {
     let setup = EngineSetup::of(app, ini.to_vec());
     let mut applied = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
     let config = match applied.as_ref() {
         None => Some(config),
         Some(applied) => {
-            setup.ensure_same(applied)?;
+            setup
+                .ensure_same(applied)
+                .map_err(ApplicationWorkerBootstrapError::App)?;
             None
         }
     };
-    configure_php(app, config).map_err(|error| setup.unapplied(error))?;
+    configure_php(app, config).map_err(|error| {
+        if already_configured(&error) {
+            return ApplicationWorkerBootstrapError::PhpStartedBeforeServing;
+        }
+        ApplicationWorkerBootstrapError::App(setup.unapplied(error))
+    })?;
     *applied = Some(setup);
     Ok(())
 }
@@ -271,9 +281,12 @@ impl App {
             Some(_) => self.configure_tracing(applied.is_none(), config),
             None => configure_php(Some(self), config),
         };
+        // PHP this program configured itself keeps that configuration, with which
+        // a linked worker cannot serve.
+        let mut own_php = false;
         match configure(config) {
-            // PHP this program configured itself keeps that configuration.
             Err(error) if !self.needs_config(&setup.ini) && already_configured(&error) => {
+                own_php = true;
                 configure(None)
             }
             configured => configured,
@@ -287,7 +300,11 @@ impl App {
         if self.trace.is_some() && started.is_ok() && !Engine::can_trace_functions() {
             return Err(TraceError::NotRegistered.into());
         }
-        php_ini::check(&applied.insert(setup).ini, &started)?;
+        let checked = php_ini::check(&setup.ini, &started);
+        if !own_php {
+            *applied = Some(setup);
+        }
+        checked?;
         Ok(started?)
     }
 

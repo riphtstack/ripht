@@ -1630,7 +1630,7 @@ fn project_resolver_config(
 /// links. Releases compare as whole `PHP_VERSION` strings, so `8.6.0RC6` is
 /// not `8.6.0`.
 #[derive(Debug)]
-struct PhpVersionMismatch {
+pub(crate) struct PhpVersionMismatch {
     recorded: String,
 }
 
@@ -2150,7 +2150,7 @@ impl Error for ApplicationWorkerError {
 }
 
 #[derive(Debug)]
-enum ApplicationWorkerBootstrapError {
+pub(crate) enum ApplicationWorkerBootstrapError {
     PhpBuild(PhpBuildError),
     PhpVersion(PhpVersionMismatch),
     Io(std::io::Error),
@@ -2161,6 +2161,7 @@ enum ApplicationWorkerBootstrapError {
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     PhpIni(crate::app::RequestError),
+    PhpStartedBeforeServing,
     #[cfg(feature = "native")]
     HeldStreamsAfterRequest,
     #[cfg(feature = "native")]
@@ -2190,6 +2191,9 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             Self::PhpIni(error) => error.fmt(formatter),
+            Self::PhpStartedBeforeServing => formatter.write_str(
+                "this program configured or started PHP before serving, so PHP cannot take the app's settings: call ripht::worker::dispatch_with(&app) first",
+            ),
             #[cfg(feature = "native")]
             Self::HeldStreamsAfterRequest => formatter.write_str(
                 "this app sent a request before serving, so PHP cannot hold streams: call ripht::worker::dispatch_with(&app) before the first send()",
@@ -2223,7 +2227,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::EngineProcess(error) => error.source(),
             #[cfg(feature = "native")]
             Self::HeldStreamsAfterRequest => None,
-            Self::ExecutableMismatch { .. } => None,
+            Self::PhpStartedBeforeServing | Self::ExecutableMismatch { .. } => None,
         }
     }
 }

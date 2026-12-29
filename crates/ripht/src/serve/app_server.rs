@@ -1266,7 +1266,8 @@ pub fn dispatch() -> Result<bool> {
 ///
 /// A request sent before this call runs in every worker too and starts its PHP,
 /// with the settings the worker serves with. That PHP has read its `php.ini`
-/// before [`App::env_vars`] can set `PHPRC`.
+/// before [`App::env_vars`] can set `PHPRC`. A worker cannot start when the
+/// program used PHP without the app before this call, as `ripht::run` does.
 ///
 /// # Errors
 ///
@@ -1342,8 +1343,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
         let config = linked_worker_config(app, &settings, &php_ini);
-        crate::app::configure_linked_worker(app, &php_ini, config)
-            .map_err(ApplicationWorkerBootstrapError::App)?;
+        crate::app::configure_linked_worker(app, &php_ini, config)?;
         let started = ripht_php_sapi::Engine::start();
         php_ini::check(&php_ini, &started)?;
         started?;
@@ -1392,7 +1392,13 @@ fn extension_worker(
             classes,
         );
         php_ini::check(&php_ini, &started)?;
-        started?;
+        match started {
+            Err(crate::extension::floor::EngineProcessError::Engine(
+                ripht_php_sapi::SapiError::AlreadyConfigured
+                | ripht_php_sapi::SapiError::AlreadyInitialized,
+            )) => return Err(ApplicationWorkerBootstrapError::PhpStartedBeforeServing),
+            started => started?,
+        }
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
     .drain_on_signal(true)
