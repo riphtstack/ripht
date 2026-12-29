@@ -12,6 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ripht::advanced::execution::php_path;
 use ripht::config::ConfigOverrides;
 use ripht_runtime_manifest::cargo_selection::BUILD_ENV;
 use ripht_runtime_manifest::{
@@ -67,7 +68,7 @@ pub(crate) fn select(
             CliProblemCode::BuildStoreUnavailable,
             format!(
                 "Ripht couldn't open its PHP builds in '{}'.",
-                store_root.display()
+                php_path(&store_root).display()
             ),
             &error,
         ))

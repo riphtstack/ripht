@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ripht::advanced::build::BuildStoreError;
+use ripht::advanced::execution::php_path;
 use ripht::advanced::runtime::RuntimeError;
 use ripht::advanced::serve::{
     HostServeError, PhpBuildServer, PoolConfig, ResolverBuildError, ResolverConfig, WorkerCount,
@@ -307,12 +308,12 @@ fn worker_problem(error: &RuntimeError) -> Option<String> {
         } => {
             let place = missing_dir
                 .as_ref()
-                .map(|directory| format!(" in {}", directory.display()))
+                .map(|directory| format!(" in {}", php_path(directory).display()))
                 .unwrap_or_default();
 
             Some(format!(
                 "Ripht could not start PHP worker {}{place}: {source}.",
-                program.display()
+                php_path(program).display()
             ))
         }
         _ => None,
@@ -353,7 +354,7 @@ pub(super) fn resolver_problem(error: &ResolverBuildError, config: &Config) -> P
         format!(
             "{key} from {} is '{}', which {}.",
             config.origin(key).winner().described(),
-            path.display(),
+            php_path(&path).display(),
             if exists { what } else { "does not exist" }
         ),
     );
@@ -553,7 +554,8 @@ pub(super) fn composer_problem(
         if include_output && let Some(text) = &report.error {
             problem = problem.external(Source::Composer, text);
         } else {
-            let check = ["ripht", "ext", "check", &app.to_string_lossy()].map(str::to_owned);
+            let check =
+                ["ripht", "ext", "check", &php_path(app).to_string_lossy()].map(str::to_owned);
             problem = problem.advice(format!(
                 "Run `{}` to see what Composer reports.",
                 shell_text(&check)
@@ -601,6 +603,42 @@ mod tests {
             );
         }
         assert!(worker_failure(&HostServeError::ListenerStopped).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_problem_names_a_path_as_windows_shows_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config::load(temp.path()).unwrap();
+        let path = || Path::new(r"\\?\C:\builds\worker.exe").to_path_buf();
+
+        for message in [
+            worker_problem(&RuntimeError::WorkerNotStarted {
+                program: path(),
+                missing_dir: Some(Path::new(r"\\?\C:\app").to_path_buf()),
+                source: refused(),
+            })
+            .unwrap(),
+            resolver_problem(
+                &ResolverBuildError::FrontControllerNotAFile {
+                    front_controller: "public/index.php".into(),
+                },
+                &config,
+            )
+            .to_string(),
+            Problem::not_installed("cedar", "", &path()).to_string(),
+            php_build_problem(&PhpBuildError::Io {
+                path: path(),
+                source: refused(),
+            })
+            .to_string(),
+            crate::bundled::verify(&path(), &path())
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(!message.contains(r"\\?\"), "{message}");
+            assert!(message.contains(r"C:\"), "{message}");
+        }
     }
 
     #[test]

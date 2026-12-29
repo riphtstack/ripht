@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use ripht::advanced::execution::php_path;
 use ripht_runtime_manifest::{
     BuildId, BuildName, BuildNames, BuildSelection, NAMES_FILE, RECORD_BYTE_LIMIT, SELECTION_FILE,
     format_build_names, format_build_selection, parse_build_names, parse_build_selection,
@@ -51,7 +52,7 @@ impl PrefixStore {
         if unix_build || root.join("transactions").exists() {
             return Err(invalid(format!(
                 "{} holds PHP builds made on macOS or Linux. Set RIPHT_BUILD_STORE to another directory for Windows builds.",
-                root.display()
+                php_path(root).display()
             )));
         }
         Ok(Self {
