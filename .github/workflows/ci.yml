@@ -163,11 +163,10 @@ jobs:
           CARGO_TARGET_DIR: target/consumer-lld
         run: cargo test --locked --manifest-path tests/minimal-consumer/Cargo.toml --features full --doc -- --test-threads=1
 
-  # Windows-only lints. No Windows PHP prefix is installed, so DOCS_RS skips
-  # native PHP discovery and linking; windows-php-prefix.yml smokes `ripht run`
-  # against a real prefix.
-  windows-lint:
-    name: windows-x86_64 lint
+  # The Windows lints and suites that need no PHP. No Windows PHP prefix is
+  # installed, so DOCS_RS skips native PHP discovery and linking.
+  windows-without-php:
+    name: windows-x86_64 without PHP
     runs-on: windows-2025
     timeout-minutes: 30
     env:
@@ -193,6 +192,27 @@ jobs:
       - name: Lint the terminal facade
         shell: pwsh
         run: cargo clippy --locked -p ripht --no-default-features --features terminal --all-targets -- -D warnings
+
+      - name: Check the facade with native functions
+        shell: pwsh
+        run: cargo check --locked -p ripht --features native
+
+      # The project index of ripht-php-ast exists only on Linux and macOS.
+      - name: Lint the terminal, console and PHP parser
+        shell: pwsh
+        run: cargo clippy --locked -p ripht-terminal -p ripht-console --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht-php-ast --lib --test source_contract -- -D warnings
+
+      - name: Test the terminal
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht-terminal --no-fail-fast'
+
+      - name: Test the console
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht-console --no-fail-fast'
+
+      - name: Test the PHP parser
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht-php-ast --lib --test source_contract --no-fail-fast'
 
   # The suites that link or start PHP, against the pinned Windows prefixes.
   # RIPHT_REQUIRE_BINDGEN makes bindgen's layout check of ffi.rs a hard gate.
