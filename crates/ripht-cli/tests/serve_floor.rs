@@ -567,7 +567,8 @@ impl Server {
                 .stderr
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|_| panic!("ripht serve logged no finished request: {events:?}"));
-            let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+            let event = serde_json::from_str::<Value>(&line)
+                .unwrap_or_else(|_| panic!("ripht serve logged a line that is no event: {line}"));
             let name = event["event"].as_str().unwrap_or_default().to_owned();
 
             if name.starts_with("request.") || name.starts_with("php.") {
