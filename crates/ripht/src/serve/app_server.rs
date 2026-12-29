@@ -163,6 +163,12 @@ impl From<PhpBuild> for WorkerSource {
 ///   async [`start`](Self::start) pattern and put server-only code after
 ///   [`crate::worker::dispatch_with`].
 ///
+/// # Logging
+///
+/// Ripht logs with [`tracing`]. Some events come from the thread that manages
+/// the workers, so your subscriber must not block: while it waits, no page is
+/// answered.
+///
 /// # Migrating from nginx / Apache and PHP-FPM
 ///
 /// | nginx / PHP-FPM | Ripht |
@@ -179,16 +185,19 @@ impl From<PhpBuild> for WorkerSource {
 /// | TLS termination | Reverse proxy (Caddy/nginx/ALB) setting `X-Forwarded-For` and `X-Forwarded-Proto` (configure trusted proxies in your PHP app and restrict direct access to Ripht's port), or terminate TLS directly with [`acceptor`](Self::acceptor) |
 ///
 /// Session cookies, multipart uploads (`$_FILES`), `header()`, and
-/// `fastcgi_finish_request()` work as expected, with three small differences
+/// `fastcgi_finish_request()` work as expected, with four small differences
 /// from PHP-FPM on client disconnects:
 ///
-/// 1. Ripht detects a disconnected client immediately when
+/// 1. A script whose response is not an event stream runs to its end (FPM
+///    stops it once it prints more than 8 KiB or calls `flush()`).
+/// 2. In an event stream, Ripht detects a disconnected client immediately when
 ///    `fastcgi_finish_request()` flushes buffered bytes (FPM only notices when
 ///    its 8 KiB buffer fills or on `flush()`).
-/// 2. If the client already disconnected before `fastcgi_finish_request()` and
-///    the script is allowed to continue (nothing left to send or
-///    `ignore_user_abort(true)`), Ripht returns `false` (FPM returns `true`).
-/// 3. After `fastcgi_finish_request()` returns `true`, later output is
+/// 3. If the client of an event stream already disconnected before
+///    `fastcgi_finish_request()` and the script is allowed to continue (nothing
+///    left to send or `ignore_user_abort(true)`), Ripht returns `false` (FPM
+///    returns `true`).
+/// 4. After `fastcgi_finish_request()` returns `true`, later output is
 ///    discarded without aborting the script even without
 ///    `ignore_user_abort(true)`.
 pub struct AppServer {

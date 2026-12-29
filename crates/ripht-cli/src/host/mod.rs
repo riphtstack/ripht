@@ -31,6 +31,7 @@ mod doctor_builds;
 pub(crate) mod ext;
 mod request_log;
 pub(crate) mod serve;
+mod stderr_log;
 
 /// Maximum HTTP request body accepted by `ripht serve` (128 MiB).
 ///

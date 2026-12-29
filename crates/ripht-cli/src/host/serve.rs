@@ -14,6 +14,7 @@ use ripht::{HostControl, RollRequest, ServeError, ServeErrorKind, ShutdownReques
 use tracing_subscriber::EnvFilter;
 
 use super::request_log;
+use super::stderr_log::StderrLog;
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
     elapsed_millis, ensure_child_autoload, ensure_fork_ini_fits, host_pool_config,
@@ -35,7 +36,10 @@ impl std::fmt::Display for ServeErrorRendered {
 
 impl Error for ServeErrorRendered {}
 
-fn init_logging(log_format: LogFormat, log_level: Option<&str>) -> Result<(), Box<dyn Error>> {
+fn init_logging(
+    log_format: LogFormat,
+    log_level: Option<&str>,
+) -> Result<StderrLog, Box<dyn Error>> {
     let stderr_is_terminal = std::io::stderr().is_terminal();
     let format = resolve_log_format(log_format, stderr_is_terminal);
     let filter = match log_level {
@@ -47,11 +51,12 @@ fn init_logging(log_format: LogFormat, log_level: Option<&str>) -> Result<(), Bo
         },
     };
 
-    // The subscriber reports a failed write with `eprintln!`, which panics once
-    // whatever reads stderr is gone.
+    let log = StderrLog::start()?;
+    // The subscriber reports its own errors with `eprintln!`, which waits for
+    // whatever reads stderr.
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(log.lines())
         .log_internal_errors(false);
 
     match format {
@@ -71,7 +76,7 @@ fn init_logging(log_format: LogFormat, log_level: Option<&str>) -> Result<(), Bo
             .map_err(|error| std::io::Error::other(error.to_string()))?,
     }
 
-    Ok(())
+    Ok(log)
 }
 
 fn parse_log_filter(value: &str) -> Result<EnvFilter, std::io::Error> {
@@ -93,7 +98,7 @@ pub(crate) fn run(
     extensions: &RegisteredExtensions,
     build: Option<&LeasedBuild>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    init_logging(args.log_format, args.log_level.as_deref()).map_err(|error| {
+    let _log = init_logging(args.log_format, args.log_level.as_deref()).map_err(|error| {
         Problem::reported(
             CliProblemCode::LoggingInvalid,
             "Check --log-level or RUST_LOG.",
