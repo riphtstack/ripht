@@ -90,7 +90,10 @@ impl OwnProgram {
             )
         };
         if named == 0 {
-            return Err(format!("own program: {}", io::Error::last_os_error()));
+            return Err(format!(
+                "current executable path: {}",
+                io::Error::last_os_error()
+            ));
         }
 
         Ok(OsString::from_wide(&path[..length as usize]).into())

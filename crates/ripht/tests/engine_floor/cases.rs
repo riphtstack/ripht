@@ -2258,7 +2258,7 @@ fn a_child_runs_the_program_of_its_parent_after_an_update(process: EngineProcess
 
     if cfg!(target_os = "macos") {
         let refused = format!(
-            "worker executable {} changed; restart the server",
+            "program executable {} was replaced; restart the program",
             program.display()
         );
 

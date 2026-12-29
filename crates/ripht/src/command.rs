@@ -1019,7 +1019,8 @@ impl PreparedCommand {
     pub fn execute_to_stdout_without_timeout(
         self,
     ) -> Result<ExecutionResult, CommandExecutionError> {
-        let stdout = stdout::ChunkStdout::without_limit().map_err(CommandExecutionError::Output)?;
+        let stdout =
+            stdout::ChunkStdout::without_timeout().map_err(CommandExecutionError::Output)?;
 
         self.execute_to_writer(stdout)
     }
