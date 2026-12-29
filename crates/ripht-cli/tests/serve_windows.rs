@@ -156,6 +156,19 @@ final class Entry
 }
 "#;
 
+/// A Composer that starts a program which holds its error output, writes both PIDs, and
+/// passes once `finish-composer` exists. `ping` prints, so it gets no standard output.
+const LEAVING_COMPOSER: &str = r#"<?php
+$program = proc_open(['ping', '-n', '60', '127.0.0.1'], [['file', 'NUL', 'r'], ['file', 'NUL', 'w'], STDERR], $pipes);
+file_put_contents('pids', json_encode([getmypid(), proc_get_status($program)['pid']]));
+touch('held');
+while (!is_file('finish-composer')) {
+    usleep(10000);
+    clearstatcache();
+}
+echo '[]';
+"#;
+
 /// An unpacked release: `bin\ripht.exe` and the `runtime\` built for it, a
 /// Ripht home of its own, and an application.
 struct Release {
@@ -556,6 +569,48 @@ fn composer_ends_with_a_server_that_is_stopped_or_killed() {
             assert!(process.ends_within(DEADLINE), "killed: {killed}");
         }
         fs::remove_file(app.join("held")).unwrap();
+    }
+}
+
+#[test]
+fn a_program_that_composer_leaves_running_ends_with_the_check() {
+    let release = Release::new();
+    release.write_child("");
+    fs::write(release.app().join("composer.phar"), LEAVING_COMPOSER).unwrap();
+    release.setup();
+    let app = release.app();
+    let pass = |command: &str| {
+        assert!(wait_until_held(&app), "{command}: no check");
+        let left = child_and_program(&app);
+        fs::write(app.join("finish-composer"), "").unwrap();
+
+        for process in left {
+            assert!(process.ends_within(DEADLINE), "{command}: a program stayed");
+        }
+        for file in ["held", "finish-composer"] {
+            fs::remove_file(app.join(file)).unwrap();
+        }
+    };
+
+    let mut server = Server::spawn(&release, &app, &[], 0);
+    pass("serve");
+    server.wait_until_ready();
+    drop(server);
+
+    for arguments in [["doctor"].as_slice(), &["ext", "check"]] {
+        let mut started = release
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ripht = RunningProcess::open(started.id());
+        pass(arguments[0]);
+
+        assert!(ripht.ends_within(DEADLINE), "{arguments:?} goes on");
+        assert!(started.wait().unwrap().success(), "{arguments:?}");
     }
 }
 
