@@ -1325,6 +1325,30 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_refused_trace_selection_keeps_its_reason() {
+        use ripht_php_protocol::TraceSelectionRefusal;
+
+        for (error, refusal) in [
+            (
+                TraceError::NotRegistered,
+                TraceSelectionRefusal::ObserverNotRegistered,
+            ),
+            (
+                TraceError::InvalidPattern("bad".to_string()),
+                TraceSelectionRefusal::InvalidPattern {
+                    pattern: "bad".to_string(),
+                },
+            ),
+            (
+                TraceError::TooManyPatterns { max: 64 },
+                TraceSelectionRefusal::TooManyPatterns { maximum: 64 },
+            ),
+        ] {
+            assert_eq!(trace_selection_refusal(error), refusal);
+        }
+    }
+
     /// The client gets the whole answer, so the report claims no abort.
     #[test]
     fn a_request_that_cannot_be_mapped_is_answered_with_its_own_status() {
