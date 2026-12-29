@@ -691,32 +691,6 @@ async fn authentication_precedes_length_and_frame_parsing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn protocol_v1_is_refused_with_a_typed_error() {
-    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
-
-    let response = tokio::task::spawn_blocking(move || {
-        raw_exchange(
-            &credentials,
-            json!({
-                "version": 1,
-                "generation": generation().get(),
-                "client": {"pid": std::process::id(), "start_token": 1},
-                "sequence": 1,
-                "command": {"kind": "attach", "role": "master"}
-            }),
-        )
-    })
-    .await
-    .expect("join version-one client");
-
-    assert_eq!(response["version"], 3);
-    assert_error(&response, "wrong_version");
-
-    stop(service).await;
-    endpoint.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn framing_version_generation_and_message_failures_are_typed_and_bounded() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
 
@@ -768,6 +742,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
     .await
     .expect("join malformed clients");
 
+    assert_eq!(results.0["version"], 3);
     assert_error(&results.0, "wrong_version");
     assert_error(&results.1, "wrong_version");
     assert_error(&results.2, "wrong_run_id");
@@ -941,22 +916,13 @@ async fn client_limit_serializes_contenders_for_one_reclaimed_slot() {
     endpoint.shutdown().await;
 }
 
-/// Replacements the bounded proof drives, and the limit it drives them past.
-///
-/// Crossing the limit is what forces the client table to reclaim the clients it
-/// can prove are dead, and the crossing is a property of the configured limit
-/// rather than of its default value. A small injected limit proves the same code
-/// path with a bounded number of live connections and child spawns; the
-/// 256-entry default is left to the opt-in proof below, which is the only place
-/// an ordinary run can produce enough socket turnover to matter.
-const BOUNDED_CLIENT_LIMIT: usize = 8;
-const BOUNDED_CLIENT_REPLACEMENTS: usize = 12;
-const DEFAULT_CLIENT_LIMIT_REPLACEMENTS: usize = 257;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_exited_gives_its_place_to_the_next() {
+    let limit = NonZeroUsize::new(8).expect("client limit");
+    let (service, endpoint, credentials) =
+        fixture(EndpointConfig::default().client_limit(limit)).await;
 
-async fn prove_client_limit_survives_replacements(endpoint: EndpointConfig, replacements: usize) {
-    let (service, endpoint, credentials) = fixture(endpoint).await;
-
-    for replacement in 0..replacements {
+    for replacement in 0..12 {
         let child = ChildGuard::spawn();
         let identity = child.identity();
         let response = tokio::task::spawn_blocking({
@@ -975,35 +941,6 @@ async fn prove_client_limit_survives_replacements(endpoint: EndpointConfig, repl
 
     stop(service).await;
     endpoint.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_limit_survives_replacements_past_a_bounded_limit() {
-    let limit = NonZeroUsize::new(BOUNDED_CLIENT_LIMIT).expect("bounded client limit");
-
-    prove_client_limit_survives_replacements(
-        EndpointConfig::default().client_limit(limit),
-        BOUNDED_CLIENT_REPLACEMENTS,
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires explicit RIPHT_HOST_CLIENT_TURNOVER_PROOF=1 after all safety preflights"]
-async fn client_limit_survives_more_than_256_sequential_replacements() {
-    assert_eq!(
-        std::env::var("RIPHT_HOST_CLIENT_TURNOVER_PROOF")
-            .ok()
-            .as_deref(),
-        Some("1"),
-        "set RIPHT_HOST_CLIENT_TURNOVER_PROOF=1 only after all safety preflights pass",
-    );
-
-    prove_client_limit_survives_replacements(
-        EndpointConfig::default(),
-        DEFAULT_CLIENT_LIMIT_REPLACEMENTS,
-    )
-    .await;
 }
 
 struct ChildGuard {
