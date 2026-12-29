@@ -7,8 +7,8 @@ use std::io;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 use super::{
-    Parents, ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, descendant_pids,
-    descendants, parents,
+    Parents, ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, descendants,
+    parents,
 };
 
 /// Portable signal that can be delivered to an exact [`ProcessIdentity`].
@@ -81,16 +81,15 @@ impl std::error::Error for ProcessSignalError {
 pub enum ProcessTopologyError {
     /// The requested root PID was not running when the snapshot was taken.
     RootMissing(u32),
-    /// One of the PIDs passed in `advertised` is not a descendant of
-    /// `root_pid`.
+    /// One of the PIDs passed in `advertised` names a process outside the tree
+    /// of `root_pid`.
     NotDescendant {
         /// Root PID whose tree was being captured.
         root_pid: u32,
         /// PID that did not descend from `root_pid`.
         pid: u32,
     },
-    /// An advertised descendant exited before its [`ProcessIdentity`] could be
-    /// recorded.
+    /// No process has this PID, which was passed in `advertised`.
     MemberMissing(u32),
     /// Reading or revalidating a process identity failed.
     Identity(ProcessIdentityError),
@@ -107,7 +106,7 @@ impl fmt::Display for ProcessTopologyError {
                 )
             }
             Self::MemberMissing(pid) => {
-                write!(formatter, "owned process {pid} is no longer running")
+                write!(formatter, "advertised process {pid} is not running")
             }
             Self::Identity(error) => error.fmt(formatter),
         }
@@ -166,8 +165,8 @@ impl ProcessTopology {
     /// # Errors
     ///
     /// Returns [`ProcessTopologyError`] if `root_pid` is missing, any
-    /// `advertised` PID is outside the root's tree or exited during capture,
-    /// or process identity lookup fails.
+    /// `advertised` PID is outside the root's tree or names no process, or the
+    /// root cannot be read.
     pub fn capture(
         root_pid: u32,
         advertised: &BTreeSet<u32>,
@@ -197,26 +196,24 @@ impl ProcessTopology {
         if !root.is_current()? {
             return Err(ProcessTopologyError::RootMissing(root_pid));
         }
-        let owned = descendant_pids(&parents, root);
-
-        if let Some(pid) = advertised.iter().find(|pid| !owned.contains(pid)) {
-            return Err(ProcessTopologyError::NotDescendant {
-                root_pid,
-                pid: *pid,
-            });
-        }
 
         let mut topology = Self::rooted_at(root);
         topology.processes.extend(descendants(&parents, root));
 
-        if let Some(pid) = advertised
+        let outside = advertised
             .iter()
-            .find(|pid| !topology.contains_captured(**pid))
-        {
-            return Err(ProcessTopologyError::MemberMissing(*pid));
-        }
+            .find(|pid| !topology.contains_captured(**pid));
+        let Some(&pid) = outside else {
+            return Ok(topology);
+        };
 
-        Ok(topology)
+        // Windows still finds the identity of an ended process while a handle to
+        // it is open, but lists only running ones.
+        Err(if process_census().contains_key(&pid) {
+            ProcessTopologyError::NotDescendant { root_pid, pid }
+        } else {
+            ProcessTopologyError::MemberMissing(pid)
+        })
     }
 
     /// Returns the exact [`ProcessIdentity`] of the tree's root process.
@@ -684,6 +681,18 @@ mod tests {
                 .process_count
                 >= 2
         );
+    }
+
+    #[test]
+    fn an_advertised_process_that_has_ended_is_missing() {
+        let mut child = idle_child();
+        child.kill().expect("stop child");
+        child.wait().expect("reap child");
+
+        assert!(matches!(
+            ProcessTopology::capture(std::process::id(), &BTreeSet::from([child.id()])),
+            Err(ProcessTopologyError::MemberMissing(pid)) if pid == child.id()
+        ));
     }
 
     /// A shell that [`run_top`] turns into `top`, a setuid program, which macOS
