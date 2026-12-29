@@ -13,7 +13,7 @@ Options:
       --workers <WORKERS>            Number of PHP worker processes
       --write-timeout <DURATION>     Close a client connection that reads no response bytes for this duration (default: 60s)
       --max-connections <COUNT>      Client connections open at once (default: 1024)
-      --request-body-limit <SIZE>    Largest request body (default: 128M)
+      --request-body-limit <SIZE>    Largest request body, at most 128M (default: 128M)
       --trusted-proxy <NETWORK>      Address or network of a reverse proxy whose forwarded headers are trusted; repeat for more
       --trusted-proxy-header <NAME>  Header that a trusted proxy sets; repeat for more [possible values: x-forwarded-for, x-forwarded-host, x-forwarded-proto, x-forwarded-port]
       --child-entry <CLASS::METHOD>  Static method called in PHP child processes (for example, App\Task::run)

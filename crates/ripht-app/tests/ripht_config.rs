@@ -426,8 +426,8 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         ),
         (
             "RIPHT_SERVE_TRACE_EXCLUDE",
-            "[1]",
-            "[serve.trace] exclude from the environment variable RIPHT_SERVE_TRACE_EXCLUDE must be a list of names in quotes, such as [\"strlen\"]",
+            "[\"strlen\", 1]",
+            "[serve.trace] exclude entry 2 from the environment variable RIPHT_SERVE_TRACE_EXCLUDE must be a name in quotes, such as \"strlen\"",
         ),
     ];
     for (name, value, message) in from_variables {

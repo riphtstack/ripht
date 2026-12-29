@@ -67,7 +67,7 @@ fn main() -> TestResult {
         for separate_build in [false, true] {
             these_settings_apply(server(root, separate_build)?.start().await?).await?;
             a_method_overrides_the_configuration(server(root, separate_build)?).await?;
-            a_timeout_of_zero_is_an_invalid_setting(|| server(root, separate_build)).await?;
+            an_unusable_setting_is_refused(|| server(root, separate_build)).await?;
         }
 
         a_setting_the_configuration_lacks_stays(root).await
@@ -154,18 +154,26 @@ async fn a_method_overrides_the_configuration(server: AppServer) -> TestResult {
     stop(server, control).await
 }
 
-async fn a_timeout_of_zero_is_an_invalid_setting(
-    server: impl Fn() -> TestResult<AppServer>,
-) -> TestResult {
-    for refused in [
-        server()?.connection_idle_timeout(Duration::ZERO),
-        server()?.write_timeout(Duration::ZERO),
-        server()?.request_body_timeout(Duration::ZERO),
+async fn an_unusable_setting_is_refused(server: impl Fn() -> TestResult<AppServer>) -> TestResult {
+    let too_large = NonZeroUsize::new(129 << 20).ok_or("zero")?;
+
+    for (refused, reason) in [
+        (server()?.connection_idle_timeout(Duration::ZERO), "zero"),
+        (server()?.write_timeout(Duration::ZERO), "zero"),
+        (server()?.request_body_timeout(Duration::ZERO), "zero"),
+        (
+            server()?.request_body_limit(too_large),
+            "request body limit must be 128M or less, not 135266304",
+        ),
+        (
+            server()?.response_buffer_limit(too_large),
+            "response buffer limit must be 128M or less, not 135266304",
+        ),
     ] {
-        let error = refused.start().await.err().ok_or("a timeout of zero")?;
+        let error = refused.start().await.err().ok_or(reason)?;
 
         assert!(
-            error.to_string().contains("zero")
+            error.to_string().contains(reason)
                 && matches!(error, ripht::Error::Serve(ref error) if error.kind() == ServeErrorKind::Pool),
             "{error:?}"
         );

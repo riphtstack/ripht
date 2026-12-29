@@ -19,10 +19,10 @@ use ripht_app::{
     ApplicationPlan, Config, ConfigKey, ConfigSource, PlanError, ServeLimits, WebEntrypoint,
 };
 use ripht_host::{
-    DynamicRequest, ForwardedHeader, HeldStreams, HostCalls, HostRouterConfig, PhpBuild,
-    PhpBuildError, PhpRequestPayload, PhpResponseEvent, PoolConfig, ProxyNetwork, ResolverConfig,
-    RouteMount, RuntimeAdapter, RuntimeError, ServeResolver, ServerListener, TracePatterns,
-    TrustedProxies, WorkerCount, project_request,
+    DynamicRequest, ForwardedHeader, HeldStreams, HostCalls, HostRouterConfig, MAX_BODY_BYTES,
+    PhpBuild, PhpBuildError, PhpRequestPayload, PhpResponseEvent, PoolConfig, ProxyNetwork,
+    ResolverConfig, RouteMount, RuntimeAdapter, RuntimeError, ServeResolver, ServerListener,
+    TracePatterns, TrustedProxies, WorkerCount, project_request,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +45,8 @@ use ripht_host::{Acceptor, ListenerSource, TransportAcceptor};
 
 type RouterTransform = Box<dyn FnOnce(axum::Router) -> axum::Router + Send + 'static>;
 
-const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
+// A size the configuration takes is one the host takes.
+const _: () = assert!(ripht_app::MAX_BODY_BYTES.get() == MAX_BODY_BYTES.get());
 
 /// Starts configuring an HTTP server for a validated [`ApplicationPlan`] using
 /// a standalone [`PhpBuild`].
@@ -99,9 +100,7 @@ fn trust_proxies(router: HostRouterConfig, config: &Config) -> HostRouterConfig 
 
 /// The router settings of a server that follows `config`.
 fn configured_router(config: Option<&Config>) -> HostRouterConfig {
-    let router = HostRouterConfig::new(
-        NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
-    );
+    let router = HostRouterConfig::new(MAX_BODY_BYTES);
 
     match config {
         Some(config) => trust_proxies(limit_bodies(router, config.limits()), config),
@@ -436,7 +435,7 @@ impl PhpBuildServer {
         self
     }
 
-    /// Sets the largest request body in bytes (default: 128 MiB). See
+    /// Sets the largest request body in bytes, at most 128 MiB (the default). See
     /// [`AppServer::request_body_limit`].
     #[must_use]
     pub fn request_body_limit(mut self, limit: NonZeroUsize) -> Self {
@@ -460,7 +459,7 @@ impl PhpBuildServer {
         self
     }
 
-    /// Sets the largest buffered response in bytes (default: 128 MiB). See
+    /// Sets the largest buffered response in bytes, at most 128 MiB (the default). See
     /// [`HostRouterConfig::response_buffer_limit`].
     #[must_use]
     pub fn response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
@@ -2108,7 +2107,9 @@ impl ServeError {
             }
             ripht_host::ServeError::ConnectionIdleTimeout(_)
             | ripht_host::ServeError::WriteTimeout(_)
-            | ripht_host::ServeError::RequestBodyTimeout => ServeErrorKind::Pool,
+            | ripht_host::ServeError::RequestBodyTimeout
+            | ripht_host::ServeError::RequestBodyLimit(_)
+            | ripht_host::ServeError::ResponseBufferLimit(_) => ServeErrorKind::Pool,
             _ => ServeErrorKind::Host,
         };
 
