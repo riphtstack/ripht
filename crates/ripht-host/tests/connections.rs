@@ -1,9 +1,8 @@
 //! How a server limits, closes and drains its client connections.
 
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -17,7 +16,7 @@ use ripht_host::{
     Acceptor, DynamicRequest, FactSubscriber, HeldStreams, HostFact, HostRouterConfig,
     PhpResponseEvent, PoolConfig, ProcessModel, RequestOutcome, ResolverConfig, RunningServer,
     RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ServerListener,
-    ShutdownRequest, StreamMessage, WorkerCommand, WorkerCount,
+    ShutdownRequest, StreamMessage, WorkerCount,
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -27,6 +26,11 @@ use tokio::time::Instant;
 use tower::ServiceExt;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt};
+
+#[path = "support/smoke_worker.rs"]
+mod smoke_worker;
+
+use smoke_worker::smoke_worker;
 
 const IDLE: Duration = Duration::from_millis(400);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(400);
@@ -69,24 +73,6 @@ impl RuntimeAdapter<DynamicRequest> for Adapter {
 }
 
 type Builder<L = ()> = ServerBuilder<Init, fn() -> Adapter, Adapter, L>;
-
-fn command(marker: &Path) -> WorkerCommand {
-    static FIRST_RUN: Once = Once::new();
-    let program = env!("CARGO_BIN_EXE_ripht-host-smoke");
-
-    // macOS checks a new executable on its first run, which can outlast a start limit.
-    FIRST_RUN.call_once(|| {
-        std::process::Command::new(program)
-            .output()
-            .expect("run the smoke program");
-    });
-
-    WorkerCommand::new(PathBuf::from(program))
-        .expect("absolute smoke command")
-        .arg("--worker")
-        .arg("normal")
-        .arg(marker.as_os_str())
-}
 
 /// The events a test's own thread logs, each as its level, target, fields and
 /// message.
@@ -175,7 +161,7 @@ fn php(temp: &TempDir) -> Builder {
 
     ServerBuilder::unbound(
         pool,
-        vec![command(&temp.path().join("marker"))],
+        vec![smoke_worker("normal", &temp.path().join("marker"))],
         Init {
             application: "http",
         },

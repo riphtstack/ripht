@@ -1,5 +1,5 @@
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +20,11 @@ use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
+
+#[path = "support/smoke_worker.rs"]
+mod smoke_worker;
+
+use smoke_worker::smoke_worker;
 
 #[derive(Clone, Serialize)]
 struct TestInit {
@@ -65,27 +70,15 @@ async fn accepts_connections(address: std::net::SocketAddr) -> bool {
 }
 
 fn command(marker: &Path) -> WorkerCommand {
-    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
-        .expect("absolute smoke command")
-        .arg("--worker")
-        .arg("normal")
-        .arg(marker.as_os_str())
+    smoke_worker("normal", marker)
 }
 
 fn host_request_command(marker: &Path) -> WorkerCommand {
-    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
-        .expect("absolute smoke command")
-        .arg("--worker")
-        .arg("host-request")
-        .arg(marker.as_os_str())
+    smoke_worker("host-request", marker)
 }
 
 fn host_call_command(marker: &Path) -> WorkerCommand {
-    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
-        .expect("absolute smoke command")
-        .arg("--worker")
-        .arg("host-call")
-        .arg(marker.as_os_str())
+    smoke_worker("host-call", marker)
 }
 
 /// A grace long enough that the request which asks to drain finishes inside it;
@@ -248,11 +241,7 @@ async fn router_transform_panics_before_binding_or_starting_workers() {
 async fn canceled_startup_reaps_ready_and_booting_workers_before_returning() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let held = WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
-        .expect("absolute smoke command")
-        .arg("--worker")
-        .arg("hang-ready")
-        .arg(marker.as_os_str());
+    let held = smoke_worker("hang-ready", &marker);
     let (cancel, canceled) = tokio::sync::watch::channel(false);
     let startup = ServerBuilder::new(
         "127.0.0.1:0".parse().expect("listener address"),

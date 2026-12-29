@@ -31,6 +31,11 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
+#[path = "support/smoke_worker.rs"]
+mod smoke_worker;
+
+use smoke_worker::smoke_worker;
+
 #[derive(Clone, Serialize)]
 struct TestInit {
     application: &'static str,
@@ -532,25 +537,7 @@ impl RuntimeAdapter<&'static str> for PathAdapter {
 }
 
 fn command(marker: &Path) -> WorkerCommand {
-    command_mode("normal", marker)
-}
-
-fn command_mode(mode: &str, marker: &Path) -> WorkerCommand {
-    static FIRST_RUN: std::sync::Once = std::sync::Once::new();
-    let program = env!("CARGO_BIN_EXE_ripht-host-smoke");
-
-    // macOS checks a new executable on its first run, which can outlast a start limit.
-    FIRST_RUN.call_once(|| {
-        std::process::Command::new(program)
-            .output()
-            .expect("run the smoke program");
-    });
-
-    WorkerCommand::new(PathBuf::from(program))
-        .expect("command")
-        .arg("--worker")
-        .arg(mode)
-        .arg(marker.as_os_str())
+    smoke_worker("normal", marker)
 }
 
 fn config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
@@ -1384,7 +1371,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
     let runtime = Arc::new(
         start_runtime(
             config(1, 1, Duration::from_secs(5)),
-            vec![command_mode("blocked-replacement-ready", &marker).function_tracing(true)],
+            vec![smoke_worker("blocked-replacement-ready", &marker).function_tracing(true)],
             TestInit {
                 application: "http",
             },
@@ -1505,8 +1492,8 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
         start_runtime(
             config(2, 2, Duration::from_secs(5)),
             vec![
-                command_mode("no-read-once-hold", &marker).function_tracing(true),
-                command_mode("hold-request", &marker).function_tracing(true),
+                smoke_worker("no-read-once-hold", &marker).function_tracing(true),
+                smoke_worker("hold-request", &marker).function_tracing(true),
             ],
             TestInit {
                 application: "http",
@@ -1618,7 +1605,7 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
     let runtime = Arc::new(
         start_runtime(
             config(1, 1, Duration::from_secs(10)),
-            vec![command_mode("hold-response-no-read", &marker).function_tracing(true)],
+            vec![smoke_worker("hold-response-no-read", &marker).function_tracing(true)],
             TestInit {
                 application: "http",
             },
@@ -1721,8 +1708,8 @@ async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests()
         start_runtime(
             config(2, 2, Duration::from_secs(10)),
             vec![
-                command_mode("hold-request", &marker).function_tracing(true),
-                command_mode("hold-request", &marker).function_tracing(true),
+                smoke_worker("hold-request", &marker).function_tracing(true),
+                smoke_worker("hold-request", &marker).function_tracing(true),
             ],
             TestInit {
                 application: "http",
@@ -1828,7 +1815,7 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
     let runtime = Arc::new(
         start_runtime(
             config(1, 1, Duration::from_secs(5)),
-            vec![command_mode("unarmed-trace", &marker)],
+            vec![smoke_worker("unarmed-trace", &marker)],
             TestInit {
                 application: "http",
             },
@@ -1898,7 +1885,7 @@ async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
         let runtime = Arc::new(
             start_runtime(
                 config(1, 1, Duration::from_secs(5)),
-                vec![command_mode(mode, &marker)],
+                vec![smoke_worker(mode, &marker)],
                 TestInit {
                     application: "http",
                 },
@@ -2411,7 +2398,7 @@ async fn host_request_runtime(
     let marker = temp.path().join("pids");
     let runtime = start_runtime(
         config,
-        vec![command_mode("host-request", &marker)],
+        vec![smoke_worker("host-request", &marker)],
         TestInit {
             application: "http",
         },
@@ -2920,8 +2907,8 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
         start_runtime(
             config(2, 2, Duration::from_secs(10)),
             vec![
-                command_mode("hold-request", &marker),
-                command_mode("hold-request", &marker),
+                smoke_worker("hold-request", &marker),
+                smoke_worker("hold-request", &marker),
             ],
             TestInit {
                 application: "http",
@@ -3454,7 +3441,7 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     let runtime = Arc::new(
         start_runtime(
             config(1, 1, Duration::from_secs(1)),
-            vec![command_mode("hang-replacement", &marker)],
+            vec![smoke_worker("hang-replacement", &marker)],
             TestInit {
                 application: "http",
             },

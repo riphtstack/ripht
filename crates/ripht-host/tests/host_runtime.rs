@@ -17,6 +17,11 @@ use tempfile::TempDir;
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
 
+#[path = "support/smoke_worker.rs"]
+mod smoke_worker;
+
+use smoke_worker::smoke_worker;
+
 #[derive(Clone, Serialize)]
 struct TestInit {
     application: String,
@@ -128,24 +133,6 @@ impl RuntimeAdapter<String> for TextAdapter {
     }
 }
 
-fn command(mode: &str, marker: &Path) -> WorkerCommand {
-    static FIRST_RUN: std::sync::Once = std::sync::Once::new();
-    let program = env!("CARGO_BIN_EXE_ripht-host-smoke");
-
-    // macOS checks a new executable on its first run, which can outlast a start limit.
-    FIRST_RUN.call_once(|| {
-        std::process::Command::new(program)
-            .output()
-            .expect("run the smoke program");
-    });
-
-    WorkerCommand::new(PathBuf::from(program))
-        .expect("absolute smoke command")
-        .arg("--worker")
-        .arg(mode)
-        .arg(marker.as_os_str())
-}
-
 fn config(
     workers: u32,
     queue: u32,
@@ -210,7 +197,7 @@ async fn stop(runtime: &HostRuntime<TestInit, TestRequest>) {
 async fn worker_runtime_identity_mismatch_rejects_startup() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("marker");
-    let command = command("normal", &marker)
+    let command = smoke_worker("normal", &marker)
         .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "actual")
         .runtime_identity(
             WorkerRuntimeIdentity::try_new("expected", "smoke", Vec::new())
@@ -233,7 +220,7 @@ async fn worker_runtime_identity_mismatch_rejects_startup() {
 
 #[test]
 fn a_command_requires_no_extensions_until_it_names_a_fingerprint() {
-    let command = command("normal", Path::new("marker"));
+    let command = smoke_worker("normal", Path::new("marker"));
 
     assert_eq!(command.expected_extension_fingerprint(), "");
     assert_eq!(
@@ -248,7 +235,7 @@ fn a_command_requires_no_extensions_until_it_names_a_fingerprint() {
 async fn worker_extension_fingerprint_mismatch_rejects_startup_and_reaps_the_worker() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("marker");
-    let command = command("normal", &marker)
+    let command = smoke_worker("normal", &marker)
         .env("RIPHT_SMOKE_EXTENSIONS", "hello@1.0.0")
         .extension_fingerprint("hello@1.0.0;metrics@0.3.1");
 
@@ -284,7 +271,7 @@ async fn worker_extension_fingerprint_mismatch_rejects_startup_and_reaps_the_wor
 async fn a_worker_reporting_no_extensions_is_refused_by_a_command_that_requires_one() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("marker");
-    let command = command("normal", &marker).extension_fingerprint("hello@1.0.0");
+    let command = smoke_worker("normal", &marker).extension_fingerprint("hello@1.0.0");
 
     let result = HostRuntime::<TestInit, TestRequest>::start(
         config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
@@ -306,7 +293,7 @@ async fn a_worker_reporting_no_extensions_is_refused_by_a_command_that_requires_
 async fn worker_extension_fingerprint_that_matches_byte_for_byte_starts() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("marker");
-    let command = command("normal", &marker)
+    let command = smoke_worker("normal", &marker)
         .env("RIPHT_SMOKE_EXTENSIONS", "hello@1.0.0;metrics@0.3.1")
         .extension_fingerprint("hello@1.0.0;metrics@0.3.1");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
@@ -328,7 +315,7 @@ async fn request_bound_control_sender_delivers_every_action() {
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::start(
         config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
-        vec![command("normal", &marker)],
+        vec![smoke_worker("normal", &marker)],
         init("controls"),
         resolver(&temp),
     )
@@ -358,7 +345,7 @@ async fn cooperative_control_does_not_extend_the_hard_request_deadline() {
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::start(
         config(1, 1, 10, Duration::from_millis(80), Duration::from_secs(1)),
-        vec![command("normal", &marker)],
+        vec![smoke_worker("normal", &marker)],
         init("control-timeout"),
         resolver(&temp),
     )
@@ -386,7 +373,7 @@ async fn request_control_is_inactive_after_request_done() {
     let observed = Arc::new(Mutex::new(None));
     let runtime = HostRuntime::start(
         config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
-        vec![command("normal", &marker)],
+        vec![smoke_worker("normal", &marker)],
         init("control-lifetime"),
         resolver(&temp),
     )
@@ -437,7 +424,7 @@ async fn bounded_fifo_refuses_excess_concurrent_admission() {
     let runtime = Arc::new(
         HostRuntime::start(
             config(1, 1, 10, Duration::from_secs(5), Duration::from_secs(1)),
-            vec![command("normal", &marker)],
+            vec![smoke_worker("normal", &marker)],
             init("bounded"),
             resolver(&temp),
         )
@@ -469,7 +456,10 @@ async fn forced_shutdown_and_status_remain_responsive_during_work() {
     let runtime = Arc::new(
         HostRuntime::start(
             config(2, 2, 10, Duration::from_secs(30), Duration::from_secs(1)),
-            vec![command("normal", &marker), command("normal", &marker)],
+            vec![
+                smoke_worker("normal", &marker),
+                smoke_worker("normal", &marker),
+            ],
             init("responsive"),
             resolver(&temp),
         )
@@ -507,7 +497,7 @@ async fn forced_shutdown_ignores_configured_long_worker_grace() {
         .expect("pool config");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config,
-        vec![command("ignore-eof", &marker)],
+        vec![smoke_worker("ignore-eof", &marker)],
         init("forced zero grace"),
         resolver(&temp),
     )
@@ -531,7 +521,7 @@ async fn graceful_shutdown_publishes_completion_after_reaping_idle_worker() {
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
-        vec![command("normal", &marker)],
+        vec![smoke_worker("normal", &marker)],
         init("graceful shutdown"),
         resolver(&temp),
     )
@@ -569,7 +559,7 @@ async fn server_control_observes_and_stops_host_without_payload_types() {
     let marker = temp.path().join("pids");
     let (runtime, mut startup_facts) = HostRuntime::<TestInit, TestRequest>::start_with_facts(
         config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
-        vec![command("normal", &marker)],
+        vec![smoke_worker("normal", &marker)],
         init("server control"),
         resolver(&temp),
     )
@@ -629,7 +619,7 @@ async fn startup_deadline_covers_blocked_init_write() {
     let marker = temp.path().join("pids");
     let result = HostRuntime::<TestInit, TestRequest>::start(
         config(1, 1, 10, Duration::from_secs(1), Duration::from_millis(50)),
-        vec![command("hang-ready", &marker)],
+        vec![smoke_worker("hang-ready", &marker)],
         init("x".repeat(2 * 1024 * 1024)),
         resolver(&temp),
     )
@@ -645,7 +635,10 @@ async fn partial_startup_failure_reaps_ready_slots() {
     let marker = temp.path().join("pids");
     let result = HostRuntime::<TestInit, TestRequest>::start(
         config(2, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
-        vec![command("normal", &marker), command("hang-ready", &marker)],
+        vec![
+            smoke_worker("normal", &marker),
+            smoke_worker("hang-ready", &marker),
+        ],
         init("partial startup"),
         resolver(&temp),
     )
@@ -662,7 +655,7 @@ async fn request_deadline_covers_blocked_pipe_write() {
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::start(
         config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
-        vec![command("no-read-request", &marker)],
+        vec![smoke_worker("no-read-request", &marker)],
         init("blocked request"),
         resolver(&temp),
     )
@@ -702,7 +695,7 @@ async fn a_request_whose_client_left_times_out_from_its_start() {
     let runtime = Arc::new(
         HostRuntime::start(
             config(1, 1, 10, timeout, Duration::from_secs(1)),
-            vec![command("normal", &marker)],
+            vec![smoke_worker("normal", &marker)],
             init("left timeout"),
             resolver(&temp),
         )
@@ -731,7 +724,7 @@ async fn a_forced_stop_ends_a_request_whose_client_left() {
     let runtime = Arc::new(
         HostRuntime::start(
             config(1, 1, 10, Duration::from_secs(30), Duration::from_secs(1)),
-            vec![command("normal", &marker)],
+            vec![smoke_worker("normal", &marker)],
             init("left stop"),
             resolver(&temp),
         )
@@ -782,7 +775,7 @@ async fn a_roll_and_a_drain_wait_for_a_request_whose_client_left() {
 async fn hermetic_environment_survives_recycle_generation() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let explicit = command("normal", &marker).env("RIPHT_EXPLICIT", "visible");
+    let explicit = smoke_worker("normal", &marker).env("RIPHT_EXPLICIT", "visible");
     let runtime = HostRuntime::start(
         config(1, 2, 1, Duration::from_secs(1), Duration::from_secs(1)),
         vec![explicit],
@@ -816,7 +809,7 @@ async fn an_idle_worker_that_exits_is_replaced_whatever_its_exit_code() {
         let marker = temp.path().join("pids");
         let runtime = HostRuntime::<TestInit, TestRequest>::start(
             config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
-            vec![command(mode, &marker)],
+            vec![smoke_worker(mode, &marker)],
             init("idle exit"),
             resolver(&temp),
         )
@@ -842,7 +835,7 @@ async fn configured_idle_timeout_recycles_without_polling() {
         .expect("pool config");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config,
-        vec![command("normal", &marker)],
+        vec![smoke_worker("normal", &marker)],
         init("idle recycle"),
         resolver(&temp),
     )
@@ -873,7 +866,7 @@ async fn a_worker_over_its_memory_limit_is_replaced_every_time() {
         .expect("pool config");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config,
-        vec![command("normal", &marker)],
+        vec![smoke_worker("normal", &marker)],
         init("memory limit"),
         resolver(&temp),
     )
@@ -896,7 +889,7 @@ async fn a_roll_replaces_a_worker_that_could_not_start_again() {
     let refuse = temp.path().join("pids.refuse");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
-        vec![command("refusable", &marker)],
+        vec![smoke_worker("refusable", &marker)],
         init("roll after failed starts"),
         resolver(&temp),
     )
@@ -933,7 +926,7 @@ async fn the_status_shows_how_many_children_a_worker_prespawned() {
         config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5))
             .build()
             .expect("pool config"),
-        vec![command("children-ready", &marker)],
+        vec![smoke_worker("children-ready", &marker)],
         init("prespawned children"),
         resolver(&temp),
     )
@@ -972,7 +965,7 @@ async fn active_worker_rss_breach_waits_for_request_done() {
     let runtime = Arc::new(
         HostRuntime::<TestInit, TestRequest>::start(
             config,
-            vec![command("hold-request", &marker)],
+            vec![smoke_worker("hold-request", &marker)],
             init("active memory breach"),
             resolver(&temp),
         )
@@ -1036,7 +1029,7 @@ async fn queued_deadline_expires_without_leasing_replacement() {
     let runtime = Arc::new(
         HostRuntime::start(
             config(1, 1, 10, Duration::from_millis(150), Duration::from_secs(1)),
-            vec![command("normal", &marker)],
+            vec![smoke_worker("normal", &marker)],
             init("queued deadline"),
             resolver(&temp),
         )
@@ -1070,7 +1063,7 @@ async fn dropping_final_handle_eventually_reaps_children() {
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
-        vec![command("normal", &marker)],
+        vec![smoke_worker("normal", &marker)],
         init("drop cleanup"),
         resolver(&temp),
     )
@@ -1095,7 +1088,7 @@ async fn a_pool_whose_replacements_fail_answers_again_once_one_starts() {
     let refuse = PathBuf::from(format!("{}.refuse", marker.display()));
     let runtime = HostRuntime::start(
         config(1, 4, 10, Duration::from_secs(30), Duration::from_secs(10)),
-        vec![command("refusable", &marker)],
+        vec![smoke_worker("refusable", &marker)],
         init("refused replacements"),
         resolver(&temp),
     )
@@ -1145,7 +1138,7 @@ async fn start_holding(
 ) -> (Arc<HostRuntime<TestInit, TestRequest>>, PathBuf) {
     let marker = temp.path().join("pids");
     let commands = (0..workers)
-        .map(|_| command("hold-request", &marker))
+        .map(|_| smoke_worker("hold-request", &marker))
         .collect();
     let runtime = HostRuntime::start(
         config(
@@ -1324,7 +1317,10 @@ async fn a_roll_serves_the_release_its_root_link_names() {
     let releases = Releases::create(&temp);
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
-        vec![command("normal", &marker), command("normal", &marker)],
+        vec![
+            smoke_worker("normal", &marker),
+            smoke_worker("normal", &marker),
+        ],
         init("release link"),
         releases.resolver(),
     )
@@ -1354,7 +1350,7 @@ async fn a_roll_serves_the_next_release_once_a_new_worker_is_ready() {
     let releases = Releases::create(&temp);
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config(1, 1, 10, Duration::from_secs(10), Duration::from_secs(10)),
-        vec![command("blocked-replacement-ready", &marker)],
+        vec![smoke_worker("blocked-replacement-ready", &marker)],
         init("release once ready"),
         releases.resolver(),
     )
@@ -1385,7 +1381,10 @@ async fn a_failed_roll_leaves_the_release_until_the_next_one() {
     let releases = Releases::create(&temp);
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
-        vec![command("refusable", &marker), command("refusable", &marker)],
+        vec![
+            smoke_worker("refusable", &marker),
+            smoke_worker("refusable", &marker),
+        ],
         init("failed roll"),
         releases.resolver(),
     )
@@ -1428,7 +1427,10 @@ async fn a_roll_whose_document_root_is_broken_stops_no_worker() {
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
-        vec![command("normal", &marker), command("normal", &marker)],
+        vec![
+            smoke_worker("normal", &marker),
+            smoke_worker("normal", &marker),
+        ],
         init("broken document root"),
         resolver(&temp),
     )
@@ -1457,7 +1459,7 @@ async fn a_roll_requested_during_another_replaces_what_the_first_started() {
         config(2, 4, 100, Duration::from_secs(10), Duration::from_secs(10)),
         markers
             .iter()
-            .map(|marker| command("blocked-replacement-ready", marker))
+            .map(|marker| smoke_worker("blocked-replacement-ready", marker))
             .collect(),
         init("overlapping rolls"),
         resolver(&temp),
@@ -1510,7 +1512,7 @@ async fn a_failed_replacement_ends_the_roll_and_the_other_workers_keep_serving()
         ),
         markers
             .iter()
-            .map(|marker| command("hang-replacement", marker))
+            .map(|marker| smoke_worker("hang-replacement", marker))
             .collect(),
         init("failed roll"),
         resolver(&temp),
@@ -1671,7 +1673,7 @@ async fn exit_lines(
     let runtime = Arc::new(
         HostRuntime::<TestInit, TestRequest>::start(
             config.build().expect("pool config"),
-            vec![command(mode, &marker)],
+            vec![smoke_worker(mode, &marker)],
             init("exit lines"),
             resolver(&temp),
         )
@@ -1861,7 +1863,7 @@ async fn a_shutdown_cancels_a_start_in_progress() {
         let marker = temp.path().join("pids");
         let runtime = HostRuntime::start(
             config(1, 1, 10, Duration::from_secs(30), Duration::from_secs(30)),
-            vec![command("hang-replacement", &marker)],
+            vec![smoke_worker("hang-replacement", &marker)],
             init("canceled start"),
             resolver(&temp),
         )
