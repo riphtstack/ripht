@@ -8,6 +8,9 @@
 //! 3. your global default in the build store,
 //! 4. the PHP build bundled with this executable (installed on first app use).
 //!
+//! The `php` that Composer and its scripts start stays on the PHP that runs
+//! Composer, whichever build their directory selects.
+//!
 //! Because PHP is statically linked into each build's worker executable,
 //! [`enter`] runs while the process is still single-threaded and `execv`s into
 //! the selected build's `worker` binary, passing an open lease file descriptor
@@ -109,6 +112,13 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
     drop(passed);
     #[cfg(unix)]
     if child {
+        return Ok(None);
+    }
+    #[cfg(all(unix, feature = "composer"))]
+    if arguments
+        .first()
+        .is_some_and(|argv0| ripht::composer::is_php_of_composer(argv0))
+    {
         return Ok(None);
     }
 

@@ -43,7 +43,7 @@
 //!   `LICENSES.txt` with your program.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(windows)]
 use std::fs::hard_link as link;
@@ -57,7 +57,7 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-use crate::command::php::{is_executable, is_php_name};
+use crate::command::php::{invoked_path, is_executable, is_php_name};
 
 const PHP: &str = if cfg!(windows) { "php.exe" } else { "php" };
 const ENTRY: &str = "composer";
@@ -154,6 +154,24 @@ impl Composer {
             .env("PHP_BINARY", &self.php)
             .env("PATH", &self.path);
         command
+    }
+}
+
+/// Whether `argv0` names the `php` that [`Composer::in_dir`] made for this program, in any
+/// directory.
+#[doc(hidden)]
+pub fn is_php_of_composer(argv0: &OsStr) -> bool {
+    if !is_php_name(argv0) {
+        return false;
+    }
+    let id = env::current_exe()
+        .and_then(|program| program.canonicalize())
+        .and_then(|program| program_id(&program));
+    match (invoked_path(argv0), id) {
+        (Some(php), Ok(id)) => php
+            .parent()
+            .is_some_and(|directory| directory.ends_with(id)),
+        _ => false,
     }
 }
 

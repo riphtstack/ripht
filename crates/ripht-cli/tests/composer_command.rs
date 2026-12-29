@@ -36,9 +36,12 @@ impl Project {
                     {"packagist.org": false}
                 ],
                 "require": {"cedar/greet": "1.0.0"},
+                "autoload": {"classmap": ["Reports.php"]},
                 "scripts": {
                     "at-php": "@php -r \"echo PHP_BINARY;\"",
                     "plain-php": "php -r \"echo PHP_BINARY;\"",
+                    "nested-php": "@php nested.php",
+                    "composers-php": "Cedar\\Reports::printPhp",
                     "package-command": "greet",
                     "at-composer": "@composer --version",
                     "plain-composer": "composer --version",
@@ -51,6 +54,18 @@ impl Project {
             .to_string(),
         )
         .expect("composer.json");
+        for (file, code) in [
+            ("nested.php", "passthru('php -r \"echo PHP_BINARY;\"');"),
+            (
+                "Reports.php",
+                "namespace Cedar;\n\nfinal class Reports\n{\n    \
+                 public static function printPhp(): void\n    {\n        \
+                 echo PHP_BINARY;\n    }\n}",
+            ),
+        ] {
+            let code = format!("<?php\n\ndeclare(strict_types=1);\n\n{code}\n");
+            fs::write(project.join(file), code).expect(file);
+        }
         fs::write(
             greet.join("composer.json"),
             json!({"name": "cedar/greet", "version": "1.0.0", "bin": ["bin/greet"]}).to_string(),
@@ -70,6 +85,31 @@ impl Project {
         let output = project.composer(&["install"]);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         project
+    }
+
+    /// Installs a build of this PHP under `name` and returns its executable.
+    #[cfg(unix)]
+    fn install_build(&self, name: &str) -> PathBuf {
+        let store = self.home().join("ripht/builds");
+        let id = support::install_unselected_build(&store, |root| {
+            support::write_bundle_with_worker_binary(
+                root,
+                Path::new(env!("CARGO_BIN_EXE_ripht")),
+                ripht::execution::PHP_VERSION,
+            );
+        });
+        support::open_store(&store)
+            .expect("the store")
+            .name_build(
+                &ripht_runtime_manifest::BuildName::parse(name).expect("build name"),
+                &id,
+            )
+            .expect("the build's name");
+        fs::canonicalize(&store)
+            .expect("the store")
+            .join("generations")
+            .join(id.as_str())
+            .join(support::WORKER)
     }
 
     fn directory(&self) -> PathBuf {
@@ -259,35 +299,67 @@ fn a_directory_that_ripht_cannot_write_is_named() {
 /// On Windows, PHP is part of `ripht.exe`.
 #[cfg(unix)]
 #[test]
-fn the_selected_php_build_runs_composer_and_its_scripts() {
+fn composer_and_its_scripts_run_on_the_php_that_was_selected_at_the_start() {
     let project = Project::installed();
-    let store = project.home().join("ripht/builds");
-    let id = support::install_current_build(&store, |root| {
-        support::write_bundle_with_worker_binary(
-            root,
-            Path::new(env!("CARGO_BIN_EXE_ripht")),
-            ripht::execution::PHP_VERSION,
-        );
-    });
-    let name = ripht_runtime_manifest::BuildName::parse("cedar").expect("build name");
-    support::open_store(&store)
-        .expect("the store")
-        .name_build(&name, &id)
-        .expect("the build's name");
-    fs::write(
-        project.directory().join("ripht.toml"),
-        "[php]\nbuild = \"cedar\"\n",
-    )
-    .expect("ripht.toml");
-    let worker = fs::canonicalize(&store)
-        .expect("the store")
-        .join("generations")
-        .join(id.as_str())
-        .join(support::WORKER);
+    let in_ripht = fs::canonicalize(env!("CARGO_BIN_EXE_ripht")).expect("ripht");
+    let installed = project.install_build("cedar");
+    let root = project.root.path();
+    let other = root.join("other");
+    fs::create_dir(&other).expect("another directory");
+    let selects_a_build = "[php]\nbuild = \"cedar\"\n";
+    let started = |directory: &Path, before: &[&str], script: &str| {
+        let output = project
+            .ripht()
+            .current_dir(directory)
+            .args(before)
+            .args(["composer", "--working-dir=../project", "run-script", script])
+            .output()
+            .expect("ripht runs");
+        assert_eq!(output.status.code(), Some(0), "{script}: {output:?}");
+        fs::canonicalize(stdout(&output)).expect("php")
+    };
 
-    for script in ["at-php", "plain-php", "package-command"] {
-        let php = project.run_script(script, &[]);
-        assert_eq!(fs::canonicalize(&php).expect("php"), worker, "{script}");
+    for (project_config, other_config, directory, before, php) in [
+        (
+            selects_a_build,
+            "",
+            project.directory(),
+            &[][..],
+            &installed,
+        ),
+        (selects_a_build, "", other.clone(), &[], &in_ripht),
+        ("", selects_a_build, other.clone(), &[], &installed),
+        (
+            selects_a_build,
+            "",
+            project.directory(),
+            &["--config=../other/ripht.toml"],
+            &in_ripht,
+        ),
+        (
+            "",
+            selects_a_build,
+            project.directory(),
+            &["--config=../other/ripht.toml"],
+            &installed,
+        ),
+    ] {
+        fs::write(project.directory().join("ripht.toml"), project_config).expect("ripht.toml");
+        fs::write(other.join("ripht.toml"), other_config).expect("ripht.toml");
+
+        for script in [
+            "composers-php",
+            "at-php",
+            "plain-php",
+            "nested-php",
+            "package-command",
+        ] {
+            assert_eq!(
+                started(&directory, before, script),
+                *php,
+                "{script} in {directory:?} with {before:?}"
+            );
+        }
     }
 }
 
