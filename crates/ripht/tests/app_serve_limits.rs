@@ -65,11 +65,14 @@ fn main() -> TestResult {
 
     tokio::runtime::Runtime::new()?.block_on(async {
         let build = PhpBuild::open(root.join("build"))?;
+        // Boxed, since the main thread of a Windows program has 1 MB of stack.
         let with_workers_of = async |build: Option<&PhpBuild>| {
             tokio::try_join!(
-                async { these_settings_apply(server(root, build)?.start().await?).await },
-                async { a_method_overrides_the_configuration(server(root, build)?).await },
-                an_unusable_setting_is_refused(|| server(root, build)),
+                Box::pin(async { these_settings_apply(server(root, build)?.start().await?).await }),
+                Box::pin(async {
+                    a_method_overrides_the_configuration(server(root, build)?).await
+                }),
+                Box::pin(an_unusable_setting_is_refused(|| server(root, build))),
             )
         };
 
