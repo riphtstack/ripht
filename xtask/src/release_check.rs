@@ -536,8 +536,6 @@ fn ensure_checksums(dist: &Path) -> DynResult<String> {
     Ok(format!("{} files", listed.len()))
 }
 
-/// Extracts the one `ripht-*.tar.gz` in `dist` into `destination` and returns
-/// the directory it holds.
 /// The one `ripht-*.tar.gz` in `dist`.
 fn release_tarball(dist: &Path) -> DynResult<PathBuf> {
     let mut tarballs = fs::read_dir(dist)?
@@ -559,6 +557,8 @@ fn release_tarball(dist: &Path) -> DynResult<PathBuf> {
     Ok(tarball.clone())
 }
 
+/// Extracts the one `ripht-*.tar.gz` in `dist` into `destination` and returns
+/// the directory it holds.
 fn extract(dist: &Path, destination: &Path) -> DynResult<PathBuf> {
     let tarball = release_tarball(dist)?;
     fs::create_dir_all(destination)?;
