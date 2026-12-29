@@ -51,12 +51,22 @@ const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// workers from the same binary. Use `serve` when your server binary ships PHP
 /// workers as a separate build.
 ///
-/// The returned [`PhpBuildServer`] performs no I/O until [`PhpBuildServer::start`]
+/// The server follows `[php.ini]`, `[serve] workers`, `[serve] write_timeout`
+/// and `[serve.trace]` of the plan's `ripht.toml`, unless a [`PhpBuildServer`]
+/// method overrides one. It performs no I/O until [`PhpBuildServer::start`]
 /// is called. Set a bind address or listener via [`PhpBuildServer::bind`] or
 /// [`PhpBuildServer::listener`] first.
 #[must_use]
 pub fn serve(application: ApplicationPlan, runtime: PhpBuild) -> PhpBuildServer {
     PhpBuildServer::new(application, runtime)
+}
+
+/// The function calls `[serve.trace]` in `config` selects.
+fn configured_trace_patterns(config: &Config) -> Option<TracePatterns> {
+    let (includes, excludes) = (config.trace_includes(), config.trace_excludes());
+
+    (!includes.is_empty() || !excludes.is_empty())
+        .then(|| TracePatterns::from_lists(includes.to_vec(), excludes.to_vec()))
 }
 
 /// Starts configuring an HTTP server for a PHP application directory using a
@@ -136,35 +146,33 @@ impl PhpBuildServer {
     }
 
     fn from_application(application: ServeApplication, runtime: PhpBuild) -> Self {
-        let (php_ini, write_timeout) = match &application {
-            ServeApplication::Plan(plan) => (
-                php_ini::entries(plan.config(), &[]),
-                plan.config().and_then(Config::write_timeout),
-            ),
-            ServeApplication::Directory(_) => (Vec::new(), None),
+        let config = match &application {
+            ServeApplication::Plan(plan) => plan.config(),
+            ServeApplication::Directory(_) => None,
         };
+        let workers = config.map_or(NonZeroU32::MIN, Config::workers);
         Self {
+            pool: PoolConfig::builder(WorkerCount::Fixed(workers))
+                .build()
+                .expect("the documented default pool policy is valid"),
+            trace_patterns: config.and_then(configured_trace_patterns),
+            php_ini: php_ini::entries(config, &[]),
+            write_timeout: config.and_then(Config::write_timeout),
             application,
             runtime,
             listener: None,
             acceptor: None,
-            pool: PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-                .build()
-                .expect("the documented default pool policy is valid"),
             resolver: None,
             router: HostRouterConfig::new(
                 NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
             ),
             router_transform: None,
-            trace_patterns: None,
             function_tracing: true,
             mounts: Vec::new(),
             host_calls: HostCalls::default(),
             linked_natives: LinkedNatives::new(),
-            php_ini,
             app_server: false,
             drain_workers_on_signal: false,
-            write_timeout,
             child_entry: None,
         }
     }
@@ -319,7 +327,8 @@ impl PhpBuildServer {
     }
 
     /// Replaces the worker pool configuration (worker count, queue size,
-    /// timeouts, memory ceilings, and process model).
+    /// timeouts, memory ceilings, and process model), overriding `[serve]
+    /// workers` from the application plan.
     #[must_use]
     pub fn pool(mut self, pool: PoolConfig) -> Self {
         self.pool = pool;
@@ -327,7 +336,7 @@ impl PhpBuildServer {
     }
 
     /// Sets the initial PHP function-trace selection before the listener begins
-    /// accepting traffic.
+    /// accepting traffic, overriding `[serve.trace]` from the application plan.
     #[must_use]
     pub fn trace_patterns(mut self, patterns: TracePatterns) -> Self {
         self.trace_patterns = Some(patterns);

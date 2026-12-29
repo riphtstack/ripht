@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::RuntimeIdentity;
 use crate::app::php_ini::{self, PhpIniEntry};
-use crate::{App, Result};
+use crate::{App, EnvVars, Result};
 use crate::{RollRequest, ShutdownRequest};
 
 use super::{
@@ -714,7 +714,10 @@ impl AppServer {
                     build.metadata().php_version(),
                     build.metadata().runtime_fingerprint(),
                 )?;
-                let env_vars = self.app.env_vars.take().unwrap_or_default();
+                let env_vars = match self.app.env_vars.take() {
+                    Some(env_vars) => env_vars,
+                    None => EnvVars::builder().build()?,
+                };
                 let php_ini = php_ini::entries(self.app.config.as_ref(), &self.app.php_ini);
                 self.app.php_ini.clear();
                 let plan = self.app.into_plan(env_vars, runtime)?;
@@ -723,8 +726,9 @@ impl AppServer {
                 server.router_transform = self.router_transform;
                 server.app_server = true;
                 server.php_ini = php_ini;
+                server = server.function_tracing(true);
                 if let Some(selection) = trace_patterns {
-                    server = server.function_tracing(true).trace_patterns(selection);
+                    server = server.trace_patterns(selection);
                 }
                 if let Some(limits) = self.settings.held_streams {
                     server = server.held_streams(limits);
@@ -875,17 +879,19 @@ fn trace_patterns(app: &App) -> Result<Option<TracePatterns>> {
                 .capture_types(patterns.captures_types()),
             )
         }
-        None => app.config.as_ref().and_then(|config| {
-            if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
-                None
-            } else {
-                Some(TracePatterns::from_lists(
-                    config.trace_includes().to_vec(),
-                    config.trace_excludes().to_vec(),
-                ))
-            }
-        }),
+        None => app
+            .config
+            .as_ref()
+            .and_then(super::configured_trace_patterns),
     })
+}
+
+/// The server's own environment, for workers of an app without `App::env_vars`.
+fn process_env_vars() -> Result<EnvVars> {
+    // Windows keeps the directory of each drive in a variable named like `=C:`.
+    let vars = std::env::vars_os().filter(|(key, _)| !key.as_encoded_bytes().contains(&b'='));
+
+    Ok(EnvVars::builder().values("the server", vars).build()?)
 }
 
 type LinkedBuilder =
