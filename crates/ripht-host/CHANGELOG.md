@@ -75,7 +75,7 @@
 | `HostRuntime::subscribe_facts` | `HostControl::subscribe_facts` |
 | `HostRuntime::snapshot_after` | `HostControl::snapshot_after` |
 | `HostRuntime::request_shutdown` | `HostControl::shutdown` |
-| `HostRuntime::wait_stopped` | `HostControl::wait_stopped` |
+| `HostRuntime::wait_stopped`, `ServerControl::wait_stopped` | `HostControl::wait` |
 | `ControlSnapshot` | `ShutdownSnapshot` |
 | `ControlSnapshot::generation` | `ShutdownSnapshot::revision` |
 | `ControlError` | `ShutdownError` |
@@ -215,8 +215,8 @@
   `worker.start_failed` reports a worker that did not start. Both have
   `retry_in_ms` when the next start waits.
 - `WorkerState::Retrying` (`"retrying"`) for a worker whose start is tried
-  again, and `WorkerStatus::prespawned_children`, the PHP children it had ready
-  when it first filled its pool.
+  again, and `WorkerStatus::children_ready_at_start`, the PHP children it had
+  ready when it first filled its pool.
 - `RuntimeError::WorkerNotStarted` names the worker program and a missing
   directory, and `RuntimeError::WorkerExitedBeforeReady` the exit status.
 - `RollError::PublicRoot`.

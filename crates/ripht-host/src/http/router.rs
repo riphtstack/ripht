@@ -121,7 +121,7 @@ where
                         "state": worker.state.as_str(),
                         "request_count": worker.request_count,
                         "last_request_id": worker.last_request_id,
-                        "prespawned_children": worker.prespawned_children,
+                        "children_ready_at_start": worker.children_ready_at_start,
                     })).collect::<Vec<_>>(),
                 }),
             };

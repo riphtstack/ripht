@@ -85,7 +85,7 @@ pub struct WorkerStatus {
     /// How many PHP children the current worker had booted when it first held
     /// every child it starts ahead of requests; `0` until then, and for a
     /// worker that starts none.
-    pub prespawned_children: u32,
+    pub children_ready_at_start: u32,
 }
 
 struct WorkerSlot {
@@ -444,7 +444,7 @@ impl<T> WorkerPool<T> {
                     state: WorkerState::Starting,
                     request_count: 0,
                     last_request_id: None,
-                    prespawned_children: 0,
+                    children_ready_at_start: 0,
                 },
                 requests_in_generation: 0,
                 active_request: None,
@@ -550,7 +550,7 @@ impl<T> WorkerPool<T> {
             && slot.status.generation == worker.generation()
             && slot.status.pid == Some(worker.pid().get())
         {
-            slot.status.prespawned_children = count;
+            slot.status.children_ready_at_start = count;
         }
     }
 
@@ -665,7 +665,7 @@ impl<T> WorkerPool<T> {
         }
 
         slot.status.pid = None;
-        slot.status.prespawned_children = 0;
+        slot.status.children_ready_at_start = 0;
         slot.active_request = None;
         slot.requests_in_generation = 0;
         slot.stop_pending = None;
@@ -1186,7 +1186,7 @@ impl<T> WorkerPool<T> {
 
         for slot in &mut self.slots {
             slot.status.pid = None;
-            slot.status.prespawned_children = 0;
+            slot.status.children_ready_at_start = 0;
             slot.status.state = WorkerState::Dead;
             slot.active_request = None;
         }

@@ -562,7 +562,7 @@ async fn stop_probe_server(control: &HostControl) -> Result<(ProbeCleanup, Durat
         let _ = control
             .request_shutdown(stop("ripht doctor waited too long"))
             .await;
-        stopped = timeout(PROBE_STOP_LIMIT, control.wait_stopped())
+        stopped = timeout(PROBE_STOP_LIMIT, control.wait())
             .await
             .map(|outcome| outcome.map(drop).map_err(|error| error.to_string()));
     }

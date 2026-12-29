@@ -1758,11 +1758,8 @@ impl HostControl {
     /// # Errors
     ///
     /// Returns a [`ServeError`] if cleanup fails.
-    pub async fn wait_stopped(&self) -> Result<crate::ShutdownOutcome, ServeError> {
-        self.inner
-            .wait_stopped()
-            .await
-            .map_err(ServeError::host_runtime)
+    pub async fn wait(&self) -> Result<crate::ShutdownOutcome, ServeError> {
+        self.inner.wait().await.map_err(ServeError::host_runtime)
     }
 
     /// Stops accepting new connections, initiates shutdown according to

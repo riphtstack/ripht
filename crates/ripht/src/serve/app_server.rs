@@ -1920,7 +1920,7 @@ mod reload {
         async fn roll_on_change(mut self, control: HostControl) {
             let mut changes = Changes::new();
             let mut starts = Starts::new();
-            let stopped = control.wait_stopped();
+            let stopped = control.wait();
             tokio::pin!(stopped);
 
             loop {

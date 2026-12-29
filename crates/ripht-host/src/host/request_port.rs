@@ -438,7 +438,7 @@ mod tests {
             state,
             request_count: 11,
             last_request_id: Some(5),
-            prespawned_children: 0,
+            children_ready_at_start: 0,
         }
     }
 

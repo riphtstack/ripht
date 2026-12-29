@@ -210,7 +210,7 @@ impl PhpPool {
     ///
     /// Returns a [`RuntimeError`] if worker reaping failed or the supervisor stopped unexpectedly.
     pub async fn wait(mut self) -> Result<ShutdownOutcome, RuntimeError> {
-        let result = self.control.wait_stopped().await?;
+        let result = self.control.wait().await?;
         self.drop_cleanup.take();
         Ok(result)
     }

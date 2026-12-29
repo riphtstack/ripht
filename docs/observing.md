@@ -179,7 +179,7 @@ GET /hello 200 532 µs
 
 A served trace stores each function name once, in `trace.names`, and its nodes point at them by index; an in-process trace's nodes carry the name directly. The stream starts at the moment you subscribe and holds a bounded number of facts: a subscriber that falls behind gets `Lagged` with how many it missed, and the loop keeps going.
 
-`control().snapshot()` returns the workers and the queue at one moment, for a status page. A worker in the state `retrying` failed to start and is started again after a pause; `prespawned_children` is the number of PHP children a worker had ready when its pool first filled.
+`control().snapshot()` returns the workers and the queue at one moment, for a status page. A worker in the state `retrying` failed to start and is started again after a pause; `children_ready_at_start` is the number of PHP children a worker had ready when its pool first filled.
 
 ## Trace from the terminal (`ripht run`)
 

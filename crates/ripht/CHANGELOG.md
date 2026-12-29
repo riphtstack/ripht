@@ -109,6 +109,7 @@
 | `ConfiguredServeBuilder` | `ConfiguredPhpBuildServer` |
 | `ServerControl` | `HostControl` |
 | `ServerControl::set_trace_selection` | `HostControl::set_trace_patterns` |
+| `ServerControl::wait_stopped` | `HostControl::wait` |
 | `DevelopmentServer::router` | `DevelopmentServer::router_script` |
 | `ServeErrorKind::RuntimePathNotUtf8` | `ServeErrorKind::PhpBuildPathNotUtf8` |
 | `Command::parse_with_trace` | `Command::parse_ripht_run`, which also reads `--child-entry` |
