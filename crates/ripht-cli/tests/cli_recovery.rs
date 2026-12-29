@@ -317,6 +317,21 @@ fn cargo_doctor_uses_the_invocation_directory_without_loading_an_app() {
     let report = json_report(&output, "doctor", false);
     assert_eq!(report["error"]["code"], "cargo_check_inconclusive");
     assert_eq!(report["error"]["next"], json!(["cargo", "check"]));
+
+    let settings = workspace.join(".cargo/config.toml");
+    fs::write(&settings, "[env]\nRIPHT_PHP_PROJECT =\n").unwrap();
+    let output = ripht_command(&app)
+        .args(["doctor", "--cargo", "--json"])
+        .output()
+        .unwrap();
+    let report = json_report(&output, "doctor", false);
+    assert_eq!(
+        report["error"]["message"],
+        format!(
+            "Cargo check inconclusive ({}: TOML parse error at line 2, column 20: string values must be quoted, expected literal string)",
+            settings.canonicalize().unwrap().display()
+        )
+    );
 }
 
 #[test]
