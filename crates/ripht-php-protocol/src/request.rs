@@ -501,6 +501,10 @@ mod tests {
 
         assert_eq!(decoded, frame);
         assert_eq!(decoded.headers()[0].1, b"first=1");
+        assert_eq!(
+            serde_json::to_value(&frame).expect("request JSON")["headers"][0],
+            serde_json::json!(["cookie", "first=1"])
+        );
         assert!(wire.ends_with(frame.body()));
         assert_eq!(decoded.target_scheme(), Some("http"));
         assert_eq!(decoded.connection(), frame.connection());

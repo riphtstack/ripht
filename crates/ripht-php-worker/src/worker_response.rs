@@ -804,6 +804,7 @@ pub enum WorkerResponseError {
 mod tests {
     use std::io::{self, Cursor};
     use std::num::{NonZeroU32, NonZeroU64};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use ripht_php_protocol::{
@@ -1450,6 +1451,56 @@ mod tests {
                 "a later host request writes nothing"
             );
         }
+    }
+
+    /// Whether a frame is written in part. Every frame ends with a flush.
+    struct FrameInProgress(bool);
+
+    impl Write for FrameInProgress {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = true;
+
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0 = false;
+
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_writer_stays_locked_until_the_frame_is_whole() {
+        let session = WorkerResponseSession::new(FrameInProgress(false), 7, identity());
+        let shared = &session.shared;
+        let is_done = AtomicBool::new(false);
+
+        let split_frames = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut split_frames = 0;
+                while !is_done.load(Ordering::Relaxed) {
+                    if let Ok(writer) = shared.writer.try_lock() {
+                        split_frames += u32::from(writer.0);
+                    }
+                }
+
+                split_frames
+            });
+
+            for call_id in 0..20_000 {
+                let request = host_request(7, identity(), call_id, HostRequestKind::Status);
+                emit_chunk(shared, b"payload").expect("response frame");
+                shared
+                    .write_host_frame(&request, HOST_REQUEST_FRAME_LIMIT, &active)
+                    .expect("host request");
+            }
+            is_done.store(true, Ordering::Relaxed);
+
+            watcher.join().expect("watcher")
+        });
+
+        assert_eq!(split_frames, 0);
     }
 
     /// One thread writes response frames while another writes host requests.

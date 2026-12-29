@@ -550,6 +550,26 @@ async fn a_host_request_frame_is_bounded_by_its_own_limit() {
     ));
 }
 
+#[tokio::test]
+async fn a_host_call_is_bounded_with_its_payload() {
+    let call = framed(&WorkerResponseFrame::HostCall {
+        request_id: 7,
+        identity: input_identity(),
+        call_id: 1,
+        name: "echo".to_string(),
+        payload: vec![b'x'; HOST_CALL_FRAME_LIMIT],
+        wait_ms: 1_000,
+    });
+
+    assert!(matches!(
+        read_response_frame(&mut call.as_slice()).await,
+        Err(RuntimeError::Protocol(ProtocolError::FrameTooLarge {
+            limit: HOST_CALL_FRAME_LIMIT,
+            ..
+        }))
+    ));
+}
+
 /// Linux resets the socket of a peer that exits with input unread, which
 /// is how a template that fails before reading its init frame ends.
 #[tokio::test]
@@ -788,6 +808,7 @@ async fn a_canceled_read_goes_on_where_it_stopped() {
             () = std::future::ready(()) => {}
         }
         output.write_all(&wire[cut..]).await.expect("the rest");
+        drop(output);
 
         let parts = frame.read(&mut stdout).await.expect("the whole frame");
         assert!(
