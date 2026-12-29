@@ -216,6 +216,7 @@ enum CommandKind {
     Doctor(DoctorArgs),
 }
 
+#[cfg(any(unix, feature = "composer"))]
 impl CommandKind {
     /// Whether another program gets the arguments that follow the command.
     const fn passes_arguments_on(&self) -> bool {
@@ -230,6 +231,7 @@ impl CommandKind {
 
 /// Splits `arguments` after a command that passes the rest on. Clap would interpret their flags
 /// and remove `--`.
+#[cfg(any(unix, feature = "composer"))]
 fn split_passed_on(arguments: &[OsString]) -> Option<(Cli, &[OsString])> {
     if php::is_php_name(arguments.first()?) {
         return None;

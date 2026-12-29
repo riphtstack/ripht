@@ -45,9 +45,9 @@ pub(crate) fn ensure_phar(home: &Path) -> Result<PathBuf, String> {
 
 /// Writes what `ripht composer` needs in the Ripht home `home` when `program` runs it. On Windows,
 /// the installer makes `program` a hard link to `file`; elsewhere both are the same.
-pub(crate) fn prepare_for(home: &Path, program: &Path, file: &Path) -> Result<(), Problem> {
+pub(crate) fn prepare_for(home: &Path, program: &Path, file: &Path) -> Result<(), String> {
     ripht::composer::prepare_for(&home.join(DIR), program, file)
-        .map_err(|error| unavailable(format!("Ripht {error}")))
+        .map_err(|error| format!("Ripht {error}"))
 }
 
 pub(crate) fn unavailable(message: String) -> Problem {

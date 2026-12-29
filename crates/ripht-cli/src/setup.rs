@@ -360,12 +360,12 @@ fn prepare_composer(
     program: &Path,
     file: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    crate::composer::bundled::prepare_for(release.home, program, file).map_err(|problem| {
+    crate::composer::bundled::prepare_for(release.home, program, file).map_err(|error| {
         render_problem(
             release.json,
             CommandName::Setup,
             Some(ProblemPhase::Tools),
-            problem,
+            crate::composer::bundled::unavailable(error),
         )
     })
 }
