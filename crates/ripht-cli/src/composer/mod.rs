@@ -552,7 +552,8 @@ async fn wait_for_exit(composer: &mut AsyncGroupChild) -> std::io::Result<()> {
         .expect("Composer has not been reaped");
     let unreaped = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
 
-    while waitid(WaitId::Pid(pid), unreaped)?.is_none() {
+    // macOS also reports a child that is only stopped.
+    while waitid(WaitId::Pid(pid), unreaped)?.is_none_or(|status| status.stopped()) {
         child_ended.recv().await;
     }
 
@@ -710,6 +711,17 @@ mod tests {
 
         assert_eq!(report.failure_code, Some(ComposerFailureCode::Timeout));
         assert!(report.timed_out);
+    }
+
+    #[test]
+    fn a_stopped_composer_finishes_once_it_continues() {
+        let report = run_script(
+            "(while sleep 0.2; do kill -CONT $$; done) & kill -STOP $$; echo '{}'",
+            COMPOSER_TIMEOUT,
+        );
+
+        assert_eq!(report.error, None);
+        assert_eq!(report.details, Some(serde_json::json!({})));
     }
 
     #[test]
