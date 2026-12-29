@@ -312,7 +312,8 @@ where
     ///   stream accepts the bytes, and a TLS flush still sending after
     ///   `timeout` is closed too.
     /// - An HTTP/2 connection closes with all of its streams, once every open
-    ///   one waits for the client to make room.
+    ///   one waits for the client to make room. A client that reads one stream
+    ///   keeps the others, and so does an open WebSocket.
     /// - Each close logs once at `info` with `event = "connection.write_timeout"`.
     ///
     /// [`Self::start`] rejects a zero duration or clock overflow with
@@ -327,7 +328,9 @@ where
     ///
     /// Covers a client that sends nothing, one that never completes a request's
     /// headers, and a kept-alive connection between requests. An open request
-    /// or event stream is never idle, however long it takes.
+    /// or event stream is never idle, however long it takes. An HTTP/2
+    /// connection whose only open streams are WebSockets takes no more requests
+    /// and closes with the last of them.
     ///
     /// [`Self::start`] rejects a zero duration or clock overflow with
     /// [`ServeError::ConnectionIdleTimeout`] before binding the listener.
@@ -336,9 +339,9 @@ where
         self
     }
 
-    /// Limits how many client connections are open at once (default: 1,024,
-    /// plus [`HeldStreams::max_streams`](crate::HeldStreams::max_streams) when
-    /// the router holds streams).
+    /// Sets the maximum number of concurrent client connections, including held
+    /// streams. Defaults to `1024`, plus one slot for each held stream the
+    /// server allows ([`HeldStreams::max_streams`](crate::HeldStreams::max_streams)).
     ///
     /// Counts connections still in their TLS handshake and ones upgraded to
     /// another protocol. When all places are taken, the connection idle longest
@@ -351,7 +354,8 @@ where
     /// On Unix, [`Self::start`] raises the process's soft limit of open files to
     /// two for each connection plus 256, within its hard limit. If that is too
     /// low, fewer connections are open at once, and one `warn` with
-    /// `event = "connection.limit_lowered"` says how many.
+    /// `event = "connection.limit_lowered"` says how many. PHP workers and other
+    /// programs the server starts get the limit from before.
     pub fn max_connections(mut self, connections: NonZeroUsize) -> Self {
         self.listener.max_connections = Some(connections);
         self
@@ -861,9 +865,9 @@ pub enum ServeError {
     ListenerTask(JoinError),
     /// The listener ended before host shutdown was requested.
     ListenerStopped,
-    /// The write timeout is zero or past the monotonic clock range.
+    /// The write timeout is zero or too long for the timer.
     WriteTimeout(Duration),
-    /// The connection idle timeout is zero or past the monotonic clock range.
+    /// The connection idle timeout is zero or too long for the timer.
     ConnectionIdleTimeout(Duration),
 }
 

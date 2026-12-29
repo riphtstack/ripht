@@ -63,7 +63,7 @@ impl Default for ConnectionLimits {
 }
 
 impl ConnectionLimits {
-    /// Refuses a timeout of zero or one past the monotonic clock range.
+    /// Refuses a timeout of zero or one too long for the timer.
     pub(crate) fn ensure_valid(&self) -> Result<(), ServeError> {
         let unusable =
             |timeout: Duration| timeout.is_zero() || Instant::now().checked_add(timeout).is_none();

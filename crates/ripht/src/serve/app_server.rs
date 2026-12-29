@@ -485,7 +485,8 @@ impl AppServer {
     /// Runs a transport handshake (such as TLS via `tokio-rustls`) on every
     /// accepted TCP connection before HTTP parsing.
     ///
-    /// Up to 1,024 handshakes run concurrently with a 10-second timeout each.
+    /// A handshake counts toward the connections that may be open at once, and
+    /// one that has not finished after 10 seconds is dropped.
     /// When [`Acceptor::terminates_tls`] returns `true`, PHP receives
     /// `$_SERVER['HTTPS'] = 'on'`. Include `"h2"` and `"http/1.1"` in your TLS
     /// ALPN protocols to advertise HTTP/2 over HTTPS.
@@ -503,8 +504,9 @@ impl AppServer {
     /// PHP, such as a quiet held stream, is never closed. Behind an
     /// [`acceptor`](Self::acceptor), a write completes when the TLS wrapper
     /// accepts the bytes. An HTTP/2 connection closes with all of its streams,
-    /// once every open one waits for the client to make room. Startup refuses a
-    /// zero timeout before binding.
+    /// once every open one waits for the client to make room; a client that
+    /// reads one stream keeps the others. Startup refuses a zero timeout before
+    /// binding.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = Some(timeout);
         self

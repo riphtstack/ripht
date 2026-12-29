@@ -126,7 +126,13 @@ impl ShutdownRequest {
     ///
     /// A graceful shutdown stops accepting new connections, closes held SSE
     /// streams, and lets in-flight PHP requests finish up to the configured
-    /// drain and deadline intervals.
+    /// drain and deadline intervals. Downloads and Rust routes have until the
+    /// deadline.
+    ///
+    /// It does not wait for WebSockets or other event streams, whose clients
+    /// have to connect again anyway. They close within a second, or with the
+    /// last answer under way on the same HTTP/2 connection. A PHP script that
+    /// writes one learns of it as if its client had left.
     pub fn graceful() -> ShutdownRequestBuilder {
         ShutdownRequestBuilder {
             request: Self {
