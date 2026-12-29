@@ -276,11 +276,7 @@ fn php_goes_on_catching_signals_with_a_console_open() {
 /// signal in that time changes nothing.
 #[test]
 fn a_terminal_nobody_reads_delays_a_signal_briefly() {
-    for signals in [
-        &[libc::SIGTERM][..],
-        &[libc::SIGINT, libc::SIGINT],
-        &[libc::SIGHUP],
-    ] {
+    let end = |signals: &[libc::c_int]| {
         let app = application(DRAW_UNTIL_SIGNAL);
         let OpenptyResult { master, slave } = openpty(None, None).expect("open a pty");
         let mut shell = ripht_in_a_shell(
@@ -306,7 +302,13 @@ fn a_terminal_nobody_reads_delays_a_signal_briefly() {
         // The shell ends once its terminal is read.
         let _screen = drain(master);
         exit_within(&mut shell, DEADLINE);
-    }
+    };
+
+    thread::scope(|ends| {
+        ends.spawn(|| end(&[libc::SIGTERM]));
+        ends.spawn(|| end(&[libc::SIGINT, libc::SIGINT]));
+        ends.spawn(|| end(&[libc::SIGHUP]));
+    });
 }
 
 fn wait_for_file(path: &std::path::Path) -> String {

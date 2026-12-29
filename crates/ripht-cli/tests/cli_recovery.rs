@@ -14,8 +14,8 @@ use serde_json::json;
 
 mod support;
 use support::{
-    install_unselected_build, isolated_command, json_report, open_store, ripht_command, tempdir,
-    write_bundle_with_worker_binary,
+    install_unselected_build, isolated_command, json_report, open_store, place_ripht,
+    ripht_command, tempdir, write_bundle_with_worker_binary,
 };
 
 const LAUNCHER: &str = env!("CARGO_BIN_EXE_ripht");
@@ -212,7 +212,7 @@ fn ext_list_asks_to_reinstall_ripht_beside_a_damaged_bundled_build() {
     fs::create_dir(&runtime).unwrap();
     fs::write(runtime.join("ripht-runtime.json"), "damaged").unwrap();
     let launcher = bin.join("ripht");
-    fs::copy(LAUNCHER, &launcher).unwrap();
+    place_ripht(&launcher);
     let output = isolated_command(&launcher, &home)
         .current_dir(root.path())
         .args(["ext", "list", "--json"])
@@ -368,7 +368,7 @@ fn a_same_schema_release_upgrade_refreshes_the_installed_worker() {
     let release = root.path().join("release");
     fs::create_dir_all(release.join("bin")).unwrap();
     let launcher = release.join("bin/ripht");
-    fs::copy(LAUNCHER, &launcher).unwrap();
+    place_ripht(&launcher);
     write_bundle_with_worker_binary(&release.join("runtime"), &launcher, PHP_VERSION);
 
     let output = isolated_command(&launcher, &home)
@@ -408,7 +408,7 @@ fn setup_keeps_a_custom_build_until_replacement_is_requested() {
     let release = root.path().join("release");
     fs::create_dir_all(release.join("bin")).unwrap();
     let launcher = release.join("bin/ripht");
-    fs::copy(LAUNCHER, &launcher).unwrap();
+    place_ripht(&launcher);
     write_bundle_with_worker_binary(&release.join("runtime"), &launcher, PHP_VERSION);
 
     let setup = |flags: &[&str]| {

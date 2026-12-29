@@ -47,6 +47,16 @@ pub const WORKER: &str = "worker.exe";
 #[cfg(windows)]
 pub const PHP: &str = WORKER;
 
+/// Puts the `ripht` under test at `path`, as a link where it can: macOS checks
+/// a copied executable for seconds when it first starts.
+#[cfg(unix)]
+pub fn place_ripht(path: &Path) {
+    let built = env!("CARGO_BIN_EXE_ripht");
+    if fs::hard_link(built, path).is_err() {
+        fs::copy(built, path).unwrap();
+    }
+}
+
 /// A temporary directory removed on drop, even after it held a frozen generation.
 ///
 /// A published generation is read-only, so `TempDir` cannot delete it and hides
