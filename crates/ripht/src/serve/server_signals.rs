@@ -6,17 +6,24 @@ use std::io;
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
 use ripht_host::ShutdownRequest;
 #[cfg(unix)]
-use tokio::time::Instant;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 /// How long a terminal may take to close after its `SIGHUP`: a shell passes the
 /// signal on before it ends.
 #[cfg(unix)]
 const HANGUP_SETTLES: Duration = Duration::from_millis(100);
+
+/// How often to look whether the terminal closed without a `SIGHUP`, as it does
+/// for a background server whose shell has already left.
+#[cfg(unix)]
+const TERMINAL_LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// An OS signal asking a running HTTP server to stop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,7 +75,9 @@ pub enum ServerSignal {
 /// `SIGHUP` asks for a reload, and is also what closing the server's terminal
 /// sends. A closed terminal stops the server once, however many `SIGHUP`s it
 /// causes, and never ends a drain early. A server that started without a
-/// terminal, or with `SIGHUP` ignored as `nohup` leaves it, always reloads.
+/// terminal or with `SIGHUP` ignored, as `nohup` leaves it, always reloads, and
+/// so does one that outlived its shell and terminal.
+/// What the program writes to a closed terminal goes to `/dev/null`.
 pub struct ServerSignals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
@@ -82,6 +91,12 @@ pub struct ServerSignals {
     /// When to decide what an unanswered `SIGHUP` means.
     #[cfg(unix)]
     hangup_settles: Option<Instant>,
+    #[cfg(unix)]
+    terminal_looks: Interval,
+    /// Whether the last look found the terminal closed. A `SIGHUP` that it sent
+    /// arrives before the next look.
+    #[cfg(unix)]
+    looked_closed: bool,
     #[cfg(windows)]
     ctrl_c: tokio::signal::windows::CtrlC,
     #[cfg(windows)]
@@ -90,8 +105,8 @@ pub struct ServerSignals {
     ctrl_close: tokio::signal::windows::CtrlClose,
     #[cfg(windows)]
     worker_heard_close: ripht_host::ConsoleClosing,
-    /// A terminal closes once, and both the system and a shell or a worker can
-    /// report it.
+    /// A console closes once, and both the system and a worker can report it.
+    #[cfg(windows)]
     terminal_closed: bool,
 }
 
@@ -108,7 +123,13 @@ impl ServerSignals {
 
         // Asked first: tokio's handler takes the place of an ignored signal.
         let hangup = ripht_php_sapi::signal_action(libc::SIGHUP)?;
-        let hangup_may_stop = hangup.sa_sigaction != libc::SIG_IGN && !terminal_is_closed();
+        let hangup_ignored = hangup.sa_sigaction == libc::SIG_IGN;
+        if hangup_ignored {
+            ripht_host::keep_hangup_ignored();
+        }
+        let hangup_may_stop = !hangup_ignored && !terminal_is_closed();
+        let mut terminal_looks = tokio::time::interval(TERMINAL_LOOK_INTERVAL);
+        terminal_looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         Ok(Self {
             interrupt: signal(SignalKind::interrupt())?,
@@ -116,7 +137,8 @@ impl ServerSignals {
             hangup: signal(SignalKind::hangup())?,
             hangup_may_stop,
             hangup_settles: None,
-            terminal_closed: false,
+            terminal_looks,
+            looked_closed: false,
         })
     }
 
@@ -159,16 +181,21 @@ impl ServerSignals {
                 biased;
                 _ = self.interrupt.recv() => return ServerSignal::Stop(StopSignal::Interrupt),
                 _ = self.terminate.recv() => return ServerSignal::Stop(StopSignal::Terminate),
-                _ = self.hangup.recv(), if self.hangup_settles.is_none() && !self.terminal_closed => {
+                _ = self.hangup.recv(), if self.hangup_settles.is_none() => {
+                    leave_closed_terminal();
                     self.hangup_settles = Some(Instant::now() + HANGUP_SETTLES);
                 }
                 () = sleep_until(self.hangup_settles), if self.hangup_settles.is_some() => {
                     self.hangup_settles = None;
-                    if !self.hangup_may_stop || !terminal_is_closed() {
+                    if !leave_closed_terminal() || !self.hangup_may_stop {
                         return ServerSignal::Reload;
                     }
-                    self.terminal_closed = true;
                     return ServerSignal::Stop(StopSignal::TerminalClosed);
+                }
+                _ = self.terminal_looks.tick(), if self.hangup_may_stop && self.hangup_settles.is_none() => {
+                    let closed = leave_closed_terminal();
+                    self.hangup_may_stop = !(closed && self.looked_closed);
+                    self.looked_closed = closed;
                 }
             }
         }
@@ -195,6 +222,11 @@ impl ServerSignals {
     /// stops it at once: its second interrupt or `SIGTERM`. A closing terminal
     /// is not one, before or during the drain.
     pub async fn second_stop(&mut self, first: StopSignal) {
+        // A drain asks nothing more of the terminal.
+        #[cfg(unix)]
+        {
+            self.hangup_may_stop = false;
+        }
         let mut requested = first != StopSignal::TerminalClosed;
         loop {
             match self.next().await {
@@ -226,6 +258,29 @@ fn terminal_is_closed() -> bool {
         .and_then(|mut terminal| without_background_stop(|| terminal.write(&[])));
 
     answer.is_err_and(|error| matches!(error.raw_os_error(), Some(libc::ENXIO | libc::EIO)))
+}
+
+/// Whether the terminal is closed. Standard output and error that lead to a
+/// closed one lead to `/dev/null` from then on, because `println!` and most
+/// loggers panic when a write fails.
+#[cfg(unix)]
+fn leave_closed_terminal() -> bool {
+    if !terminal_is_closed() {
+        return false;
+    }
+    for output in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // SAFETY: a write of no bytes reads no memory.
+        let written =
+            without_background_stop(|| unsafe { libc::write(output, std::ptr::null(), 0) });
+        if written == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EIO)
+            && let Ok(null) = File::options().write(true).open("/dev/null")
+        {
+            // SAFETY: both descriptors are open, and dup2 swaps one in one step.
+            unsafe { libc::dup2(null.as_raw_fd(), output) };
+        }
+    }
+    true
 }
 
 /// Runs `write` with `SIGTTOU` blocked, which stops a background process that

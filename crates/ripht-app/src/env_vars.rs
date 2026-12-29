@@ -294,10 +294,9 @@ impl From<String> for EnvVarSource {
 
 /// Error returned by [`EnvVarsBuilder::build`] for the first layer that failed
 /// validation or file I/O.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub struct EnvVarsBuildError {
     site: Box<EnvVarSource>,
-    #[source]
     error: EnvVarInputError,
 }
 
@@ -307,6 +306,12 @@ impl fmt::Display for EnvVarsBuildError {
             write!(formatter, "environment source {}: ", self.site.name)?;
         }
         self.error.fmt(formatter)
+    }
+}
+
+impl std::error::Error for EnvVarsBuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
     }
 }
 
@@ -942,8 +947,8 @@ pub enum EnvVarInputError {
         /// Path to the unreadable `.env` file.
         path: PathBuf,
         /// The underlying I/O error.
-        #[source]
-        source: io::Error,
+        // `r#` keeps thiserror from returning it from `source()`.
+        r#source: io::Error,
     },
     /// A line of a `.env` file has no valid variable name.
     #[error(

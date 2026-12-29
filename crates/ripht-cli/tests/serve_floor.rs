@@ -1086,6 +1086,35 @@ fn serve_leaves_no_forked_process_behind() {
     }
 }
 
+/// `nohup` starts a program with SIGHUP ignored.
+#[test]
+fn programs_php_starts_ignore_sighup_when_ripht_serve_was_started_so() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("public/index.php"),
+        "<?php echo shell_exec('kill -HUP $$; echo survived');",
+    )
+    .expect("write front controller");
+
+    for exec_workers in [false, true] {
+        let mut serve = Server::command(&fixture, &[]);
+        if exec_workers {
+            serve.env("RIPHT_TEST_EXEC_WORKERS", "1");
+        }
+        // SAFETY: the closure makes one async-signal-safe system call.
+        unsafe {
+            serve.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let server = Server::listening(serve);
+
+        assert_eq!(server.get("/"), (200, b"survived\n".to_vec()));
+        server.stop();
+    }
+}
+
 /// The kernel gives a signal sent to the worker process to any thread that does
 /// not block it, so every worker thread but PHP's must block both stop signals.
 #[cfg(target_os = "linux")]

@@ -1829,7 +1829,7 @@ fn project_resolver_config(
 /// links. Releases compare as whole `PHP_VERSION` strings, so `8.6.0RC6` is
 /// not `8.6.0`.
 #[derive(Debug)]
-struct PhpVersionMismatch {
+pub(crate) struct PhpVersionMismatch {
     recorded: String,
 }
 
@@ -2353,7 +2353,7 @@ impl Error for ApplicationWorkerError {
 }
 
 #[derive(Debug)]
-enum ApplicationWorkerBootstrapError {
+pub(crate) enum ApplicationWorkerBootstrapError {
     PhpBuild(PhpBuildError),
     PhpVersion(PhpVersionMismatch),
     Io(std::io::Error),
@@ -2364,6 +2364,7 @@ enum ApplicationWorkerBootstrapError {
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     PhpIni(crate::app::RequestError),
+    PhpStartedBeforeServing,
     #[cfg(feature = "native")]
     HeldStreamsAfterRequest,
     #[cfg(feature = "native")]
@@ -2393,6 +2394,9 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             Self::PhpIni(error) => error.fmt(formatter),
+            Self::PhpStartedBeforeServing => formatter.write_str(
+                "this program configured or started PHP before serving, so PHP cannot take the app's settings: call ripht::worker::dispatch_with(&app) first",
+            ),
             #[cfg(feature = "native")]
             Self::HeldStreamsAfterRequest => formatter.write_str(
                 "this app sent a request before serving, so PHP cannot hold streams: call ripht::worker::dispatch_with(&app) before the first send()",
@@ -2426,7 +2430,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::EngineProcess(error) => error.source(),
             #[cfg(feature = "native")]
             Self::HeldStreamsAfterRequest => None,
-            Self::ExecutableMismatch { .. } => None,
+            Self::PhpStartedBeforeServing | Self::ExecutableMismatch { .. } => None,
         }
     }
 }
@@ -2628,6 +2632,39 @@ mod tests {
         assert!(command.source.is::<crate::command::CommandConfigError>());
         assert_eq!(startup.kind(), ApplicationWorkerErrorKind::Worker);
         assert!(startup.to_string().contains("starting the PHP engine"));
+    }
+
+    #[test]
+    fn a_worker_error_returns_only_a_cause_its_text_leaves_out() {
+        use ApplicationWorkerBootstrapError as Bootstrap;
+
+        let full = || std::io::Error::other("the disk is full");
+        let engine = || ripht_php_sapi::SapiError::NotInitialized;
+        for error in [
+            Bootstrap::Io(full()),
+            Bootstrap::Configure(engine()),
+            Bootstrap::EngineStartup(engine()),
+            Bootstrap::App(engine().into()),
+            Bootstrap::EngineConfig(crate::command::CommandConfigError::EmptyIniKey),
+            Bootstrap::PhpIni(crate::app::RequestError::Entrypoint {
+                path: "public/index.php".into(),
+                source: full(),
+            }),
+            Bootstrap::PhpStartedBeforeServing,
+        ] {
+            assert!(error.source().is_none(), "{error}");
+            let worker = ripht_php_worker::WorkerError::Bootstrap(Box::new(error));
+            let error = ApplicationWorkerError::worker(worker);
+            assert!(error.source().is_none(), "{error}");
+        }
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("the settings are not readable")]
+        struct Unreadable(#[source] std::io::Error);
+
+        let error = ApplicationWorkerError::configure(Unreadable(full()));
+        let cause = error.source().expect("the disk");
+        assert_eq!(cause.to_string(), full().to_string());
     }
 
     fn application_plan() -> ApplicationPlan {

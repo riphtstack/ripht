@@ -5,12 +5,15 @@ use std::path::PathBuf;
 
 /// An error returned while locating a Composer project, reading
 /// `composer.json`, or validating entrypoint discovery paths.
+///
+/// Its text holds the underlying error, so
+/// [`source`](std::error::Error::source) does not return it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DiscoveryError {
     /// [`std::env::current_dir`] failed while resolving a relative path.
     #[error("failed to resolve the current directory: {0}")]
-    ResolveCurrentDirectory(#[source] io::Error),
+    ResolveCurrentDirectory(io::Error),
 
     /// The target project path does not exist or could not be canonicalized.
     #[error("failed to resolve project path {path}: {source}")]
@@ -18,8 +21,8 @@ pub enum DiscoveryError {
         /// The requested path after joining it with the working directory.
         path: PathBuf,
         /// The underlying I/O error.
-        #[source]
-        source: io::Error,
+        // `r#` keeps thiserror from returning it from `source()`.
+        r#source: io::Error,
     },
 
     /// The requested project path exists, but it is a file rather than a
@@ -43,8 +46,7 @@ pub enum DiscoveryError {
         /// Path to the `composer.json` file.
         path: PathBuf,
         /// The underlying I/O error.
-        #[source]
-        source: io::Error,
+        r#source: io::Error,
     },
 
     /// A located `composer.json` file was not valid JSON.
@@ -53,8 +55,7 @@ pub enum DiscoveryError {
         /// Path to the malformed `composer.json` file.
         path: PathBuf,
         /// The JSON parsing error.
-        #[source]
-        source: serde_json::Error,
+        r#source: serde_json::Error,
     },
 
     /// Walking up from the starting directory reached the filesystem root

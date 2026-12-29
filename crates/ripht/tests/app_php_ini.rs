@@ -23,6 +23,8 @@ use support::serve_fixture::{request, response_body, stop, write_php_build};
 
 const SCENARIO: &str = "--php-ini-scenario";
 
+const STARTED_EARLY: &str = "this program configured or started PHP before serving, so PHP cannot take the app's settings: call ripht::worker::dispatch_with(&app) first";
+
 /// Set on a bundled worker that stands in for one an earlier Ripht made: it
 /// does not take this host's worker token and exits before its handshake.
 const EARLIER_WORKER_ENV: &str = "ACME_EARLIER_WORKER";
@@ -66,7 +68,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("bundled-phprc", "64M|1234|0"),
         ("linked-after-send", "64M|1000|1"),
         ("linked-after-send-phprc", "64M|1234|0"),
-        ("linked-after-start", "32M|1234|1"),
     ];
     for (name, expected) in in_process {
         assert_eq!(run(project.path(), name)?, expected, "scenario {name}");
@@ -115,6 +116,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "this app sent a request before serving, so PHP cannot hold streams: call ripht::worker::dispatch_with(&app) before the first send()",
             ],
         ),
+        ("linked-after-start", &[STARTED_EARLY]),
+        ("linked-after-run", &[STARTED_EARLY]),
+        ("extension-after-run", &[STARTED_EARLY]),
         ("plan-without-config", &["configuration"]),
         (
             "earlier-bundle",
@@ -146,7 +150,7 @@ fn run(project: &Path, name: &str) -> Result<String, Box<dyn Error>> {
         .env_remove("PHPRC")
         .env_remove("PHP_INI_SCAN_DIR")
         .env_remove(EARLIER_WORKER_ENV);
-    if name.ends_with("phprc") || name == "linked-after-start" {
+    if name.ends_with("phprc") {
         command.env("PHPRC", project.join("php.ini"));
     }
     let output = command.output()?;
@@ -221,6 +225,14 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             ripht::Engine::start()?;
             body(&app)?;
             serve(app)
+        }
+        "linked-after-run" | "extension-after-run" => {
+            let request = ripht::execution::CliRequest::new().build("app/public/index.php")?;
+            let _ = ripht::run(request)?;
+            serve(match name {
+                "linked-after-run" => app,
+                _ => app.extensions(jobs),
+            })
         }
         "held-streams-after-send" => {
             body(&app)?;

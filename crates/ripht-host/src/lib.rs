@@ -255,6 +255,9 @@ pub use resolver::{
     ScriptPath, ServePlan, ServeRequest, ServeResolver, StaticPlan,
 };
 // Named by public signatures here; the types belong to the internal `ripht-php-protocol` crate.
+#[cfg(all(feature = "http", unix))]
+#[doc(hidden)]
+pub use process::inheritance::keep_hangup_ignored;
 #[cfg(feature = "http")]
 #[doc(hidden)]
 pub use ripht_php_protocol::{

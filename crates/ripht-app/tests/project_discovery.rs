@@ -1,3 +1,4 @@
+use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -124,12 +125,21 @@ fn nul_project_path_returns_a_typed_failure() {
 }
 
 #[test]
-fn invalid_composer_json_preserves_the_parse_source() {
+fn a_missing_project_directory_does_not_resolve() {
+    let missing = tempfile::tempdir().expect("parent").path().join("missing");
+    let error = Project::discover(&missing).expect_err("missing directory");
+
+    assert!(matches!(error, DiscoveryError::ResolveProjectPath { .. }));
+    assert!(error.source().is_none(), "the text holds the cause");
+}
+
+#[test]
+fn invalid_composer_json_is_a_parse_failure() {
     let root = project("{");
     let error = Project::discover(root.path()).expect_err("invalid manifest");
 
     assert!(matches!(error, DiscoveryError::InvalidComposer { .. }));
-    assert!(std::error::Error::source(&error).is_some());
+    assert!(error.source().is_none(), "the text holds the cause");
 }
 
 #[test]
@@ -139,11 +149,11 @@ fn invalid_utf8_composer_json_is_a_read_failure() {
     let error = Project::discover(root.path()).expect_err("invalid UTF-8 manifest");
 
     assert!(matches!(error, DiscoveryError::ReadComposer { .. }));
-    assert!(std::error::Error::source(&error).is_some());
+    assert!(error.source().is_none(), "the text holds the cause");
 }
 
 #[test]
-fn removed_composer_json_preserves_the_read_source() {
+fn removed_composer_json_is_a_read_failure() {
     let root = project("{}");
     let location = locate_composer_from(root.path())
         .expect("lookup")
@@ -153,7 +163,7 @@ fn removed_composer_json_preserves_the_read_source() {
     let error = parse_composer(&location).expect_err("removed manifest");
 
     assert!(matches!(error, DiscoveryError::ReadComposer { .. }));
-    assert!(std::error::Error::source(&error).is_some());
+    assert!(error.source().is_none(), "the text holds the cause");
 }
 
 #[test]

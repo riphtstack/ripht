@@ -2,7 +2,7 @@
 //! its workers, and stops it when its terminal closed.
 //!
 //! The binary is its own linked worker. `--run-server <root> <address>` serves
-//! in a session of its own, on a pseudo-terminal the test closes.
+//! in a session of its own and logs to its terminal, which the test closes.
 
 #[cfg(unix)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -17,14 +17,16 @@ mod unix {
     use std::collections::BTreeSet;
     use std::error::Error;
     use std::ffi::OsStr;
-    use std::fs;
+    use std::fs::{self, File};
     use std::io::{self, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
-    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::process::{Child, Command, ExitStatus};
     use std::ptr::null_mut;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -34,6 +36,12 @@ mod unix {
 
     const LIMIT: Duration = Duration::from_secs(30);
     const RUN_SERVER: &str = "--run-server";
+    /// Keeps the server from writing to its terminal, which would stop it in
+    /// `tostop` mode, and waits for it.
+    const LOG_TO_A_FILE: &str =
+        r#"stty tostop; set -m; "$@" > "$0.log" 2>&1 & echo $! > "$0"; wait $!"#;
+    /// What `server &` and `exit` do; the terminal's next line is the `exit`.
+    const LEAVE_ON_ENTER: &str = r#"set -m; "$@" & echo $! > "$0"; read"#;
 
     const INDEX: &str = r#"<?php
 $root = dirname(__DIR__);
@@ -54,6 +62,7 @@ echo getmypid();
     pub fn main() -> Outcome {
         let args = std::env::args().collect::<Vec<_>>();
         if args.get(1).is_some_and(|arg| arg == RUN_SERVER) {
+            tracing_subscriber::fmt().with_writer(io::stderr).init();
             App::discover(&args[2])?
                 .serve(args[3].as_str())
                 .workers(2)
@@ -76,6 +85,7 @@ echo getmypid();
         a_terminal_that_closes_during_a_drain_changes_nothing(root)?;
         a_second_sigterm_ends_the_drain_of_a_closed_terminal(root)?;
         a_terminal_that_closes_after_sighup_stops_the_server(root)?;
+        a_server_that_outlived_its_shell_and_terminal_reloads(root)?;
         a_server_started_with_hangups_ignored_outlives_its_terminal(root)?;
         sighup_replaces_the_workers_of_a_background_server(root)?;
         a_program_php_starts_treats_sighup_as_the_server_was_started(root)?;
@@ -168,12 +178,32 @@ echo getmypid();
     /// closes, and nothing signals a background job again.
     fn a_terminal_that_closes_after_sighup_stops_the_server(root: &Path) -> Outcome {
         let (window, terminal) = open_terminal()?;
-        let server = Server::start_in_background(root, terminal)?;
+        let server = Server::start_in_background(root, terminal, LOG_TO_A_FILE)?;
 
         server.signal_group(libc::SIGHUP)?;
         thread::sleep(Duration::from_millis(5));
         drop(window);
 
+        wait_until("the server exits", || Ok(server.is_gone()))?;
+        let log = fs::read_to_string(root.join("job.log"))?;
+        assert!(log.contains("stopping on TerminalClosed"), "{log}");
+        Ok(())
+    }
+
+    /// The system sends no `SIGHUP` when a terminal closes whose shell has left.
+    fn a_server_that_outlived_its_shell_and_terminal_reloads(root: &Path) -> Outcome {
+        let (mut window, terminal) = open_terminal()?;
+        let mut server = Server::start_in_background(root, terminal, LEAVE_ON_ENTER)?;
+        let old = server.workers()?;
+
+        window.end.write_all(b"\n")?;
+        server.leader.wait()?;
+        drop(window);
+        thread::sleep(Duration::from_millis(2_500));
+        server.signal(libc::SIGHUP)?;
+        server.wait_until_replaced(&old)?;
+
+        server.signal(libc::SIGTERM)?;
         wait_until("the server exits", || Ok(server.is_gone()))
     }
 
@@ -194,7 +224,7 @@ echo getmypid();
     /// The terminal's `tostop` mode stops a background program that writes to it.
     fn sighup_replaces_the_workers_of_a_background_server(root: &Path) -> Outcome {
         let (_window, terminal) = open_terminal()?;
-        let mut server = Server::start_in_background(root, terminal)?;
+        let mut server = Server::start_in_background(root, terminal, LOG_TO_A_FILE)?;
         let old = server.workers()?;
 
         server.signal_group(libc::SIGHUP)?;
@@ -206,6 +236,11 @@ echo getmypid();
 
     fn a_program_php_starts_treats_sighup_as_the_server_was_started(root: &Path) -> Outcome {
         for (hangup, answer) in [(libc::SIG_DFL, ""), (libc::SIG_IGN, "survived\n")] {
+            let (_window, terminal) = open_terminal()?;
+            let server = Server::start(root, terminal, hangup)?;
+            assert_eq!(get(server.address, "/program.php")?, answer);
+            drop(server);
+
             // SAFETY: neither value is a handler, and no other thread runs yet.
             let previous = unsafe { libc::signal(libc::SIGHUP, hangup) };
             tokio::runtime::Runtime::new()?.block_on(async {
@@ -254,15 +289,12 @@ echo getmypid();
         }
 
         /// Starts the server as a background job, which has a process group of
-        /// its own.
-        fn start_in_background(root: &Path, terminal: OwnedFd) -> Outcome<Self> {
+        /// its own, with a `script` that writes the job's process ID to `$0`.
+        fn start_in_background(root: &Path, terminal: OwnedFd, script: &str) -> Outcome<Self> {
             let job = root.join("job");
-            let mut shell = Command::new("/bin/sh");
+            let mut shell = Command::new("/bin/bash");
             shell
-                .args([
-                    "-c",
-                    r#"stty tostop; set -m; "$@" & echo $! > "$0"; wait $!"#,
-                ])
+                .args(["--noprofile", "--norc", "-c", script])
                 .arg(&job)
                 .arg(std::env::current_exe()?);
             let mut server = Self::spawn(shell, root, terminal, libc::SIG_DFL)?;
@@ -288,9 +320,9 @@ echo getmypid();
             command
                 .args([OsStr::new(RUN_SERVER), root.as_os_str()])
                 .arg(address.to_string())
-                .stdin(terminal)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stdin(terminal.try_clone()?)
+                .stdout(terminal.try_clone()?)
+                .stderr(terminal);
             // SAFETY: the closure makes only async-signal-safe system calls.
             unsafe {
                 command.pre_exec(move || {
@@ -387,9 +419,46 @@ echo getmypid();
         Ok(())
     }
 
-    /// The end of a new pseudo-terminal that a terminal program holds, and the
-    /// end its programs run on. Dropping the first closes the terminal.
-    fn open_terminal() -> io::Result<(OwnedFd, OwnedFd)> {
+    /// The end of a pseudo-terminal that a terminal program holds. It reads what
+    /// the programs there write, and dropping it closes the terminal.
+    struct Window {
+        end: File,
+        closed: Arc<AtomicBool>,
+        reader: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Window {
+        fn open(end: OwnedFd) -> io::Result<Self> {
+            let end = File::from(end);
+            let closed = Arc::new(AtomicBool::new(false));
+            let mut shown = end.try_clone()?;
+            let reader = thread::spawn({
+                let closed = Arc::clone(&closed);
+                move || {
+                    while !closed.load(Ordering::Relaxed) {
+                        if !matches!(shown.read(&mut [0; 4096]), Ok(1..)) {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                }
+            });
+            Ok(Self {
+                end,
+                closed,
+                reader: Some(reader),
+            })
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::Relaxed);
+            let _ = self.reader.take().map(thread::JoinHandle::join);
+        }
+    }
+
+    /// A new pseudo-terminal: its window, and the end its programs run on.
+    fn open_terminal() -> io::Result<(Window, OwnedFd)> {
         let (mut window, mut terminal) = (0, 0);
         // SAFETY: openpty writes the two descriptors and takes null for its
         // defaults.
@@ -405,13 +474,19 @@ echo getmypid();
         if opened != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: openpty has just opened both, and nothing else owns them.
+        let (window, terminal) =
+            unsafe { (OwnedFd::from_raw_fd(window), OwnedFd::from_raw_fd(terminal)) };
         // SAFETY: fcntl changes only this descriptor's flags. A copy in the
         // server would keep the terminal open.
-        if unsafe { libc::fcntl(window, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        let kept = unsafe {
+            libc::fcntl(window.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                && libc::fcntl(window.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) == 0
+        };
+        if !kept {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: openpty has just opened both, and nothing else owns them.
-        Ok(unsafe { (OwnedFd::from_raw_fd(window), OwnedFd::from_raw_fd(terminal)) })
+        Ok((Window::open(window)?, terminal))
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> Outcome<bool>) -> Outcome {
