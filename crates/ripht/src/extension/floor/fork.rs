@@ -1158,7 +1158,8 @@ fn run_boot_php(program: &Program, handle: u64, spare: bool) -> i32 {
 }
 
 /// The PHP a child runs: it requires `auto_prepend_file`, the autoload file and the
-/// bootstrap file, then calls the entry and exits with what it returns.
+/// bootstrap file, then calls the entry and exits with what it returns, or 0 for
+/// nothing.
 ///
 /// PHP runs `auto_prepend_file` only around a primary script, never around inline
 /// code, and a child boots inline. The child therefore asks the engine for the value
@@ -1221,7 +1222,7 @@ fn boot_code(program: &Program, spare: bool) -> Vec<u8> {
     }
     code.extend_from_slice(b"exit((");
     push_php_literal(&mut code, entry.as_bytes());
-    code.extend_from_slice(b")());");
+    code.extend_from_slice(b")() ?? 0);");
 
     code
 }
@@ -1416,7 +1417,7 @@ mod tests {
 
         assert!(code.contains(r"include_once '/a\'b\\c/autoload.php';"));
         assert!(code.contains(r"is_callable('App\\Child::main')"));
-        assert!(code.ends_with(r"exit(('App\\Child::main')());"));
+        assert!(code.contains(r"('App\\Child::main')()"));
     }
 
     #[test]

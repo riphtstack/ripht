@@ -217,6 +217,10 @@ const CASES: &[Case] = &[
         a_child_without_its_entry_sends_no_reply,
     ),
     (
+        "a_child_exits_with_what_its_entry_returns",
+        a_child_exits_with_what_its_entry_returns,
+    ),
+    (
         "a_child_that_ended_frees_its_place_before_it_is_reaped",
         a_child_that_ended_frees_its_place_before_it_is_reaped,
     ),
@@ -1444,6 +1448,44 @@ fn a_child_without_its_entry_says_what_is_missing(_process: EngineProcess) -> Ca
         ensure(stderr.trim_end() == line, || {
             format!("expected {line:?}, got {stderr:?}")
         })?;
+    }
+
+    Ok(())
+}
+
+/// What the entry returns goes to PHP's `exit()`, and an entry that returns nothing
+/// ends with 0.
+fn a_child_exits_with_what_its_entry_returns(_process: EngineProcess) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+    let autoload = directory.path().join("autoload.php");
+    let expected = [
+        ("", 0, ""),
+        ("return null;", 0, ""),
+        ("return 7;", 7, ""),
+        ("return true;", 1, ""),
+        ("return false;", 0, ""),
+        ("return 2.0;", 2, ""),
+        ("return 2.5;", 2, "loses precision"),
+        ("return 'done';", 0, "done"),
+        ("return [];", 255, "Uncaught TypeError"),
+    ];
+
+    for (returned, status, output) in expected {
+        fs::write(
+            &autoload,
+            format!(
+                "<?php namespace TestChild; final class Entry {{ public static function main() {{ {returned} }} }}"
+            ),
+        )?;
+        let (ended, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
+        let written = String::from_utf8([stdout, stderr].concat())?;
+
+        ensure(
+            ended == Some(status)
+                && written.contains(output)
+                && written.is_empty() == output.is_empty(),
+            || format!("an entry with `{returned}` exited {ended:?} and wrote {written:?}"),
+        )?;
     }
 
     Ok(())
