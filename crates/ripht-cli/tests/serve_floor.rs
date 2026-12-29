@@ -841,6 +841,7 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
 
 /// The replacement worker never gets ready, and a queued request makes the
 /// drain wait for it.
+#[cfg(feature = "test-support")]
 #[test]
 fn serve_ends_a_start_in_progress_on_a_second_signal() {
     let scratch = tempdir().expect("worker fixture directory");
