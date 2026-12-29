@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.3.x (beta) | Yes |
-| Earlier | No |
+| Latest release | Yes |
+| Older releases | No |
 
 ## Report a vulnerability
 

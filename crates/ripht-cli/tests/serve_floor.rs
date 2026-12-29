@@ -733,6 +733,7 @@ fn serve_ends_a_start_when_its_terminal_closes() {
 
 /// A reload asked for while the workers start replaces them once they have:
 /// they may have read the old code already.
+#[cfg(feature = "test-support")]
 #[test]
 fn serve_reloads_after_a_start_that_sighup_interrupted() {
     let scratch = tempdir().expect("worker fixture directory");

@@ -18,4 +18,4 @@ echo json_encode([
     'drops_during' => $dropsDuring,
     'panic' => $panic,
     'label_after_panic' => $labelAfterPanic,
-]);
+], JSON_THROW_ON_ERROR);
