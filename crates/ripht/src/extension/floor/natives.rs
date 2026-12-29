@@ -918,7 +918,8 @@ fn std_stream(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 ///
 /// Opens a non-blocking outbound TCP connection in Rust and returns an opaque
 /// reactor handle. The addresses of `$host` are tried one after another while PHP
-/// polls ([`Reactor::connect`]). TLS is not supported and is refused with
+/// polls ([`Reactor::connect`]). An address that does not answer is given up only
+/// after the system's own connect timeout. TLS is not supported and is refused with
 /// `tls_unsupported`; an out-of-range port is refused with `bad_port`.
 fn net_connect(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let host = call.arg_value(1)?.string()?;

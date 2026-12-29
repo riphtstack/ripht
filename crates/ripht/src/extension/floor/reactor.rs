@@ -465,15 +465,23 @@ impl Reactor {
                 .map_err(|error| format!("wait: {error}"))?;
 
             let mut ready = Vec::new();
+            // kqueue reports reading and writing apart, so a handle that went on to its
+            // next address can have a second event here, from the socket it left.
+            let mut moved_on = HashSet::new();
             self.with_handles(|reactor| {
                 for event in events.iter() {
                     let id = event.key as u64;
+                    if moved_on.contains(&id) {
+                        continue;
+                    }
                     if reactor.settle(id)? {
                         ready.push(Readiness {
                             id,
                             readable: event.readable,
                             writable: event.writable,
                         });
+                    } else {
+                        moved_on.insert(id);
                     }
                 }
                 Ok(())
@@ -727,41 +735,53 @@ mod tests {
         listener.local_addr().expect("address")
     }
 
-    /// Connects through `addresses` as PHP does: arm for writing, poll until the
-    /// handle is reported, ask for the result.
-    fn connect_through(reactor: &Reactor, addresses: &[SocketAddr]) -> (u64, Result<(), String>) {
+    /// Connects through `addresses` as PHP does: arm for writing, and for reading too
+    /// when `readable`, poll until the handle is reported, ask for the result.
+    fn connect_through(
+        reactor: &Reactor,
+        addresses: &[SocketAddr],
+        readable: bool,
+    ) -> (u64, Result<(), String>) {
         reactor.open().expect("open");
         let id = reactor
             .connect_to(Vec::from(addresses).into_iter())
             .expect("an attempt");
         assert_eq!(reactor.connect_result(id), Err("connect_pending".into()));
-        reactor.arm(id, false, true).expect("arm");
+        reactor.arm(id, readable, true).expect("arm");
         let ready = reactor.poll(Some(Duration::from_secs(20))).expect("poll");
 
-        assert_eq!(ready.iter().map(|one| one.id).collect::<Vec<_>>(), [id]);
+        assert!(!ready.is_empty() && ready.iter().all(|one| one.id == id));
         (id, reactor.connect_result(id))
     }
 
     #[test]
     fn a_connect_goes_on_to_the_next_address_under_the_same_handle() {
-        let reactor = Reactor::new();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let open = listener.local_addr().expect("address");
-        let (id, result) = connect_through(&reactor, &[closed_address(), closed_address(), open]);
 
-        assert_eq!(result, Ok(()));
-        assert_eq!(reactor.write(id, b"ping"), Ok(4));
-        let (mut accepted, _) = listener.accept().expect("accept");
-        let mut received = [0; 4];
-        std::io::Read::read_exact(&mut accepted, &mut received).expect("read");
-        assert_eq!(&received, b"ping");
+        for readable in [false, true] {
+            let reactor = Reactor::new();
+            let addresses = [closed_address(), closed_address(), open];
+            let (id, result) = connect_through(&reactor, &addresses, readable);
+
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                reactor.write(id, b"ping"),
+                Ok(4),
+                "watched for reading: {readable}"
+            );
+            let (mut accepted, _) = listener.accept().expect("accept");
+            let mut received = [0; 4];
+            std::io::Read::read_exact(&mut accepted, &mut received).expect("read");
+            assert_eq!(&received, b"ping");
+        }
     }
 
     #[test]
     fn a_failed_connect_names_every_address_with_its_reason() {
         let reactor = Reactor::new();
         let closed = [closed_address(), closed_address()];
-        let (_, result) = connect_through(&reactor, &closed);
+        let (_, result) = connect_through(&reactor, &closed, true);
         let reason = result.expect_err("nothing listens");
 
         assert!(reason.starts_with("connect_failed: "), "{reason}");
