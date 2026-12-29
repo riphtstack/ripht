@@ -67,16 +67,14 @@ pub(crate) fn install(
             *problem,
         )
     })?;
-    let home = ripht_home()
-        .and_then(|home| home.ok_or_else(|| io::Error::other("Set RIPHT_HOME.")))
-        .map_err(|error| {
-            render_problem(
-                json,
-                CommandName::Setup,
-                Some(ProblemPhase::Config),
-                home_problem(&error),
-            )
-        })?;
+    let home = ripht_home().map_err(|error| {
+        render_problem(
+            json,
+            CommandName::Setup,
+            Some(ProblemPhase::Config),
+            home_problem(&error),
+        )
+    })?;
     let bin = bin.map_or_else(|| home.join("bin"), Path::to_path_buf);
     let directory = std::path::absolute(&bin).map_err(|error| file_problem(json, &bin, &error))?;
     let destination = directory.join(LAUNCHER);
