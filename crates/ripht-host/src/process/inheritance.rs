@@ -8,8 +8,37 @@
 //! close-on-exec. [`ChildDescriptors`] snapshots descriptor storage before
 //! `fork` and marks every descriptor above the child's stdio close-on-exec
 //! right before `exec`, using only async-signal-safe system calls.
+//!
+//! A server that answers `SIGHUP` no longer ignores it, as `nohup` made it do.
+//! [`restore_ignored_hangup`] has its workers ignore the signal again.
 
 use std::os::fd::RawFd;
+#[cfg(feature = "http")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether this process ignored `SIGHUP` until it began to answer it: mirrors
+/// the one action the operating system keeps per process and signal.
+#[cfg(feature = "http")]
+static HANGUP_WAS_IGNORED: AtomicBool = AtomicBool::new(false);
+
+/// Has the workers this process starts ignore `SIGHUP`. Call it before a handler
+/// replaces the ignored signal.
+#[cfg(feature = "http")]
+pub fn keep_hangup_ignored() {
+    HANGUP_WAS_IGNORED.store(true, Ordering::Relaxed);
+}
+
+/// Has a child ignore `SIGHUP` after [`keep_hangup_ignored`].
+///
+/// Runs between fork and exec. It reads a value set before the fork and makes
+/// one async-signal-safe call.
+#[cfg(feature = "http")]
+pub(crate) fn restore_ignored_hangup() {
+    if HANGUP_WAS_IGNORED.load(Ordering::Relaxed) {
+        // SAFETY: `SIG_IGN` is not a handler.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    }
+}
 
 /// What marking descriptors close-on-exec after fork needs, allocated before it.
 pub(crate) struct ChildDescriptors {

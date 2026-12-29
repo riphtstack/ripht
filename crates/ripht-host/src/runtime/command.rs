@@ -92,6 +92,7 @@ impl WorkerApplicationStdout {
             command.pre_exec(move || {
                 install_worker_application_stdout(source)?;
                 descriptors.close_on_exec_above(WORKER_APPLICATION_STDOUT_FD);
+                restore_ignored_hangup();
                 Ok(())
             });
         }

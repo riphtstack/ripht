@@ -236,6 +236,11 @@ echo getmypid();
 
     fn a_program_php_starts_treats_sighup_as_the_server_was_started(root: &Path) -> Outcome {
         for (hangup, answer) in [(libc::SIG_DFL, ""), (libc::SIG_IGN, "survived\n")] {
+            let (_window, terminal) = open_terminal()?;
+            let server = Server::start(root, terminal, hangup)?;
+            assert_eq!(get(server.address, "/program.php")?, answer);
+            drop(server);
+
             // SAFETY: neither value is a handler, and no other thread runs yet.
             let previous = unsafe { libc::signal(libc::SIGHUP, hangup) };
             tokio::runtime::Runtime::new()?.block_on(async {

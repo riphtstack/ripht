@@ -45,7 +45,7 @@ use crate::host::HostRequestPort;
 use crate::http::Connection;
 use crate::pool::WorkerStopReason;
 #[cfg(unix)]
-use crate::process::inheritance::ChildDescriptors;
+use crate::process::inheritance::{ChildDescriptors, restore_ignored_hangup};
 use crate::process::{ProcessIdentity, ProcessSignal, ProcessTopology};
 #[cfg(windows)]
 use crate::windows_worker::{FramePipes, JobProcess, WorkerLaunch};

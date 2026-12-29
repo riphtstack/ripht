@@ -123,7 +123,11 @@ impl ServerSignals {
 
         // Asked first: tokio's handler takes the place of an ignored signal.
         let hangup = ripht_php_sapi::signal_action(libc::SIGHUP)?;
-        let hangup_may_stop = hangup.sa_sigaction != libc::SIG_IGN && !terminal_is_closed();
+        let hangup_ignored = hangup.sa_sigaction == libc::SIG_IGN;
+        if hangup_ignored {
+            ripht_host::keep_hangup_ignored();
+        }
+        let hangup_may_stop = !hangup_ignored && !terminal_is_closed();
         let mut terminal_looks = tokio::time::interval(TERMINAL_LOOK_INTERVAL);
         terminal_looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
