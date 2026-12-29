@@ -30,9 +30,7 @@ final class Entry
         /** @var array{body: string, fp: string} $wire */
         $wire = json_decode($init, true, 8, JSON_THROW_ON_ERROR);
         $reply = json_encode([
-            'secret_env_absent' => getenv('RIPHT_FP_SECRET') === false,
-            'marker_absent' => getenv('RIPHT_CHILD_PROCESS') === false,
-            'fd_absent' => getenv('RIPHT_CHILD_FD') === false,
+            'variables' => array_keys(getenv()),
             'verify' => ripht_fingerprint_verify($wire['body'], $wire['fp']),
         ], JSON_THROW_ON_ERROR);
 

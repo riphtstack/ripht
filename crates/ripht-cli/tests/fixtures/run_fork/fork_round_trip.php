@@ -54,10 +54,12 @@ $reply = $prefix === null ? null : readExact($run['handle'], unpack('N', $prefix
 
 pcntl_waitpid($run['pid'], $status);
 
+$reply = $reply === null ? null : json_decode($reply, true);
+
 echo json_encode([
     'run' => ['ok' => true],
     'parent_mint' => $mint,
-    'reply' => $reply === null ? null : json_decode($reply, true),
+    'reply' => $reply,
     'child_exit' => pcntl_wexitstatus($status),
-    'parent_secret_env_absent' => getenv('RIPHT_FP_SECRET') === false,
+    'variables_of_the_child_only' => array_values(array_diff($reply['variables'] ?? [], array_keys(getenv()))),
 ]);

@@ -16,7 +16,8 @@ use std::io::{self, Read, pipe};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use support::{exit_within, isolated_command, json_output, output_within, read_to_end};
@@ -112,22 +113,27 @@ fn a_child_starts_with_a_define_php_cannot_read_as_its_parent_does() {
     child_reply(&run_json(&options, application.path()));
 }
 
+/// Programs a child starts inherit its environment, so neither the secret nor a
+/// marker of the fork may stay in it.
 #[test]
-fn child_environment_has_no_secret_and_no_markers() {
+fn a_child_s_environment_adds_nothing_to_its_parent_s() {
     let application = application(FORK_ROUND_TRIP, true);
-    let round_trip = run_json(
+    let mut command = ripht_run(
         &["--child-entry", "TestChild\\Entry::main"],
         application.path(),
     );
-    let reply = child_reply(&round_trip);
+    let home = application.path().join(".ripht-test-home");
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("RIPHT_HOME", &home);
 
-    for field in ["secret_env_absent", "marker_absent", "fd_absent"] {
-        assert_eq!(reply[field], true, "{field} is false: {round_trip}");
-    }
+    let round_trip = json_output(&output_within(&mut command, CASE_DEADLINE));
 
+    child_reply(&round_trip);
     assert_eq!(
-        round_trip["parent_secret_env_absent"], true,
-        "the parent sees a secret variable: {round_trip}"
+        round_trip["variables_of_the_child_only"],
+        serde_json::json!([])
     );
 }
 
@@ -140,6 +146,10 @@ fn std_flags_are_blocking_again_after_exit() {
         r#"<?php
             $stream = ripht_std_stream(1);
             $written = ripht_fd_write($stream['handle'] ?? 0, 'adopted');
+            while (!file_exists(__DIR__ . '/release')) {
+                usleep(5000);
+                clearstatcache();
+            }
             fwrite(STDERR, json_encode(['stream' => $stream, 'write' => $written]));
         "#,
         false,
@@ -152,8 +162,16 @@ fn std_flags_are_blocking_again_after_exit() {
         .spawn()
         .expect("ripht run starts");
     let stderr = read_to_end(child.stderr.take().expect("stderr pipe"));
+    let is_non_blocking =
+        || open_file_flags(&held).expect("F_GETFL on the held write end") & libc::O_NONBLOCK != 0;
+    let deadline = Instant::now() + CASE_DEADLINE;
+    while !is_non_blocking() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let was_non_blocking = is_non_blocking();
+    fs::write(application.path().join("release"), "").expect("release the script");
     let status = exit_within(&mut child, CASE_DEADLINE);
-    let flags = open_file_flags(&held).expect("F_GETFL on the held write end");
+    let stays_non_blocking = is_non_blocking();
 
     drop(held);
 
@@ -173,9 +191,12 @@ fn std_flags_are_blocking_again_after_exit() {
     assert_eq!(report["stream"]["ok"], true, "adoption refused: {report}");
     assert_eq!(report["write"]["ok"], true, "write refused: {report}");
     assert_eq!(stdout, b"adopted");
-    assert_eq!(
-        flags & libc::O_NONBLOCK,
-        0,
+    assert!(
+        was_non_blocking,
+        "the script never made stdout non-blocking"
+    );
+    assert!(
+        !stays_non_blocking,
         "stdout's open-file description is still non-blocking after exit"
     );
 }
