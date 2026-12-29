@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Protocol 12: `WORKER_TOKEN` is `worker-v12`, and host and worker need the same
+  protocol version. `is_worker_process` returns `true` for a host of any
+  version, and `PhpWorker::serve` then refuses another version and names both.
+- `PhpWorker::on_ready` passes a `WorkerReporter` to the hook.
+- `execution_context` takes the `PhpRequestFrame` by value.
+- `TraceUpdate`, which was `TraceSelection`, has `revision` and `patterns`, a
+  `TracePatterns`.
+- `WorkerInputError` does not convert from `io::Error`. Use
+  `WorkerInputError::ReaderStart`.
+- The text of an error holds its cause, and `source()` returns only a cause the
+  text leaves out.
+
+#### Renamed or replaced
+
+| Old | New |
+| --- | --- |
+| `HostCallOutcome` | `HostOutcome` |
+| `HostRequestWriter` | `HostWriter` |
+| `WorkerResponseSession::host_request_writer` | `WorkerResponseSession::host_writer` |
+| `trace_observer_requested` | `is_trace_observer_requested` |
+| `WorkerError::AfterRequest` | `WorkerError::AfterRequestPanic` |
+| `TraceSelection` | `TraceUpdate` |
+| `TraceSelection::generation` | `TraceUpdate::revision` |
+| `WorkerInput::take_trace_selection` | `WorkerInput::take_trace_update` |
+
+#### Removed
+
+- `PhpWorker::shutdown_relay_source`,
+  `WorkerResponseSession::with_shutdown_relay_source`, `ShutdownRelay`, and
+  `WorkerResponseError::ShutdownRelaySource` and `ShutdownRelaySourceAfterSink`.
+  To stop the host from a worker, call `HostPort::request` with
+  `HostRequestKind::Drain`.
+- `RequestMapError::NonTextHeader`, `RequestMapError::InvalidContentType`,
+  `WorkerResponseError::UnsupportedAbortReason` and
+  `WorkerResponseSink::is_finished`.
+
 ### Added
 
 - `WorkerReporter::children_ready` tells the host how many PHP children a worker
@@ -13,45 +51,15 @@
 
 ### Changed
 
-- **Breaking:** Protocol 12: `WORKER_TOKEN` is `worker-v12`, and host and worker
-  need the same protocol version. `is_worker_process` returns `true` for a host
-  of any version, and `PhpWorker::serve` then refuses another version and names
-  both.
-- **Breaking:** `PhpWorker::on_ready` passes a `WorkerReporter` to the hook.
-- **Breaking:** `execution_context` takes the `PhpRequestFrame` by value.
-- **Breaking:** `HostCallOutcome` -> `HostOutcome`; `HostRequestWriter` ->
-  `HostWriter`; `WorkerResponseSession::host_request_writer` -> `host_writer`.
-- **Breaking:** `trace_observer_requested` -> `is_trace_observer_requested`;
-  `WorkerError::AfterRequest` -> `AfterRequestPanic`.
-- **Breaking:** `TraceSelection` -> `TraceUpdate { revision, patterns:
-  TracePatterns }`; `WorkerInput::take_trace_selection` -> `take_trace_update`.
-- **Breaking:** The text of an error holds its cause, and `source()` returns
-  only a cause the text leaves out.
-- **Breaking:** `WorkerInputError` does not convert from `io::Error`. Use
-  `WorkerInputError::ReaderStart`.
 - With `PhpWorker::drain_on_signal`, a worker leaves `SIGHUP` to its host too,
   unless it starts with `SIGHUP` ignored, as under `nohup`.
 - A worker sends a response body in frames of up to 64 KiB.
-- `examples/request-map.rs` -> `examples/request_map.rs`.
-
-### Removed
-
-- **Breaking:** `PhpWorker::shutdown_relay_source`,
-  `WorkerResponseSession::with_shutdown_relay_source`, `ShutdownRelay`, and
-  `WorkerResponseError::ShutdownRelaySource` and `ShutdownRelaySourceAfterSink`.
-  To stop the host from a worker, call `HostPort::request` with
-  `HostRequestKind::Drain`.
-- **Breaking:** `RequestMapError::NonTextHeader`,
-  `RequestMapError::InvalidContentType`,
-  `WorkerResponseError::UnsupportedAbortReason` and
-  `WorkerResponseSink::is_finished`.
 
 ### Fixed
 
-- Arbitrary header bytes reach PHP unchanged, and `Connection` headers with
-  trailing commas (such as `Connection: close,`) are accepted.
-- Requests rejected with 400 log their reason
-  (`ripht worker: request N answered 400: <error>`).
+- Header bytes reach PHP unchanged, and a `Connection` header that ends with a
+  comma, such as `Connection: close,`, is accepted.
+- A worker logs why it refused a request with `400`.
 - A process that a worker's PHP script starts with `pcntl_fork` ends on `SIGINT`
   and `SIGTERM` once the process that forked it has ended.
 

@@ -2,6 +2,59 @@
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `PROTOCOL_VERSION` is 12 and `WORKER_TOKEN` is `worker-v12`. Host and worker
+  need the same protocol version.
+- After the handshake, a frame is two lengths, its JSON and then the raw bytes
+  of a body or payload. Handshake frames stay one length and JSON.
+- `read_frame` and `write_frame` need `FrameBytes`, and `PhpRequestParts::body`
+  is a `Vec<u8>`.
+- `WorkerResponseFrame::Head` holds response header values as bytes
+  (`Vec<(String, Vec<u8>)>`). In the JSON, a request or response header value is
+  a string with one character per byte.
+- `WorkerResponseFrame::request_id` returns `Option<u64>`: a `ChildrenReady`
+  frame belongs to no request.
+- `HOST_CALL_FRAME_LIMIT` is 1 MiB and 16 KiB, and `DEFAULT_FRAME_LIMIT` is 129
+  MiB.
+- `PHP_REQUEST_FRAME_VERSION` is `4`. `PhpDevelopmentServer::links_leave_root`,
+  `PhpDevelopmentServer::server_name`, `PhpRequestFrame::development_server` and
+  `WorkerReady::extension_fingerprint` are required in the JSON.
+- `ProtocolError::source` does not repeat the I/O or JSON error that the text
+  already holds.
+
+#### Renamed or replaced
+
+| Old | New |
+| --- | --- |
+| `WorkerReady::extensions` | `WorkerReady::extension_fingerprint` |
+| `WorkerReady::validate` | `WorkerReady::ensure_valid` |
+| `WorkerStartupFailed::validate` | `WorkerStartupFailed::ensure_valid` |
+| `WorkerInputFrame::Request::trace` | `WorkerInputFrame::Request::traced` |
+| `WorkerInputFrame::Configure` (`"configure"`) | `WorkerInputFrame::ConfigureTrace` (`"configure_trace"`) |
+| `WorkerInputFrame::Configure::generation` | `WorkerInputFrame::ConfigureTrace::revision` |
+| `WorkerResponseFrame::TraceSelectionRefused::generation` | `WorkerResponseFrame::TraceSelectionRefused::revision` |
+| `ProtocolError::TraceSelectionGeneration` | `ProtocolError::TraceSelectionRevision` |
+| `WorkerExecutionReport::php_success` | `WorkerExecutionReport::succeeded` |
+| `WireTraceNode` | `WorkerTraceNode` |
+| `HostPhase::Cancelling` (`"cancelling"`) | `HostPhase::Canceling` (`"canceling"`) |
+| `PhpRequestRouter::then_script` | `PhpRequestRouter::runs_script_on_decline` |
+| `PhpRequestFrame::validate` | `PhpRequestFrame::ensure_valid` |
+| `ConnectionMetadata::tls` | `ConnectionMetadata::is_tls`, still `"tls"` in the JSON |
+| `validate_worker_request_size_with_limit` | `ensure_worker_request_size_with_limit` |
+| `validate_host_call_payload` | `ensure_host_call_payload` |
+| `encode_frame_with_limit` | `encode_frame_start` |
+
+#### Removed
+
+- `ShutdownRelay`, and the `shutdown` field of `WorkerResponseFrame::Head`,
+  `ResponseEnd` and `RequestDone`. A worker asks its host to stop with
+  `HostRequestKind::Drain`.
+- `validate_host_request_frame_size`, `validate_host_reply_frame_size`,
+  `validate_worker_body_frame_size_with_limit` and
+  `worker_body_frame_chunk_capacity_with_limit`. `write_frame` returns
+  `ProtocolError::FrameTooLarge` for a frame over the limit.
+
 ### Added
 
 - `FrameBytes`: a message returns the bytes that follow its JSON, and takes them
@@ -13,62 +66,13 @@
   has no field for them.
 - `decode_versioned_frame`, `read_versioned_frame` and `write_versioned_frame`
   for handshake frames. Reading checks `protocol` before it decodes the rest.
-- `WorkerResponseFrame::ChildrenReady` (wire `"children_ready"`) reports how
-  many PHP children a worker started ahead of requests.
+- `MAX_BODY_BYTES` (128 MiB), the largest request body or buffered response.
+- `WorkerResponseFrame::ChildrenReady` (`"children_ready"`) reports how many PHP
+  children a worker started ahead of requests.
+- `WorkerExecutionReport::messages_left_out` counts the messages of a request
+  that its report leaves out.
 - `PhpRequestFrame::take_body` moves the body out of a request.
 - `is_event_stream` reports whether response headers declare an event stream.
-
-### Changed
-
-- **Breaking:** `PROTOCOL_VERSION` is 12 and `WORKER_TOKEN` is `worker-v12`.
-  Host and worker need the same protocol version.
-- **Breaking:** After the handshake, a frame is two lengths, its JSON and then
-  the raw bytes of a body or payload. Handshake frames stay one length and JSON.
-- **Breaking:** `read_frame` and `write_frame` need `FrameBytes`, and
-  `PhpRequestParts::body` is a `Vec<u8>`.
-- **Breaking:** `WorkerResponseFrame::Head` carries response header values as
-  raw bytes (`Vec<(String, Vec<u8>)>`). In the JSON, a request or response
-  header value is a string with one character per byte.
-- **Breaking:** `WorkerResponseFrame::request_id` returns `Option<u64>`: a
-  `ChildrenReady` frame belongs to no request.
-- **Breaking:** `HOST_CALL_FRAME_LIMIT` is 1 MiB and 16 KiB, and
-  `DEFAULT_FRAME_LIMIT` is 129 MiB.
-- **Breaking:** Field and variant renames:
-  - `WorkerReady::extensions` -> `extension_fingerprint` (required);
-    `WorkerReady::validate` -> `ensure_valid`; `WorkerStartupFailed::validate`
-    -> `ensure_valid`.
-  - `WorkerInputFrame::Request::trace` -> `traced`.
-  - `WorkerInputFrame::Configure` (wire `"configure"`, `generation`) ->
-    `WorkerInputFrame::ConfigureTrace` (wire `"configure_trace"`, `revision`).
-  - `WorkerResponseFrame::TraceSelectionRefused::generation` -> `revision`;
-    `ProtocolError::TraceSelectionGeneration` -> `TraceSelectionRevision`.
-  - `WorkerExecutionReport::php_success` -> `succeeded`.
-  - `WireTraceNode` -> `WorkerTraceNode`.
-  - `HostPhase::Cancelling` (wire and `code()` `"cancelling"`) -> `Canceling`
-    (`"canceling"`).
-- **Breaking:** `PHP_REQUEST_FRAME_VERSION` is `4`;
-  `PhpRequestRouter::then_script` -> `runs_script_on_decline`;
-  `PhpRequestFrame::validate` -> `ensure_valid`; `ConnectionMetadata::tls` ->
-  `is_tls` (the wire key stays `"tls"`).
-- **Breaking:** `validate_worker_request_size_with_limit` ->
-  `ensure_worker_request_size_with_limit`; `validate_host_call_payload` ->
-  `ensure_host_call_payload`.
-- **Breaking:** `PhpDevelopmentServer::links_leave_root`,
-  `PhpDevelopmentServer::server_name` and `PhpRequestFrame::development_server`
-  are required JSON fields on the wire.
-- **Breaking:** `ProtocolError::source` does not repeat the I/O or JSON error
-  that the text already holds.
-
-### Removed
-
-- **Breaking:** `ShutdownRelay`, and the `shutdown` field of
-  `WorkerResponseFrame::Head`, `ResponseEnd` and `RequestDone`. A worker asks
-  its host to stop with `HostRequestKind::Drain`.
-- **Breaking:** `encode_frame_with_limit`. Use `encode_frame_start`.
-- **Breaking:** `validate_host_request_frame_size`,
-  `validate_host_reply_frame_size`, `validate_worker_body_frame_size_with_limit`
-  and `worker_body_frame_chunk_capacity_with_limit`. `write_frame` returns
-  `ProtocolError::FrameTooLarge` for a frame over the limit.
 
 ## [0.4.0-beta.13] - 2026-12-28
 
