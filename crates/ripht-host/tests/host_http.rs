@@ -4424,7 +4424,9 @@ async fn an_idle_connection_is_not_closed() {
         .expect("connect");
     let peer = idle.local_addr().expect("client address");
 
-    for _ in 0..2 {
+    for idle_time in [Duration::ZERO, Duration::from_secs(2)] {
+        tokio::time::sleep(idle_time).await;
+
         let body = keep_alive_request(&mut idle, "/users").await;
         let frame: PhpRequestFrame = serde_json::from_str(&body).expect("request frame");
         let connection = frame.connection().expect("connection metadata");
@@ -4432,7 +4434,6 @@ async fn an_idle_connection_is_not_closed() {
         assert_eq!(connection.local_addr(), address);
         assert_eq!(connection.remote_addr(), peer);
         assert!(!connection.is_tls());
-        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 
     assert_eq!(write_timeouts(&events, peer), 0);
