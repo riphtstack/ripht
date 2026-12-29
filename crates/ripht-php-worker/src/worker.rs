@@ -950,8 +950,8 @@ pub fn defer_shutdown_to(host: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// The process that leaves shutdown signals to the host. A signal handler gets no
-/// argument of its own, and every fork inherits this value with the handler.
+/// The process that leaves shutdown signals to the host. It mirrors the process's
+/// one set of signal handlers, which take no argument; a fork inherits both.
 #[cfg(unix)]
 static DEFERRING_PROCESS: AtomicU32 = AtomicU32::new(0);
 
