@@ -521,11 +521,12 @@ where
 
     /// Mounts a Rust axum [`RouteMount`] under its URL prefix beside PHP.
     ///
-    /// May be called multiple times. [`ServerBuilder::start`] and [`ServerBuilder::start_pool`]
-    /// validate every mount before binding or starting workers, returning
-    /// [`ServeError::RouteMount`] if two prefixes overlap, if a prefix overlaps
-    /// [`HostRouterConfig::status_path`], or if axum rejects nesting. Mounts
-    /// are attached before [`Self::router_transform`] runs.
+    /// May be called multiple times. [`ServerBuilder::start`] and
+    /// [`ServerBuilder::start_pool`] validate every mount before binding or
+    /// starting workers, returning [`ServeError::RouteMount`] if two prefixes
+    /// overlap, if a prefix overlaps [`HostRouterConfig::status_path`], or if
+    /// axum rejects nesting. Mounts are attached before
+    /// [`Self::router_transform`] runs.
     pub fn mount(mut self, mount: RouteMount) -> Self {
         self.php.mounts.push(mount);
 
