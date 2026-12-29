@@ -2398,16 +2398,6 @@ async fn apply_slot_event<P: Serialize + FrameBytes + Send + Sync + 'static>(
     None
 }
 
-#[cfg(test)]
-async fn handle_slot_event<P: Serialize + FrameBytes + Send + Sync + 'static>(
-    event: SlotEvent<P>,
-    context: SlotEventContext<'_, P>,
-) -> SupervisorDirective {
-    let mut directive = SupervisorDirective::None;
-    apply_slot_event(event, context, &mut directive).await;
-    directive
-}
-
 fn handle_run_rejected<P>(
     expected: WorkerIdentity,
     lease: Lease<Work<P>>,
@@ -3353,21 +3343,6 @@ fn host_snapshot<P>(
     )
     .with_trace_demoted(pool.trace_demoted())
     .with_held_streams(streams.held(), streams.refused())
-}
-
-#[cfg(test)]
-pub(super) fn host_status<P>(pool: &WorkerPool<P>) -> HostSnapshotPublication {
-    HostSnapshotPublication::Snapshot(Arc::new(host_snapshot(
-        pool,
-        0,
-        &StreamHub::new(super::MaintenanceWake::channel().0),
-        test_snapshot_origin().initial_cursor(),
-    )))
-}
-
-#[cfg(test)]
-pub(super) fn test_snapshot_origin() -> HostSnapshotOrigin {
-    HostSnapshotOrigin::allocate()
 }
 
 fn publish_status_facts(
