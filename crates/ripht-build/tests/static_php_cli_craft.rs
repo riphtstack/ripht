@@ -9,6 +9,10 @@ use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
+mod support;
+
+use support::with_source;
+
 fn builder() -> ripht_build::RuntimeRecipeBuilder {
     RuntimeRecipe::builder(
         "8.5.14",
@@ -90,15 +94,12 @@ fn an_override_needs_an_archive_suffix_static_php_cli_reads() {
     let sources = tempdir().unwrap();
     let archive = sources.path().join("openssl.source");
     fs::write(&archive, b"openssl source").unwrap();
-    let recipe = builder()
-        .source_override(
-            "openssl",
-            "https://example.com/openssl.source",
-            format!("{:x}", Sha256::digest(b"openssl source")),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+    let recipe = with_source(
+        &builder().build().unwrap(),
+        "openssl",
+        "https://example.com/openssl.source",
+        &format!("{:x}", Sha256::digest(b"openssl source")),
+    );
     let staging = tempdir().unwrap();
 
     assert!(matches!(
@@ -118,15 +119,12 @@ fn an_override_is_staged_verified_and_named_by_its_staged_path() {
     let archive = sources.path().join("igbinary.tar.gz");
     fs::write(&archive, b"igbinary source").unwrap();
     let digest = format!("{:x}", Sha256::digest(b"igbinary source"));
-    let recipe = builder()
-        .source_override(
-            "igbinary",
-            "https://codeload.github.com/igbinary/igbinary/tar.gz/abc.tar.gz",
-            digest,
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+    let recipe = with_source(
+        &builder().build().unwrap(),
+        "igbinary",
+        "https://codeload.github.com/igbinary/igbinary/tar.gz/abc.tar.gz",
+        &digest,
+    );
     let staging = tempdir().unwrap();
     let archives = BTreeMap::from([("igbinary".to_string(), archive.clone())]);
 

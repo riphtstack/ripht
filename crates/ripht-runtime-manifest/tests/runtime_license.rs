@@ -9,14 +9,16 @@ use ripht_runtime_manifest::{
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+/// A temporary directory whose path crosses no symbolic link, as a notice root
+/// may not. macOS reaches its own through one.
 fn tempdir() -> TempDir {
-    let root = if cfg!(target_os = "macos") {
-        std::path::PathBuf::from("/private/tmp")
-    } else if cfg!(unix) {
-        std::path::PathBuf::from("/tmp")
+    let root = std::env::temp_dir();
+    let root = if cfg!(unix) {
+        root.canonicalize().unwrap()
     } else {
-        std::env::temp_dir()
+        root
     };
+
     tempfile::Builder::new().tempdir_in(root).unwrap()
 }
 
@@ -125,16 +127,42 @@ fn provider_pin_validates_each_identity_component() {
     let target = RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap();
     assert_eq!(target.as_str(), "x86_64-unknown-linux-musl");
 
-    for (provider, version, digest) in [
-        ("", "3.0.0", "1".repeat(64)),
-        ("static-php-cli", "", "1".repeat(64)),
-        ("static-php-cli", "3.0.0", "short".into()),
-        ("static-php-cli", "3.0.0", "A".repeat(64)),
-        ("static-php-cli\0", "3.0.0", "1".repeat(64)),
-        (" static-php-cli", "3.0.0", "1".repeat(64)),
-        ("static-php-cli", "3.0.0 ", "1".repeat(64)),
+    for (provider, version, digest, field) in [
+        ("", "3.0.0", "1".repeat(64), "provider.provider"),
+        ("static-php-cli", "", "1".repeat(64), "provider.version"),
+        (
+            "static-php-cli",
+            "3.0.0",
+            "short".into(),
+            "provider.executable_sha256",
+        ),
+        (
+            "static-php-cli",
+            "3.0.0",
+            "A".repeat(64),
+            "provider.executable_sha256",
+        ),
+        (
+            "static-php-cli\0",
+            "3.0.0",
+            "1".repeat(64),
+            "provider.provider",
+        ),
+        (
+            " static-php-cli",
+            "3.0.0",
+            "1".repeat(64),
+            "provider.provider",
+        ),
+        (
+            "static-php-cli",
+            "3.0.0 ",
+            "1".repeat(64),
+            "provider.version",
+        ),
     ] {
-        assert!(ProviderPin::new(provider, version, target.clone(), digest).is_err());
+        let error = ProviderPin::new(provider, version, target.clone(), digest).unwrap_err();
+        assert!(error.to_string().contains(field), "{field}: {error}");
     }
 
     for triple in [
@@ -334,7 +362,6 @@ fn serialized_digests_must_be_lowercase_sha256() {
     }
 }
 
-// The walk to an absolute root starts at `/` on Unix and at its drive on Windows.
 #[test]
 fn complete_notice_bundle_passes() {
     let (root, profile, manifest) = fixture();
@@ -354,7 +381,6 @@ fn notice_bundle_rejects_a_different_runtime_profile() {
     ));
 }
 
-// The walk to an absolute root starts at `/` on Unix and at its drive on Windows.
 #[test]
 fn nested_notice_bundle_passes() {
     let root = tempdir();
@@ -395,7 +421,6 @@ fn missing_or_nondirectory_notice_root_fails() {
     }
 }
 
-// The walk to an absolute root starts at `/` on Unix and at its drive on Windows.
 #[test]
 fn missing_empty_extra_and_tampered_notices_fail() {
     let (root, profile, manifest) = fixture();

@@ -35,9 +35,9 @@ const WINDOWS_TARGET_ENV: &str = "msvc";
 /// `static-php-cli` in `workspace`, returning the validated [`RuntimeBuildLock`].
 ///
 /// `provider` identifies the `static-php-cli` source tree and `spc_libs` is the
-/// output of `spc spc-config <extensions> --libs`. Fails without writing
-/// anything if any of the three destination files already exists or if the
-/// generated link plan does not pass validation.
+/// output of `spc spc-config <extensions> --libs`. Fails if any of the three
+/// destination files already exists or if the generated link plan does not pass
+/// validation, and leaves none of the three behind when it fails.
 pub fn record_static_php_cli_windows_provenance(
     recipe: &RuntimeRecipe,
     workspace: &Path,
@@ -102,16 +102,18 @@ pub fn record_static_php_cli_windows_provenance(
     .map_err(StaticPhpCliWindowsProvenanceError::LinkPlan)?;
 
     let [recipe_path, build_lock_path, plan_path] = &destinations;
-    write_new(recipe_path, recipe.to_json()?.as_bytes())?;
-    write_new(build_lock_path, build_lock.to_json()?.as_bytes())?;
-    write_new(plan_path, &plan)?;
+    write_new_files([
+        (recipe_path, recipe.to_json()?.as_bytes()),
+        (build_lock_path, build_lock.to_json()?.as_bytes()),
+        (plan_path, &plan),
+    ])?;
 
     Ok(build_lock)
 }
 
 /// Errors returned when recording Windows prefix provenance and link-plan files.
 ///
-/// Any failure before the first file write leaves the prefix untouched.
+/// A failed call removes the files it wrote, so it can be repeated.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StaticPhpCliWindowsProvenanceError {
@@ -185,15 +187,30 @@ fn patched_file_sha256(path: &Path) -> Result<Option<String>, StaticPhpCliWindow
     Ok(Some(format!("{:x}", digest.finalize())))
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), StaticPhpCliWindowsProvenanceError> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|source| io_error("create", path, source))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|source| io_error("write", path, source))
+/// Creates every file, or none of them when one can't be written.
+fn write_new_files(files: [(&Path, &[u8]); 3]) -> Result<(), StaticPhpCliWindowsProvenanceError> {
+    let mut created = Vec::with_capacity(files.len());
+
+    let written = files.into_iter().try_for_each(|(path, bytes)| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|source| io_error("create", path, source))?;
+        created.push(path);
+
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|source| io_error("write", path, source))
+    });
+
+    if written.is_err() {
+        for path in created {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    written
 }
 
 fn io_error(
@@ -205,5 +222,36 @@ fn io_error(
         operation,
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_leaves_none_of_the_files_and_keeps_an_existing_one() {
+        let root = tempfile::tempdir().unwrap();
+        let [recipe, build_lock, plan] =
+            ["recipe.json", "build-lock.json", "plan.json"].map(|name| root.path().join(name));
+        let write = || {
+            write_new_files([
+                (&recipe, b"recipe"),
+                (&build_lock, b"build lock"),
+                (&plan, b"plan"),
+            ])
+        };
+        fs::write(&plan, b"existing").unwrap();
+
+        assert!(matches!(
+            write().unwrap_err(),
+            StaticPhpCliWindowsProvenanceError::Io { operation: "create", path, .. } if path == plan
+        ));
+        assert!(!recipe.exists() && !build_lock.exists());
+        assert_eq!(fs::read(&plan).unwrap(), b"existing");
+
+        fs::remove_file(&plan).unwrap();
+        write().unwrap();
+        assert_eq!(fs::read(&recipe).unwrap(), b"recipe");
     }
 }

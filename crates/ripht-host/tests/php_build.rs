@@ -721,7 +721,7 @@ fn a_macos_generation_with_an_unusable_derived_plan_is_rejected() {
         PhpBuild::open(temp.path()),
         Err(PhpBuildError::InvalidLinkPlan { detail, .. })
             if detail.contains("RIPHT_LINK_PLAN_REQUIRED")
-                && detail.contains("exactly one is required")
+                && detail.contains("needs exactly one")
     ));
 }
 

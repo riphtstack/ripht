@@ -13,14 +13,15 @@ documentation = "https://docs.rs/ripht-php-ast"
 
 [dependencies]
 blake3.workspace = true
-libc.workspace = true
+cap-fs-ext.workspace = true
+cap-std.workspace = true
 mago-allocator.workspace = true
 mago-database.workspace = true
 mago-span.workspace = true
 mago-syntax.workspace = true
 mago-syntax-core.workspace = true
 rayon.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
 

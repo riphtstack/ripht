@@ -2,7 +2,6 @@
 
 use std::error::Error;
 use std::io::{self, IsTerminal};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -167,15 +166,6 @@ fn run_serve(
 
     let resolver_config =
         application_resolver_config(config.public_root(), config.front_controller())?;
-    let address: SocketAddr = config.address().parse().map_err(|error| {
-        Box::new(
-            Problem::reported(
-                CliProblemCode::ServeAddressInvalid,
-                "Use an IP address and port for --address.",
-            )
-            .debug(error),
-        )
-    })?;
     let workers = config.workers();
     // The path as given: a reload follows its links again.
     let root = std::path::absolute(&args.app)
@@ -194,7 +184,7 @@ fn run_serve(
         })?,
         extensions,
     )
-    .bind(address)
+    .bind(config.address())
     .drain_workers_on_signal();
     if let Some(timeout) = config.write_timeout() {
         server = server.write_timeout(timeout);

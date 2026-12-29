@@ -56,22 +56,13 @@ fn authenticated_codes_and_saturated_reports_enable_shutdown() {
     let mut pending = false;
 
     for _ in 0..65_536 {
-        match sender.report(3) {
-            Ok(FailureDelivery::Delivered) => {}
-            Ok(FailureDelivery::AlreadyPending) => {
+        match sender.report(3).unwrap() {
+            FailureDelivery::Delivered => {}
+            FailureDelivery::AlreadyPending => {
                 pending = true;
 
                 break;
             }
-            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                // macOS can refuse allocation rather than returning EAGAIN.
-                // The error stays explicit; the earlier queued report, not
-                // this rejected send, is the shutdown-enabling observation.
-                pending = true;
-
-                break;
-            }
-            Err(error) => panic!("fill failure queue: {error}"),
         }
     }
 
@@ -112,15 +103,12 @@ fn saturated_unauthenticated_packets_are_integrity_failures_not_silent_drops() {
 
     assert!(full);
 
-    match sender.report(1) {
-        Ok(FailureDelivery::AlreadyPending) => {}
-        // Linux stops the flooding socket at its own send buffer, so the
-        // receiver's queue can still take another sender's report.
-        #[cfg(target_os = "linux")]
-        Ok(FailureDelivery::Delivered) => {}
-        #[cfg(not(target_os = "linux"))]
-        Ok(FailureDelivery::Delivered) => panic!("full queue unexpectedly accepted another report"),
-        Err(error) => assert_eq!(error.raw_os_error(), Some(libc::ENOBUFS)),
+    let delivery = sender.report(1).unwrap();
+
+    // Linux stops the flooding socket at its own send buffer, so the
+    // receiver's queue can still take another sender's report.
+    if cfg!(not(target_os = "linux")) {
+        assert_eq!(delivery, FailureDelivery::AlreadyPending);
     }
 
     runtime().block_on(async {

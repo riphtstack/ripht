@@ -41,7 +41,6 @@ http = [
     "dep:tokio-stream",
     "dep:tokio-util",
     "dep:tower",
-    "dep:tracing",
 ]
 php-build = ["http", "dep:ripht-build", "dep:sha2"]
 watch = ["dep:notify"]
@@ -71,7 +70,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"], optional = true }
 tokio-stream = { workspace = true, optional = true }
-tracing = { workspace = true, optional = true }
+tracing.workspace = true
 tower = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -122,6 +121,11 @@ harness = false
 [[test]]
 name = "process_capabilities"
 path = "tests/process_capabilities.rs"
+harness = false
+
+[[test]]
+name = "program_end"
+path = "tests/program_end.rs"
 harness = false
 
 [[test]]

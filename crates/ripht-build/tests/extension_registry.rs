@@ -4,7 +4,6 @@
 //! tamper refusals, reproducibility, and the loaded-extension probe.
 
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -22,44 +21,17 @@ use ripht_runtime_manifest::{
     RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
+
+mod support;
+
+use support::{host, sha256, write_archive};
 
 const PHP_VERSION: &str = "8.5.14";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const IGBINARY_ARCHIVE: &[u8] = b"igbinary source";
 const IGBINARY_URL: &str = "https://example.com/igbinary-3.2.16.tgz";
-
-fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn target_environment() -> &'static str {
-    if cfg!(target_env = "musl") {
-        "musl"
-    } else if cfg!(target_env = "gnu") {
-        "gnu"
-    } else {
-        ""
-    }
-}
-
-fn host() -> (&'static str, &'static str) {
-    match (
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-        target_environment(),
-    ) {
-        ("aarch64", "macos", _) => ("aarch64-apple-darwin", "macos-aarch64"),
-        ("x86_64", "macos", _) => ("x86_64-apple-darwin", "macos-x86_64"),
-        ("aarch64", "linux", "musl") => ("aarch64-unknown-linux-musl", "linux-aarch64"),
-        ("x86_64", "linux", "musl") => ("x86_64-unknown-linux-musl", "linux-x86_64"),
-        ("aarch64", "linux", _) => ("aarch64-unknown-linux-gnu", "linux-aarch64"),
-        ("x86_64", "linux", _) => ("x86_64-unknown-linux-gnu", "linux-x86_64"),
-        _ => panic!("unsupported test target"),
-    }
-}
 
 fn name(value: &str) -> PhpExtensionName {
     PhpExtensionName::new(value).unwrap()
@@ -326,7 +298,8 @@ fn a_requested_extension_cannot_carry_the_dependency_source() {
     let forged = json.replacen("\"baseline\"", "\"dependency\"", 1);
 
     assert_ne!(forged, json);
-    assert!(RuntimeRecipe::from_json(&forged).is_err());
+    let error = RuntimeRecipe::from_json(&forged).unwrap_err();
+    assert!(error.to_string().contains("dependency"), "{error}");
 }
 
 #[test]
@@ -513,8 +486,8 @@ fn reading_one_workspace_twice_produces_identical_lock_bytes() {
     assert_eq!(first.to_json().unwrap(), reordered.to_json().unwrap());
 }
 
-/// The extensions PHP 8.5.12 reports from `get_loaded_extensions()` beyond a
-/// provider's static closure, spelled as PHP reports them.
+/// The extensions PHP 8.5 reports from `get_loaded_extensions()` beyond a
+/// recipe's own, spelled as PHP reports them.
 const CORE_EXTENSIONS: [&str; 12] = [
     "Core",
     "date",
@@ -530,9 +503,8 @@ const CORE_EXTENSIONS: [&str; 12] = [
     "Zend OPcache",
 ];
 
-/// The 53 names a real SPC-built PHP 8.5.13 CLI reported from
-/// `bin/php -n -r 'echo json_encode(get_loaded_extensions());'`.
-const MEASURED_LOADED: [&str; 53] = [
+/// Everything a full static PHP 8.5 CLI reports from `get_loaded_extensions()`.
+const FULL_LOADED: [&str; 53] = [
     "Core",
     "date",
     "lexbor",
@@ -677,26 +649,6 @@ impl PrefixFixture {
     }
 }
 
-fn write_archive(path: &Path, members: &[&str]) {
-    let mut archive = fs::File::create(path).unwrap();
-    archive.write_all(b"!<arch>\n").unwrap();
-    for member in members {
-        let body = b"x";
-        let header = format!(
-            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            format!("{member}/"),
-            "0",
-            "0",
-            "0",
-            "100644",
-            body.len()
-        );
-        archive.write_all(header.as_bytes()).unwrap();
-        archive.write_all(body).unwrap();
-        archive.write_all(b"\n").unwrap();
-    }
-}
-
 /// A Linux recipe requesting `zlib`, and a lock whose closure is `zlib` plus the
 /// dependency `curl`.
 fn probe_inputs() -> (RuntimeRecipe, RuntimeBuildLock) {
@@ -757,38 +709,6 @@ fn loaded_with(extra: &[&str], without: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn probe_records_a_loaded_set_equal_to_the_closure_plus_the_core_extensions() {
-    let (recipe, lock) = probe_inputs();
-    let fixture = PrefixFixture::new(&loaded_with(&[], &[]));
-
-    let prefix = fixture.materialize(&recipe, &lock).unwrap();
-
-    assert_eq!(
-        prefix
-            .loaded_extensions()
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        [
-            "core",
-            "curl",
-            "date",
-            "hash",
-            "json",
-            "lexbor",
-            "opcache",
-            "pcre",
-            "random",
-            "reflection",
-            "spl",
-            "standard",
-            "uri",
-            "zlib",
-        ]
-    );
-}
-
-#[test]
 fn probe_refuses_an_extension_outside_the_closure_and_the_core_set() {
     let (recipe, lock) = probe_inputs();
     let fixture = PrefixFixture::new(&loaded_with(&["xdebug"], &[]));
@@ -822,7 +742,7 @@ fn probe_refuses_a_core_extension_the_runtime_does_not_load() {
 }
 
 #[test]
-fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
+fn probe_accepts_what_a_full_static_php_loads() {
     let core = CORE_EXTENSIONS
         .iter()
         .map(|name| {
@@ -832,7 +752,7 @@ fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
         })
         .collect::<Vec<_>>();
     let closure = BuiltExtensions::new(
-        MEASURED_LOADED
+        FULL_LOADED
             .iter()
             .map(|name| {
                 name.strip_prefix("Zend ")
@@ -846,7 +766,7 @@ fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
             }),
     )
     .unwrap();
-    assert_eq!(closure.len(), 41);
+    assert_eq!(closure.iter().count(), 41);
 
     let recipe = RuntimeRecipe::builder(
         PHP_VERSION,
@@ -878,9 +798,7 @@ fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
         ],
     )
     .unwrap();
-    let fixture = PrefixFixture::new(&MEASURED_LOADED.map(str::to_string));
+    let fixture = PrefixFixture::new(&FULL_LOADED.map(str::to_string));
 
-    let prefix = fixture.materialize(&recipe, &lock).unwrap();
-
-    assert_eq!(prefix.loaded_extensions().len(), 53);
+    fixture.materialize(&recipe, &lock).unwrap();
 }

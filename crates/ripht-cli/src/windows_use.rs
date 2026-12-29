@@ -223,7 +223,7 @@ impl UseCommand {
             .map_err(fail)?;
         let archive = release
             .verified_archive(
-                &home.join("cache/releases").join(RELEASE_TAG),
+                &home.join("cache").join("releases").join(RELEASE_TAG),
                 file,
                 (!self.json).then_some("Downloading the PHP build…"),
             )

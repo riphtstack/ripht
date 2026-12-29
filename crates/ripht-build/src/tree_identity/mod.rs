@@ -5,7 +5,7 @@
 //!
 //! - `spc_output::hash_directory_files` resolves symlinks and hashes file
 //!   contents only; used when locking downloaded `static-php-cli` sources.
-//! - `spc_prefix::sync_cap_tree` hashes full permission bits (so it changes
+//! - `spc_prefix::digest_prefix_tree` hashes full permission bits (so it changes
 //!   when a prefix is frozen read-only); used to refuse a prefix that changes
 //!   while it is checked.
 //! - This module hashes directories and the executable bit only, so the digest

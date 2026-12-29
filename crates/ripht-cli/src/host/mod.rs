@@ -375,10 +375,6 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
             CliProblemCode::ServeWorkerUnavailable,
             "Ripht couldn't open the executable for the selected PHP build.",
         ),
-        ServeErrorKind::MissingBindAddress => (
-            CliProblemCode::ServeAddressInvalid,
-            "Supply a listening address with --address.",
-        ),
         ServeErrorKind::Extensions => (
             CliProblemCode::ServeExtensionsInvalid,
             "Two application routes use the same address.",

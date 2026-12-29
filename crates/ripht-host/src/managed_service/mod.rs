@@ -21,6 +21,11 @@
 //!   resolves once the child and its process group have been reaped and cleaned
 //!   up, returning a [`Completion`].
 //!
+//! The child's process group is killed when this program returns from `main`,
+//! panics or calls [`std::process::exit`]. What a signal without a handler
+//! leaves running depends on the system: see
+//! [`crate::process::OwnedProcessRegistry`].
+//!
 //! To let the child process itself report readiness, health, or stop
 //! acceptance back to this supervisor over an authenticated local socket, pair
 //! [`Service`] with [`crate::service_endpoint::Endpoint`].
@@ -59,6 +64,7 @@
 //! ```
 
 mod actor;
+mod children;
 mod failure_guard;
 mod state;
 mod types;

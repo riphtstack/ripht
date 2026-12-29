@@ -410,12 +410,17 @@ impl FailureSender {
                 io::ErrorKind::WriteZero,
                 "partial private failure datagram",
             )),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                Ok(FailureDelivery::AlreadyPending)
-            }
+            Err(error) if is_queue_full(&error) => Ok(FailureDelivery::AlreadyPending),
             Err(error) => Err(error),
         }
     }
+}
+
+/// macOS answers a datagram that finds the receiver's queue full with
+/// `ENOBUFS`, and Linux with `EAGAIN`.
+fn is_queue_full(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::ENOBUFS)
 }
 
 #[cfg(test)]

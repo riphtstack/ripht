@@ -18,6 +18,7 @@ use std::fmt;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 
+use crate::digest::is_sha256;
 use crate::runtime_profile::{ExtensionSource, RuntimeProfileError};
 
 /// Canonical PHP extension name: lowercase ASCII `[a-z0-9_]` with no `ext-`
@@ -240,12 +241,7 @@ impl ExtensionArtifact {
     }
 
     fn validate(&self) -> Result<(), RuntimeProfileError> {
-        if self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        {
+        if !is_sha256(&self.sha256) {
             return Err(RuntimeProfileError::InvalidDigest {
                 field: "extensions[].artifact.sha256",
             });
@@ -492,21 +488,6 @@ impl BuiltExtensions {
         extensions.validate()?;
 
         Ok(extensions)
-    }
-
-    /// Returns the number of compiled extensions.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Returns `true` if no extensions are recorded.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Returns the compiled extensions sorted by canonical name.
-    pub fn as_slice(&self) -> &[BuiltExtension] {
-        &self.0
     }
 
     /// Iterates over the compiled extensions sorted by canonical name.

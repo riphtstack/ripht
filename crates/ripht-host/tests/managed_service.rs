@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use ripht_host::managed_service::{
-    Config, Drain, Health, Outcome, Phase, Readiness, Refusal, Service, Stop,
+    Config, Drain, Health, LaunchError, Outcome, Phase, Readiness, Refusal, Service, Stop,
 };
 use ripht_host::process::{ProcessLaunchSpec, ProcessSignal};
 
@@ -54,12 +54,17 @@ async fn captured_output_has_a_changed_only_wake() {
 
 #[tokio::test]
 async fn ready_health_drain_and_reap_are_one_owned_lifecycle() {
-    let service = Service::launch(
-        configuration("printf 'started\\n'; exec sleep 30")
-            .drain_signal(Some(ProcessSignal::Terminate)),
-    )
-    .await
-    .expect("launch managed service");
+    // The child drains for as long as this file exists.
+    let draining_work = tempfile::NamedTempFile::new().expect("draining work");
+    let script = format!(
+        "trap 'while [ -e \"{}\" ]; do sleep 0.01; done; exit' TERM; \
+         printf 'started\\n'; while :; do sleep 0.01; done",
+        draining_work.path().display()
+    );
+    let service =
+        Service::launch(configuration(&script).drain_signal(Some(ProcessSignal::Terminate)))
+            .await
+            .expect("launch managed service");
     let controller = service.control;
 
     let started = tokio::time::timeout(Duration::from_secs(2), async {
@@ -100,6 +105,8 @@ async fn ready_health_drain_and_reap_are_one_owned_lifecycle() {
     assert!(draining.stop_deadline.is_none());
     assert!(draining.kill_deadline.is_none());
 
+    drop(draining_work);
+
     let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
         .await
         .expect("managed service completion deadline")
@@ -131,6 +138,14 @@ async fn kill_deadline_escalates_a_term_ignoring_child_once() {
     .await
     .expect("launch managed service");
     let controller = service.control;
+
+    // The script prints once it ignores SIGTERM.
+    controller
+        .subscribe_output()
+        .expect("captured output")
+        .wait_for(|activity| activity.revision() > 0)
+        .await
+        .expect("script output");
 
     controller.report_ready().await.expect("report ready");
     let stopping = controller
@@ -286,4 +301,98 @@ async fn stable_idle_has_no_state_cadence() {
         .await
         .expect("force stop");
     service.completion.await.expect("forced completion");
+}
+
+#[test]
+fn a_service_stops_while_the_blocking_pool_is_full() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    let (release, held) = std::sync::mpsc::channel::<()>();
+
+    runtime.spawn_blocking(move || held.recv());
+
+    let completion = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let service = Service::launch(configuration("exec sleep 30"))
+                .await
+                .expect("launch managed service");
+
+            service
+                .control
+                .request_stop(Stop::Forced)
+                .await
+                .expect("stop managed service");
+            service
+                .completion
+                .await
+                .expect("managed service completion")
+        })
+        .await
+    });
+
+    drop(release);
+
+    assert_eq!(
+        completion.expect("the service stops").status.phase,
+        Phase::Stopped
+    );
+}
+
+#[test]
+fn a_service_launches_on_a_runtime_that_is_not_running_yet() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handle = runtime.handle().clone();
+    let (launched, launch) = std::sync::mpsc::channel();
+
+    // Only `Runtime::block_on` would run the runtime's tasks.
+    std::thread::spawn(move || {
+        launched.send(handle.block_on(Service::launch(configuration("exec sleep 30"))))
+    });
+
+    let service = launch
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the launch answers")
+        .expect("launch managed service");
+
+    let completion = runtime.block_on(async {
+        service
+            .control
+            .request_stop(Stop::Forced)
+            .await
+            .expect("stop managed service");
+        service
+            .completion
+            .await
+            .expect("managed service completion")
+    });
+
+    assert_eq!(completion.status.phase, Phase::Stopped);
+}
+
+#[test]
+fn a_stopped_runtime_refuses_to_launch() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handle = runtime.handle().clone();
+
+    drop(runtime);
+
+    let (launched, launch) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        launched.send(handle.block_on(Service::launch(configuration("exec sleep 30"))))
+    });
+
+    assert!(matches!(
+        launch.recv_timeout(Duration::from_secs(10)),
+        Ok(Err(LaunchError::RuntimeStopped))
+    ));
 }

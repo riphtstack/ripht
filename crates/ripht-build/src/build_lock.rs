@@ -10,7 +10,7 @@ use std::error::Error;
 
 use ripht_runtime_manifest::{
     BuiltExtensions, ExtensionSource, LicenseManifestError, ProviderPin, RuntimeProfile,
-    RuntimeSapi, RuntimeTargetTriple,
+    RuntimeSapi, RuntimeTargetTriple, is_sha256,
 };
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -592,11 +592,7 @@ fn validate_location(value: &str) -> Result<(), RuntimeBuildLockError> {
 }
 
 fn validate_sha256(field: &'static str, value: &str) -> Result<(), RuntimeBuildLockError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
+    if !is_sha256(value) {
         return Err(RuntimeBuildLockError::InvalidSha256 { field });
     }
     Ok(())

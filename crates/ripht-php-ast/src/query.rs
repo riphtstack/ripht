@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mago_syntax::token::TokenKind;
+
 use super::records::{
-    CodeNodeRecord, DeclarationRecord, ReferenceRecord, SourceFactRecord, TokenRecord, TypeRecord,
+    CodeNodeRecord, DeclarationRecord, ReferenceRecord, SourceFactRecord, TypeRecord,
 };
 use super::request::{
     DeclarationQuery, NodeQuery, ReferenceQuery, SourceFactQuery, TokenQuery, TypeQuery,
@@ -26,12 +28,15 @@ impl DeclarationQuery {
     }
 }
 
+/// Types by full name in lowercase, because PHP ignores the letter case of class names.
+pub(crate) type TypesByName<'a> = BTreeMap<String, &'a TypeRecord>;
+
+fn lists_class(names: &[String], wanted: &str) -> bool {
+    names.iter().any(|name| name.eq_ignore_ascii_case(wanted))
+}
+
 impl TypeQuery {
-    pub(crate) fn matches(
-        &self,
-        record: &TypeRecord,
-        types_by_fqn: &BTreeMap<&str, &TypeRecord>,
-    ) -> bool {
+    pub(crate) fn matches(&self, record: &TypeRecord, types_by_name: &TypesByName<'_>) -> bool {
         self.kind.is_none_or(|kind| record.kind == kind)
             && self.name.as_deref().is_none_or(|name| record.name == name)
             && self.fqn.as_deref().is_none_or(|fqn| record.fqn == fqn)
@@ -57,23 +62,19 @@ impl TypeQuery {
             && self
                 .extends
                 .as_deref()
-                .is_none_or(|extends| record.extends.iter().any(|parent| parent == extends))
+                .is_none_or(|extends| lists_class(&record.extends, extends))
             && self
                 .implements
                 .as_deref()
-                .is_none_or(|interface| type_reaches(record, interface, types_by_fqn))
-            && self.trait_name.as_deref().is_none_or(|r#trait| {
-                record
-                    .traits
-                    .iter()
-                    .any(|record_trait| record_trait == r#trait)
-            })
-            && self.attribute.as_deref().is_none_or(|attribute| {
-                record
-                    .attributes
-                    .iter()
-                    .any(|record_attribute| record_attribute == attribute)
-            })
+                .is_none_or(|interface| type_reaches(record, interface, types_by_name))
+            && self
+                .trait_name
+                .as_deref()
+                .is_none_or(|r#trait| lists_class(&record.traits, r#trait))
+            && self
+                .attribute
+                .as_deref()
+                .is_none_or(|attribute| lists_class(&record.attributes, attribute))
             && self.method.as_deref().is_none_or(|method| {
                 record
                     .methods
@@ -95,15 +96,11 @@ impl TypeQuery {
     }
 }
 
-fn type_reaches(
-    record: &TypeRecord,
-    target: &str,
-    types_by_fqn: &BTreeMap<&str, &TypeRecord>,
-) -> bool {
+fn type_reaches(record: &TypeRecord, target: &str, types_by_name: &TypesByName<'_>) -> bool {
     reaches_any(
         record.implements.iter().chain(record.extends.iter()),
         target,
-        types_by_fqn,
+        types_by_name,
         &mut BTreeSet::new(),
     )
 }
@@ -111,20 +108,23 @@ fn type_reaches(
 fn reaches_any<'a>(
     type_names: impl Iterator<Item = &'a String>,
     target: &str,
-    types_by_fqn: &BTreeMap<&str, &TypeRecord>,
+    types_by_name: &TypesByName<'_>,
     seen: &mut BTreeSet<String>,
 ) -> bool {
     for type_name in type_names {
-        if type_name == target {
+        if type_name.eq_ignore_ascii_case(target) {
             return true;
         }
 
-        if seen.insert(type_name.clone())
-            && types_by_fqn.get(type_name.as_str()).is_some_and(|related| {
+        let key = type_name.to_ascii_lowercase();
+        let related = types_by_name.get(&key).copied();
+
+        if seen.insert(key)
+            && related.is_some_and(|related| {
                 reaches_any(
                     related.implements.iter().chain(related.extends.iter()),
                     target,
-                    types_by_fqn,
+                    types_by_name,
                     seen,
                 )
             })
@@ -137,15 +137,13 @@ fn reaches_any<'a>(
 }
 
 impl TokenQuery {
-    pub(crate) fn matches(&self, token: &TokenRecord) -> bool {
-        self.kind.as_deref().is_none_or(|kind| token.kind == kind)
-            && self.text.as_deref().is_none_or(|text| token.text == text)
-            && self.file.as_deref().is_none_or(|file| {
-                token
-                    .file
-                    .as_deref()
-                    .is_some_and(|token_file| token_file == file)
-            })
+    /// `file` isn't compared here: it decides which files are read.
+    pub(crate) fn matches(&self, kind: TokenKind, text: &str) -> bool {
+        self.text.as_deref().is_none_or(|wanted| wanted == text)
+            && self
+                .kind
+                .as_deref()
+                .is_none_or(|wanted| wanted == kind.to_string())
     }
 }
 

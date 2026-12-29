@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::build_contract::{PHP_VERSION_HEADER, php_include_dir, php_version_id};
@@ -28,12 +29,6 @@ use crate::build_contract::{PHP_VERSION_HEADER, php_include_dir, php_version_id}
 /// ```
 pub const PHP_SECURITY_FLOOR: [(&str, &str); 3] =
     [("8.4", "8.4.29"), ("8.5", "8.5.14"), ("8.6", "8.6.1")];
-/// Lowest `PHP_VERSION_ID` (`80400`, PHP 8.4.0) supported by Ripht's C FFI
-/// bindings.
-pub const PHP_MIN_VERSION_ID: u32 = 80_400;
-/// Exclusive upper bound on `PHP_VERSION_ID` (`80700`, PHP 8.7.0) past the
-/// supported branches.
-pub const PHP_VERSION_ID_CEILING: u32 = 80_700;
 
 /// Parsed PHP release number, ordered the same way `php-src` orders release
 /// tags.
@@ -283,6 +278,14 @@ pub enum PrefixReleaseError {
     /// One of the prefix's configuration headers defines `ZTS` (thread-safe
     /// PHP); Ripht requires a non-thread-safe build.
     ThreadSafe(PathBuf),
+    /// A configuration header, which is where `ZTS` is defined, is missing or
+    /// can't be read.
+    ConfigHeaderUnreadable {
+        /// The header that was opened.
+        header: PathBuf,
+        /// The operating-system error.
+        reason: String,
+    },
     /// `PHP_VERSION_ID` in `main/php_version.h` does not match the numeric ID
     /// implied by `PHP_VERSION`.
     VersionIdMismatch {
@@ -307,15 +310,26 @@ impl fmt::Display for PrefixReleaseError {
                 "RIPHT_PHP_ZTS_UNSUPPORTED: {} defines ZTS; the engine requires a non-thread-safe PHP build",
                 header.display()
             ),
+            Self::ConfigHeaderUnreadable { header, reason } => write!(
+                formatter,
+                "RIPHT_PHP_CONFIG_HEADER_UNREADABLE: {} tells whether PHP is thread-safe and can't be read: {reason}",
+                header.display()
+            ),
             Self::VersionIdMismatch {
                 release,
                 version_id,
-            } => write!(
-                formatter,
-                "RIPHT_PHP_VERSION_ID_MISMATCH: PHP_VERSION {release} requires PHP_VERSION_ID {}, \
-                 found {version_id:?}",
-                release.version_id()
-            ),
+            } => {
+                write!(
+                    formatter,
+                    "RIPHT_PHP_VERSION_ID_MISMATCH: PHP_VERSION {release} requires PHP_VERSION_ID {}, found ",
+                    release.version_id()
+                )?;
+
+                match version_id {
+                    Some(version_id) => version_id.fmt(formatter),
+                    None => formatter.write_str("no PHP_VERSION_ID"),
+                }
+            }
         }
     }
 }
@@ -326,15 +340,17 @@ impl std::error::Error for PrefixReleaseError {}
 /// build.
 ///
 /// Checks `PHP_VERSION` against [`PHP_SECURITY_FLOOR`], verifies that
-/// `PHP_VERSION_ID` agrees with `PHP_VERSION`, and inspects each header in
+/// `PHP_VERSION_ID` agrees with `PHP_VERSION`, and reads the headers in
 /// `config_headers` (relative to the prefix's PHP include directory) to ensure
-/// `ZTS` is not defined.
+/// `ZTS` is not defined. At least one of them must exist, and each one that
+/// exists must be readable.
 ///
 /// # Errors
 ///
 /// Returns [`PrefixReleaseError`] when the version header is unreadable, the
 /// version is unsupported or below its security floor, `PHP_VERSION_ID`
-/// disagrees with `PHP_VERSION`, or any config header defines `ZTS`.
+/// disagrees with `PHP_VERSION`, or the config headers define `ZTS` or can't be
+/// read.
 pub fn ensure_prefix_release(
     prefix: &Path,
     config_headers: &[&str],
@@ -349,18 +365,37 @@ pub fn ensure_prefix_release(
             version_id,
         });
     }
-    if let Some(include_dir) = php_include_dir(prefix) {
-        for header in config_headers {
-            let path = include_dir.join(header);
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
-            };
-            if text.lines().any(defines_zts) {
-                return Err(PrefixReleaseError::ThreadSafe(path));
+    let include_dir = php_include_dir(prefix)
+        .ok_or_else(|| PrefixReleaseError::VersionUnreadable(prefix.to_path_buf()))?;
+    let mut missing = None;
+    let mut inspected = false;
+    for header in config_headers {
+        let mut path = include_dir.clone();
+        path.extend(Path::new(header));
+        match fs::read(&path) {
+            Ok(text) => {
+                if String::from_utf8_lossy(&text).lines().any(defines_zts) {
+                    return Err(PrefixReleaseError::ThreadSafe(path));
+                }
+                inspected = true;
+            }
+            Err(error) => {
+                let unreadable = PrefixReleaseError::ConfigHeaderUnreadable {
+                    header: path,
+                    reason: error.to_string(),
+                };
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(unreadable);
+                }
+                missing.get_or_insert(unreadable);
             }
         }
     }
-    Ok(release)
+
+    match missing {
+        Some(missing) if !inspected => Err(missing),
+        _ => Ok(release),
+    }
 }
 
 /// Whether a preprocessor line defines `ZTS`, however the directive is spaced.
@@ -484,11 +519,9 @@ mod tests {
     }
 
     #[test]
-    fn every_floor_entry_lies_inside_the_version_window() {
+    fn every_floor_entry_names_a_release_of_its_branch() {
         for (branch, floor) in PHP_SECURITY_FLOOR {
-            let floor = release(floor);
-            assert_eq!(floor.branch(), branch);
-            assert!((PHP_MIN_VERSION_ID..PHP_VERSION_ID_CEILING).contains(&floor.version_id()));
+            assert_eq!(release(floor).branch(), branch);
         }
     }
 

@@ -333,6 +333,32 @@ fn console_detection_uses_order_and_bounded_php_evidence() {
 }
 
 #[test]
+fn console_scripts_are_php_whatever_their_encoding_or_letter_case() {
+    // The two bytes of "é" are at offsets 255 and 256.
+    let split = format!("#!/usr/bin/env php\n<?php // {}é\n", "x".repeat(227));
+    assert_eq!(split.find('é'), Some(255));
+
+    for (name, contents) in [
+        ("console", split.as_bytes()),
+        ("console", b"#!/usr/bin/env php\n<?php // caf\xe9\n"),
+        ("console", b"\n<?PHP echo 1;"),
+        ("console.PHP", b"any contents"),
+    ] {
+        let root = project("{}");
+        file(root.path(), name, contents);
+        let policy =
+            EntrypointPolicy::try_new(vec![PathBuf::from(name)], Vec::new()).expect("policy");
+        let entrypoints = discover_entrypoints(root.path(), &policy).expect("entrypoints");
+
+        assert!(
+            entrypoints.console().is_some(),
+            "{name}: {}",
+            contents.escape_ascii()
+        );
+    }
+}
+
+#[test]
 fn php_extension_is_sufficient_and_directories_are_not_scripts() {
     let root = project("{");
     directory(&root.path().join("artisan"));
@@ -459,7 +485,7 @@ fn extensionless_console_links_require_php_content_from_the_resolved_target() {
 
 #[cfg(unix)]
 #[test]
-fn descriptors_retain_resolved_entrypoint_targets_after_link_changes() {
+fn projects_keep_resolved_entrypoint_targets_after_link_changes() {
     use std::os::unix::fs::symlink;
 
     let parent = tempfile::tempdir().expect("parent");
@@ -474,9 +500,8 @@ fn descriptors_retain_resolved_entrypoint_targets_after_link_changes() {
     symlink(&inside, &declared).expect("inside link");
 
     let app = Project::discover(&root).expect("app");
-    let descriptor = app;
-    let entrypoint = descriptor.entrypoints().console().expect("console");
-    let fingerprint = descriptor.fingerprint().clone();
+    let entrypoint = app.entrypoints().console().expect("console");
+    let fingerprint = app.fingerprint().clone();
 
     fs::remove_file(&declared).expect("remove inside link");
     symlink(&outside, &declared).expect("outside link");
@@ -486,7 +511,7 @@ fn descriptors_retain_resolved_entrypoint_targets_after_link_changes() {
         entrypoint.script().absolute(),
         inside.canonicalize().expect("inside")
     );
-    assert_eq!(descriptor.fingerprint(), &fingerprint);
+    assert_eq!(app.fingerprint(), &fingerprint);
     assert_ne!(
         entrypoint.script().absolute(),
         declared.canonicalize().expect("outside")
