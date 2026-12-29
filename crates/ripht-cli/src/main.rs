@@ -40,6 +40,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
@@ -87,7 +88,7 @@ const DEFAULT_PROBE_PATH: &str = "/";
 /// Time limit for a program that may be starting for the first time, when macOS
 /// checks its file before it runs.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const FIRST_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const FIRST_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Counts Rust heap allocations so `ripht_process_memory()` can report Rust
 /// memory alongside process RSS. Must be a `static` for `#[global_allocator]`.
@@ -229,7 +230,7 @@ struct ServeArgs {
     workers: Option<u32>,
     /// Close a connection whose writes stay stuck this long, such as 30s.
     #[arg(long, value_name = "DURATION", value_parser = write_timeout)]
-    write_timeout: Option<std::time::Duration>,
+    write_timeout: Option<Duration>,
     /// Static method called in PHP child processes (for example, App\Task::run).
     #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
     child_entry: Option<String>,
@@ -284,7 +285,7 @@ fn php_ini_define(define: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), value.to_owned()))
 }
 
-fn write_timeout(value: &str) -> Result<std::time::Duration, String> {
+fn write_timeout(value: &str) -> Result<Duration, String> {
     ripht::config::parse_duration(value)
         .filter(|duration| !duration.is_zero())
         .ok_or_else(|| "a whole number of ms, s, m or h above zero, such as 30s".to_owned())
@@ -414,9 +415,8 @@ impl Error for JsonAlreadyRendered {}
 ///    spawned by `ripht_process_run` without reaching CLI parsing.
 /// 5. Enters [`serve_as_worker`] when launched as a host worker process.
 ///
-/// Dropping `process` before returning closes any open runtime-floor handles
-/// and joins duplex endpoints. If a run stopped on `SIGINT` or `SIGTERM`, the
-/// process exits via that signal after cleanup.
+/// Every way out gives the terminal back and closes open runtime-floor handles.
+/// If a run stopped on `SIGINT` or `SIGTERM`, the process exits via that signal.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
@@ -473,6 +473,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(feature = "console")]
+    process.before_forced_exit(terminal_signals::close_consoles);
 
     if ripht::advanced::serve::worker::is_worker_process() {
         let code = exit_code(
@@ -497,18 +499,19 @@ fn main() -> ExitCode {
         },
     );
 
+    #[cfg(feature = "console")]
+    terminal_signals::close_consoles();
+
     if let Err(error) = &outcome
         && let Some(run::SignalExit(stop)) = error.downcast_ref::<run::SignalExit>()
     {
-        let stop = *stop;
-
-        process.shutdown_by(stop.deadline);
+        process.shutdown(Duration::ZERO);
         exit_by_signal(stop.signal);
     }
 
     let code = exit_code(outcome);
 
-    drop(process);
+    process.shutdown(Duration::ZERO);
 
     code
 }

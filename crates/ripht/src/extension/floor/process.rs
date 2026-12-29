@@ -313,6 +313,15 @@ impl EngineProcess {
         signals::ANNOUNCE_FORCED_EXIT.store(announce, std::sync::atomic::Ordering::Release);
     }
 
+    /// Sets the function a forced signal exit calls first, on Ripht's signal
+    /// thread, for example to give the terminal back. The first one set stays.
+    ///
+    /// PHP may still run on its own thread. The process ends once `run` returns.
+    #[cfg(unix)]
+    pub fn before_forced_exit(&self, run: fn()) {
+        let _ = signals::BEFORE_FORCED_EXIT.set(run);
+    }
+
     /// Installs Unix `SIGINT` and `SIGTERM` observation with a custom
     /// cooperative `stop_bound` before forced exit.
     ///

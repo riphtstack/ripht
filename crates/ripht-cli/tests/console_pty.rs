@@ -27,6 +27,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 const PTY_DRAW: &str = include_str!("fixtures/console/pty_draw.php");
 const DRAW_UNTIL_SIGNAL: &str = include_str!("fixtures/console/draw_until_signal.php");
+const END_WITH_CONSOLE: &str = include_str!("fixtures/console/end_with_console.php");
 const FRAMES: &str = include_str!("fixtures/frames.php");
 const DUPLEX: &str = include_str!("fixtures/console/duplex.php");
 const CHILD_AUTOLOAD: &str = include_str!("fixtures/console/child_autoload.php");
@@ -187,9 +188,56 @@ fn a_signal_gives_the_terminal_back() {
         (libc::SIGHUP, 129),
         (libc::SIGQUIT, 131),
     ] {
-        let screen = signal_while_drawing(signal, &[]);
+        let screen = signal_while_drawing(signal, DRAW_UNTIL_SIGNAL, &[]);
 
         assert_eq!(screen.status, status, "{signal}: {:?}", screen.output);
+        assert_restored(&screen);
+    }
+}
+
+/// A signal ends the call PHP waits in, so PHP ends while the signal does its own part.
+#[test]
+fn a_signal_during_a_wait_gives_the_terminal_back() {
+    for wait in ["sleep", "stream_select", "usleep"].repeat(8) {
+        let screen = signal_while_drawing(libc::SIGTERM, END_WITH_CONSOLE, &[wait]);
+
+        assert_eq!(screen.status, 143, "{wait}: {:?}", screen.output);
+        assert_restored(&screen);
+    }
+}
+
+/// A `pcntl_fork` child holds a copy of the console's socket and outlives `ripht run`.
+#[test]
+fn a_living_child_never_keeps_the_terminal() {
+    for (signal, status) in [
+        (libc::SIGTERM, 143),
+        (libc::SIGINT, 130),
+        (libc::SIGHUP, 129),
+        (libc::SIGQUIT, 131),
+    ] {
+        let screen = signal_while_drawing(signal, END_WITH_CONSOLE, &["sleep", "child"]);
+
+        assert_eq!(screen.status, status, "{signal}: {:?}", screen.output);
+        assert_restored(&screen);
+    }
+
+    for end in ["exit", "close"] {
+        let screen = run_with_console(END_WITH_CONSOLE, &[end, "child"], None);
+
+        assert_eq!(screen.status, 4, "{end}: {:?}", screen.output);
+        assert!(screen.output.contains("drawn by "), "{:?}", screen.output);
+        assert_restored(&screen);
+    }
+}
+
+/// A `pcntl_fork` child has none of the threads of its parent's console: a signal ends the child
+/// alone, and the child's own end waits for no console but its own.
+#[test]
+fn a_child_ends_without_its_parents_console() {
+    for end in ["hang_up_child", "wait_for_children", "in_child"] {
+        let screen = run_with_console(END_WITH_CONSOLE, &[end], None);
+
+        assert_eq!(screen.status, 4, "{end}: {:?}", screen.output);
         assert_restored(&screen);
     }
 }
@@ -197,7 +245,7 @@ fn a_signal_gives_the_terminal_back() {
 #[test]
 fn php_goes_on_catching_signals_with_a_console_open() {
     for signal in [libc::SIGTERM, libc::SIGHUP] {
-        let screen = signal_while_drawing(signal, &[&signal.to_string()]);
+        let screen = signal_while_drawing(signal, DRAW_UNTIL_SIGNAL, &[&signal.to_string()]);
 
         assert_eq!(screen.status, 7, "{signal}: {:?}", screen.output);
         assert_restored(&screen);
@@ -213,7 +261,7 @@ fn a_terminal_nobody_reads_delays_a_signal_briefly() {
         &[libc::SIGINT, libc::SIGINT],
         &[libc::SIGHUP],
     ] {
-        let app = application();
+        let app = application(DRAW_UNTIL_SIGNAL);
         let OpenptyResult { master, slave } = openpty(None, None).expect("open a pty");
         let mut shell = ripht_in_a_shell(
             &app,
@@ -268,10 +316,15 @@ fn ripht_in_a_shell(app: &TempDir, script: &str) -> Command {
     shell
 }
 
-fn application() -> TempDir {
+fn application(script: &str) -> TempDir {
     let app = tempfile::tempdir().expect("temporary application directory");
-    fs::write(app.path().join("main.php"), DRAW_UNTIL_SIGNAL).expect("write main.php");
-    fs::write(app.path().join("session-config.json"), SESSION_CONFIG).expect("write the config");
+    for (name, contents) in [
+        ("main.php", script),
+        ("frames.php", FRAMES),
+        ("session-config.json", SESSION_CONFIG),
+    ] {
+        fs::write(app.path().join(name), contents).expect("write the application");
+    }
     app
 }
 
@@ -321,8 +374,13 @@ fn wait_for(screen: &mpsc::Receiver<String>, is_done: impl Fn(&str) -> bool) -> 
 }
 
 /// Sends `signal` to a `ripht run` that draws on the alternate screen of its own terminal.
-fn signal_while_drawing(signal: libc::c_int, arguments: &[&str]) -> Screen {
-    let app = application();
+fn signal_while_drawing(signal: libc::c_int, script: &str, arguments: &[&str]) -> Screen {
+    run_with_console(script, arguments, Some(signal))
+}
+
+/// Runs `script` on its own terminal. A `signal` goes to it once it has drawn.
+fn run_with_console(script: &str, arguments: &[&str], signal: Option<libc::c_int>) -> Screen {
+    let app = application(script);
     let OpenptyResult { master, slave } = openpty(None, None).expect("open a pty");
     let mut shell = ripht_in_a_shell(&app, "\"$@\"; echo \"STATUS:$?:\"; stty -a");
     let mut shell = on_terminal(shell.args(arguments), &slave)
@@ -331,20 +389,23 @@ fn signal_while_drawing(signal: libc::c_int, arguments: &[&str]) -> Screen {
     drop(slave);
     let screen = drain(master);
 
-    let output = wait_for(&screen, |output| {
-        output
+    if let Some(signal) = signal {
+        let output = wait_for(&screen, |output| {
+            output
+                .split_once("drawn by ")
+                .is_some_and(|(_, rest)| rest.contains(|end: char| !end.is_ascii_digit()))
+        });
+        let (_, pid) = output
             .split_once("drawn by ")
-            .is_some_and(|(_, rest)| rest.contains(|end: char| !end.is_ascii_digit()))
-    });
-    let (_, pid) = output
-        .split_once("drawn by ")
-        .expect("the drawn process id");
-    let pid: String = pid.chars().take_while(char::is_ascii_digit).collect();
-    send(&pid, signal);
+            .expect("the drawn process id");
+        let pid: String = pid.chars().take_while(char::is_ascii_digit).collect();
+        send(&pid, signal);
+    }
 
     let output = wait_for(&screen, |output| {
         output.contains("STATUS:") && output.contains("echo")
     });
+    fs::write(app.path().join("stop"), "").expect("end the child");
     exit_within(&mut shell, DEADLINE);
     let (output, rest) = output.split_once("STATUS:").expect("the shell's report");
     let (status, modes) = rest.split_once(':').expect("the exit status");

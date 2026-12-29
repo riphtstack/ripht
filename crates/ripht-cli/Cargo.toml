@@ -43,7 +43,7 @@ tracing-subscriber.workspace = true
 # Application bundles and PHP builds from static-php-cli need macOS or Linux.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["poll"] }
 processkit.workspace = true
 ripht-build = { workspace = true, features = ["custom-build"] }
 rustix = { workspace = true, features = ["fs"] }

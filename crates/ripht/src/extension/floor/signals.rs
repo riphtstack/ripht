@@ -86,6 +86,10 @@ static OWNER_PID: AtomicI32 = AtomicI32::new(0);
 /// one forced exit.
 pub(crate) static ANNOUNCE_FORCED_EXIT: AtomicBool = AtomicBool::new(true);
 
+/// What the process does first in a forced exit. It mirrors the process's one
+/// forced exit.
+pub(crate) static BEFORE_FORCED_EXIT: OnceLock<fn()> = OnceLock::new();
+
 /// The first signal number the handler received, or 0.
 /// It mirrors the process's one signal disposition, which the handler reads.
 static FIRST: AtomicI32 = AtomicI32::new(0);
@@ -912,11 +916,18 @@ fn release(held: &Held, reset_deadline: Option<Instant>, join: Duration) {
     sys::std_reset();
 }
 
-/// The forced exit: [`release`], one line on stderr, then the signal's default
-/// action. Duplex handlers get up to `join` to restore what they hold, such as the
-/// terminal. The process ends as soon as they have, and at once without any.
+/// The forced exit: what the process does first, [`release`], one line on stderr,
+/// then the signal's default action. Duplex handlers get up to `join` in total to
+/// restore what they hold, such as the terminal. The process ends as soon as they
+/// have, and at once without any.
 fn forced_exit(signal: ObservedSignal, held: &Held, join: Duration) -> ! {
-    release(held, None, join);
+    let started = Instant::now();
+
+    if let Some(run) = BEFORE_FORCED_EXIT.get() {
+        run();
+    }
+
+    release(held, None, join.saturating_sub(started.elapsed()));
     write_notice(signal);
     exit_by_signal(signal)
 }
