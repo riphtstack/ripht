@@ -101,10 +101,7 @@ pub fn accepts_app_discovery(
 ) {
 }
 
-#[cfg(all(
-    feature = "ast",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
 /// Accepts PHP source intelligence without naming Mago or the leaf crate.
 pub fn accepts_source_intelligence(
     _: ripht::SourceEngine,
@@ -125,11 +122,7 @@ pub fn accepts_source_policy(
 
 #[cfg(feature = "env")]
 /// Accepts immutable environment variables without naming the implementation crate.
-pub fn accepts_env_vars(
-    _: ripht::EnvVars,
-    _: ripht::env_vars::EnvVar,
-) {
-}
+pub fn accepts_env_vars(_: ripht::EnvVars, _: ripht::env_vars::EnvVar) {}
 
 #[cfg(feature = "env")]
 /// Accepts caller-owned environment-variable resolution controls.
@@ -173,7 +166,10 @@ pub fn execution_error_source(
 pub fn refuse_every_file(
     file: &ripht::SourceFile<'_>,
 ) -> Result<Vec<ripht::Edit>, ripht::Rejection> {
-    Err(ripht::Rejection::at(file.line_of(0), "no PHP file is allowed"))
+    Err(ripht::Rejection::at(
+        file.line_of(0),
+        "no PHP file is allowed",
+    ))
 }
 
 #[cfg(feature = "transform")]
@@ -348,11 +344,7 @@ pub fn accepts_bundle_support(
 
 #[cfg(feature = "serve")]
 /// Accepts a host snapshot through the stable host module.
-pub fn accepts_host(
-    _: ripht::host::HostSnapshot,
-    _: ripht::host::HostSnapshotCursor,
-) {
-}
+pub fn accepts_host(_: ripht::host::HostSnapshot, _: ripht::host::HostSnapshotCursor) {}
 
 #[cfg(feature = "serve")]
 /// Accepts the host snapshot query outcomes through the serving module.
@@ -576,8 +568,7 @@ where
 }
 
 #[cfg(all(feature = "serve", unix))]
-const _: fn() =
-    assert_managed_service_wait_output::<ripht::advanced::serve::managed_service::Wait>;
+const _: fn() = assert_managed_service_wait_output::<ripht::advanced::serve::managed_service::Wait>;
 
 #[cfg(feature = "extension")]
 struct Named(&'static str);
@@ -622,8 +613,7 @@ pub fn extension_router() -> ripht::advanced::extension::Router {
 const _: fn(
     ripht::advanced::serve::MountPrefix,
     ripht::advanced::extension::Router,
-) -> ripht::advanced::serve::RouteMount =
-    ripht::advanced::serve::RouteMount::new;
+) -> ripht::advanced::serve::RouteMount = ripht::advanced::serve::RouteMount::new;
 
 #[cfg(feature = "serve")]
 /// Mounts one router through the host registry of an extension registry.
@@ -631,20 +621,15 @@ pub fn mounts_a_route(
     registry: &mut ripht::extension::ExtensionRegistry<'_>,
     prefix: ripht::advanced::serve::MountPrefix,
 ) -> Result<(), ripht::extension::ExtensionError> {
-    registry
-        .host()?
-        .mount(prefix, extension_router())
+    registry.host()?.mount(prefix, extension_router())
 }
 
 #[cfg(feature = "serve")]
 /// Accepts the host registry handle without naming an implementation crate.
-pub fn accepts_host_registry(_: &ripht::advanced::extension::HostRegistry<'_>) {
-}
+pub fn accepts_host_registry(_: &ripht::advanced::extension::HostRegistry<'_>) {}
 
 #[cfg(feature = "serve")]
-const _: fn(
-    &ripht::extension::RegisteredExtensions,
-) -> Vec<ripht::advanced::serve::RouteMount> =
+const _: fn(&ripht::extension::RegisteredExtensions) -> Vec<ripht::advanced::serve::RouteMount> =
     ripht::advanced::extension::route_mounts;
 
 #[cfg(feature = "serve")]
@@ -654,9 +639,7 @@ const _: fn(
 ) -> ripht::advanced::serve::PhpBuildServer = ripht::advanced::serve::PhpBuildServer::extensions;
 
 #[cfg(feature = "serve")]
-const _: fn(
-    &ripht::extension::RegisteredExtensions,
-) -> Result<(), ripht::ApplicationWorkerError> =
+const _: fn(&ripht::extension::RegisteredExtensions) -> Result<(), ripht::ApplicationWorkerError> =
     ripht::advanced::serve::run_application_worker_with;
 
 #[cfg(feature = "extension")]
@@ -665,9 +648,7 @@ const _: fn(&ripht::extension::RegisteredExtensions) -> String =
 
 #[cfg(any(feature = "serve", feature = "php-build"))]
 /// Reads the fingerprints of an extension mismatch without naming a leaf crate.
-pub fn extension_mismatch(
-    error: &ripht::advanced::runtime::RuntimeError,
-) -> Option<(&str, &str)> {
+pub fn extension_mismatch(error: &ripht::advanced::runtime::RuntimeError) -> Option<(&str, &str)> {
     match error {
         ripht::advanced::runtime::RuntimeError::ExtensionMismatch { expected, actual } => {
             Some((expected, actual))
@@ -676,18 +657,13 @@ pub fn extension_mismatch(
     }
 }
 
-#[cfg(all(
-    feature = "extension",
-    any(feature = "serve", feature = "php-build")
-))]
+#[cfg(all(feature = "extension", any(feature = "serve", feature = "php-build")))]
 /// Requires a worker to link exactly the native extensions of a registration.
 pub fn expects_extensions(
     command: ripht::advanced::runtime::WorkerCommand,
     registered: &ripht::extension::RegisteredExtensions,
 ) -> ripht::advanced::runtime::WorkerCommand {
-    command.extension_fingerprint(ripht::advanced::extension::worker_fingerprint(
-        registered,
-    ))
+    command.extension_fingerprint(ripht::advanced::extension::worker_fingerprint(registered))
 }
 
 #[cfg(any(feature = "serve", feature = "php-build"))]
@@ -708,9 +684,7 @@ pub fn announces_extensions(
     worker: ripht::advanced::serve::worker::PhpWorker<(), WorkerBootstrap>,
     registered: &ripht::extension::RegisteredExtensions,
 ) -> ripht::advanced::serve::worker::PhpWorker<(), WorkerBootstrap> {
-    worker.extension_fingerprint(ripht::advanced::extension::worker_fingerprint(
-        registered,
-    ))
+    worker.extension_fingerprint(ripht::advanced::extension::worker_fingerprint(registered))
 }
 
 #[cfg(all(feature = "serve", feature = "native"))]
@@ -719,8 +693,7 @@ pub fn announces_extensions(
 /// This pins the type only. Running a set that holds it links the PHP engine,
 /// which the extension-only test build of this crate does not.
 pub fn host_control_set() -> ripht::extension::ExtensionSet {
-    ripht::extension::ExtensionSet::default()
-        .add(ripht::advanced::extension::HostControlExtension)
+    ripht::extension::ExtensionSet::default().add(ripht::advanced::extension::HostControlExtension)
 }
 
 #[cfg(feature = "native")]
@@ -729,9 +702,7 @@ pub fn registers_natives(
     registry: &mut ripht::extension::ExtensionRegistry<'_>,
     functions: &'static [ripht::advanced::execution::native::Function],
 ) -> Result<(), ripht::extension::ExtensionError> {
-    registry
-        .php()?
-        .register_functions(functions)
+    registry.php()?.register_functions(functions)
 }
 
 #[cfg(feature = "native")]
@@ -798,8 +769,10 @@ pub fn observes_consumer_signal_shutdown(
     process: &ripht::advanced::extension::EngineProcess,
     drain: std::time::Duration,
     cleanup: std::time::Duration,
-) -> Result<ripht::advanced::extension::SignalShutdownWatch, ripht::advanced::extension::EngineProcessError>
-{
+) -> Result<
+    ripht::advanced::extension::SignalShutdownWatch,
+    ripht::advanced::extension::EngineProcessError,
+> {
     process.observe_signals_with_cleanup(drain, cleanup)
 }
 
@@ -807,8 +780,10 @@ pub fn observes_consumer_signal_shutdown(
 /// Starts signal shutdown observation with Ripht's default two budgets.
 pub fn observes_default_consumer_signal_shutdown(
     process: &ripht::advanced::extension::EngineProcess,
-) -> Result<ripht::advanced::extension::SignalShutdownWatch, ripht::advanced::extension::EngineProcessError>
-{
+) -> Result<
+    ripht::advanced::extension::SignalShutdownWatch,
+    ripht::advanced::extension::EngineProcessError,
+> {
     process.observe_signals_for_shutdown()
 }
 

@@ -7,7 +7,7 @@ use ripht_php_sapi::{Engine, WebRequest};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
-/// Sets a time zone PHP doesn't know at the first message PHP logs, whose
+/// Sets a time zone PHP does not know at the first message PHP logs, whose
 /// warning runs the script's error handler.
 struct ChangesASetting {
     changed: AtomicBool,
@@ -24,7 +24,7 @@ impl<S: Subscriber> Layer<S> for ChangesASetting {
                 .swap(true, Ordering::Relaxed)
         {
             Engine::set_ini("date.timezone", "Nowhere/Land")
-                .expect_err("PHP doesn't know the time zone");
+                .expect_err("PHP does not know the time zone");
         }
     }
 }

@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- `HostRouterConfig::request_body_budget`,
+  `HostRouterConfig::request_body_timeout`, and
+  `HostRouterConfig::trusted_proxies`.
+- `RequestOutcome::RequestBodyBudgetExhausted`
+  (`"request_body_budget_exhausted"`).
+- `HostCallNameError` (with `reason()`).
+- `LaunchError::RuntimeStopped` when launching a managed service on a stopped
+  Tokio runtime.
+- Static serving allows files under top-level `/.well-known/` while still
+  blocking hidden entries inside it.
+- Structured debug log event `response.header_dropped` (field `header`) on
+  `ripht::server` and `service.accept_failed` (fields `run_id`, `error`) on
+  `ripht::service`.
+
 ### Changed
 
 - **Breaking:** Worker protocol 12: the host refuses a worker or template from
@@ -76,6 +92,77 @@
   `runtime_*` to `build_*` (including `runtime_built_by_older_ripht` ->
   `build_from_older_ripht` and `runtime_built_by_newer_ripht` ->
   `build_from_newer_ripht`).
+- **Breaking:** `HostCalls::register` returns `Result<(), HostCallNameError>`
+  and refuses names PHP cannot call.
+- **Breaking:** `PhpResponseEvent::Head` carries header values as raw bytes
+  (`Vec<(String, Vec<u8>)>`).
+- **Breaking:** `ProcessRegistryError::{Capture, Wait, GroupSignal, Cleanup}`
+  carry structured `program`, `pid`/`identity`, and `source` fields and name
+  the program and process ID in their messages.
+- Request bodies are read before acquiring a worker or queue slot, bounded by a
+  shared `request_body_budget` (default 4× `request_body_limit`); exhausting the
+  budget answers `503` with `Retry-After: 5`.
+- The request timeout starts after the request body finishes arriving.
+- A client that stalls for `request_body_timeout` (default 60 s) receives `408`;
+  when another upload is refused for lack of budget, any upload that has not
+  received another hundredth of `request_body_limit` within five times
+  `request_body_timeout` ends with `408`.
+- `HostRouterConfig::response_buffer_budget` defaults to 4×
+  `response_buffer_limit`.
+- `HEAD` on a PHP response answers as soon as PHP sends its headers; for
+  `text/event-stream`, the server signals `ClientClosed` so the script stops and
+  frees its worker.
+- `X-Forwarded-Port` from a trusted proxy sets `SERVER_PORT` in addition to
+  `HTTP_HOST`.
+- Owned child processes and their process groups terminate when the program
+  returns, panics, or calls `exit` (including from a signal handler); on Linux,
+  launched children also terminate when the parent is killed unless they changed
+  user or gained capabilities.
+- `ProcessSignalOutcome::Gone` covers a child that is no longer a child of this
+  process, and group signals continue to work after the group leader exits until
+  it is reaped.
+- `tracing` is now an unconditional dependency of `ripht-host`.
+
+### Fixed
+
+- `HEAD` responses preserve declared `Content-Length` instead of sending
+  `Content-Length: 0` or `502`.
+- `204`, `205`, and `304` responses omit bodies (`205` sends `Content-Length: 0`)
+  instead of returning `502`.
+- Hop-by-hop headers from PHP (`Connection`, `Keep-Alive`, `Upgrade`, and
+  similar) are dropped instead of failing the response with `502`.
+- Non-ASCII / UTF-8 response header values work with `http` 1.6.
+- Event streams close immediately when PHP finishes the response.
+- URL paths containing `:`, `%5C`, `%3F`, `%23`, or non-UTF-8 bytes reach the
+  front controller.
+- `SCRIPT_NAME` preserves the configured front-controller name when the entry
+  script is a symlink.
+- Static file opens refuse symlinks swapped in after path resolution.
+- `try_files` distinguishes files from directories (`TryFile::Path` vs
+  `TryFile::Directory`).
+- Completed downloads are logged as `completed` instead of `client_closed`.
+- Requests whose client disconnects early receive one access log record (status
+  `499` and outcome `client_closed` if no response was sent); abandoned uploads
+  log as `client_closed` and only malformed request bodies log as `rejected`.
+- Rejected requests (oversized bodies, trailers, malformed bodies, full queues,
+  frames too large for workers) log with outcome `rejected`.
+- Non-GET requests to the status route are logged and drain unread request
+  bodies without breaking the connection.
+- IPv4-mapped `ProxyNetwork` CIDRs normalize to their IPv4 network (and reject
+  prefix lengths outside `96..=128`), repeated `X-Forwarded-For` headers join as
+  one list, `X-Forwarded-For` accepts bracketed IPv6 addresses without a port,
+  and malformed `X-Forwarded-Host` values return `400`.
+- Managed services stop without blocking other async tasks even when Tokio's
+  blocking pool is saturated, and `Service::launch` returns immediately on a
+  busy or idle runtime.
+- Owned process PIDs are never signaled or reaped after the process has been
+  collected or replaced by a newer process with the same PID.
+- On Linux, inspecting a process that exits mid-lookup reports it as gone
+  instead of failing group cleanup.
+- The managed-service endpoint keeps accepting connections after descriptor
+  exhaustion and frees waiting slots when clients disconnect.
+- The examples' run instructions name `RIPHT_PHP_SAPI_PREFIX`: every example
+  links a PHP build, `echo_host` included.
 
 ### Removed
 
@@ -114,6 +201,8 @@
   `watch::ContentFingerprint` and `watch::relative_watch_path`.
   `FilesystemWatcher::watch` watches a path, and a watcher from
   `FilesystemWatcher::polling` compares file contents.
+- **Breaking:** `TrustedProxies::project` (now internal) and the internal width
+  field from `ProxyNetworkError`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

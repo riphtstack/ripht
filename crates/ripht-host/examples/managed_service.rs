@@ -1,6 +1,6 @@
 //! Launch a managed child service, report readiness and health, and drain it cleanly.
 //!
-//! Run from the workspace root:
+//! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
 //! `cargo run -p ripht-host --example managed_service`
 
 #[cfg(unix)]

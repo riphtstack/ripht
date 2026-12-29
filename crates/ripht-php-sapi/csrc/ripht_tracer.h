@@ -29,7 +29,7 @@ void ripht_tracer_set_capability(int enabled);
  * `php_module_startup` and its Rust caller the bailout has nowhere to jump, so
  * `_zend_bailout` calls `exit(-1)` and the process dies. A registration refusal
  * is recorded here and read by Rust after `php_module_startup` returns. The
- * observer isn't registered when PHP has no reserved slot left for it. */
+ * observer is not registered when PHP has no reserved slot left for it. */
 void ripht_tracer_minit(void);
 
 /* Called from the module's MSHUTDOWN. Releases the arenas. */
@@ -63,7 +63,7 @@ int ripht_tracer_registered(void);
 #define RIPHT_TRACE_PATTERN_ADDED 1
 #define RIPHT_TRACE_PATTERN_FULL 2
 
-/* A pattern that doesn't fit is refused, never shortened. */
+/* A pattern that does not fit is refused, never shortened. */
 int ripht_tracer_add_pattern(int kind, const char *text);
 
 void ripht_tracer_clear_patterns(void);

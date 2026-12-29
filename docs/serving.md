@@ -33,6 +33,8 @@ A worker that crashes, from a segfault in PHP or a C extension, is replaced whil
 
 A served response is buffered and sent when PHP finishes, except for the streams below. `fastcgi_finish_request()` sends it early while PHP keeps running in that worker, as under FPM.
 
+A request takes a worker only after its body arrives, capped at 128 MiB (PHP workers also enforce a JSON frame limit; see [Limits](limits.md)). `HostRouterConfig` in `ripht-host` configures a shared upload budget of 4× that limit (exhausting it answers `503` with `Retry-After: 5`), a 60 s idle read timeout (`408`), and slow-upload eviction so uploads that keep sending end with `408` when another upload hits the budget if they have not received another hundredth of the limit (about 1.3 MB by default) within five minutes.
+
 ## Each request starts clean
 
 Within one worker, every request starts with fresh PHP state, as under PHP-FPM: statics, globals and `define()`d constants from the last request are gone. With the release PHP builds, OPcache is on, so a script's compiled code stays cached between requests, in one cache every worker shares (one per worker under `ProcessModel::Exec` on macOS and Linux). (A script edited less than `opcache.file_update_protection` seconds before a request, 2 by default, isn't cached yet.) Session cookies and multipart file uploads work through PHP's own handling; session upload progress is off by default.
@@ -57,7 +59,7 @@ Workers inherit the server's environment, `PHPRC` included. An app that passes i
 
 ## Static files
 
-Requests for files under `public/` are answered by Ripht without starting PHP, for `GET` and `HEAD`. When the client accepts it, a precompressed sibling (`app.css.br`, `.gz` or `.zst`) is sent instead. Byte ranges and conditional requests work. Paths with a hidden part, like `/.env`, are refused, and so is a symlink that points outside `public/`. Any `.php` file under `public/`, in any letter case, runs as PHP, the way `clock.php` does, so keep uploaded files outside `public/`. A symlink is treated as the file it leads to: one to a PHP file runs, and one to a hidden file answers 403.
+Requests for files under `public/` are answered by Ripht without starting PHP, for `GET` and `HEAD`. When the client accepts it, a precompressed sibling (`app.css.br`, `.gz` or `.zst`) is sent instead. Byte ranges and conditional requests work. Paths with a hidden part, like `/.env`, are refused, and so is a symlink that points outside `public/`. Files under `public/.well-known/` are served; hidden names inside it remain refused. Any `.php` file under `public/`, in any letter case, runs as PHP, the way `clock.php` does, so keep uploaded files outside `public/`. A symlink is treated as the file it leads to: one to a PHP file runs, and one to a hidden file answers 403.
 
 ## Server-sent events
 
@@ -73,7 +75,7 @@ data: 13:10:49
 data: 13:10:50
 ```
 
-An open stream holds one worker for as long as it's open, and the request timeout still applies to it: with the default 30 seconds, the stream is cut at 30 seconds and its worker replaced, and browsers' `EventSource` reconnects on its own. For many long-lived streams, hold them in the server instead.
+An open stream holds one worker for as long as it's open, and the request timeout still applies to it: with the default 30 seconds, the stream is cut at 30 seconds and its worker replaced, and browsers' `EventSource` reconnects on its own. A `HEAD` request on a stream answers as soon as PHP sends its headers and stops the script. For many long-lived streams, hold them in the server instead.
 
 ## Held streams
 

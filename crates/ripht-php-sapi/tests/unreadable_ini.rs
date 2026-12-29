@@ -1,4 +1,4 @@
-//! The engine refuses to start with an INI entry PHP can't read, and names it,
+//! The engine refuses to start with an INI entry PHP cannot read, and names it,
 //! unless `SapiConfig::ignore_ini_errors` is set.
 //!
 //! PHP starts anyway after a syntax error, without the entries that follow, so

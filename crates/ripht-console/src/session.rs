@@ -1137,7 +1137,7 @@ impl Tty {
     }
 }
 
-/// Refuses a process that isn't in its terminal's foreground: a background job (`ripht run x.php &`)
+/// Refuses a process that is not in its terminal's foreground: a background job (`ripht run x.php &`)
 /// must not take raw mode away from the shell that owns the terminal. A status that failed to measure
 /// refuses too. A Windows console has no foreground process group, so there the platform's
 /// `Unsupported` answer is accepted.
