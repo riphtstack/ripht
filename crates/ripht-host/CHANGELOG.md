@@ -202,6 +202,8 @@
   request, after 75 seconds unless set. A connection that has not finished its
   TLS handshake closes after 10 seconds.
   `ServeError::ConnectionIdleTimeout` refuses a duration the server cannot use.
+- `PoolConfig::with_request_timeout` returns the settings with another request
+  timeout.
 - `ServerBuilder::max_connections` limits open connections, 1,024 plus one for
   each held stream the server allows unless set. When all are taken, the one
   idle longest closes to make room; if none is idle, new ones wait in the

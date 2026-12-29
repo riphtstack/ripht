@@ -127,7 +127,7 @@ impl From<PhpBuild> for WorkerSource {
 /// | [`workers(n)`](Self::workers) | `1` | Fixed pool of `n` PHP worker processes; each runs one request at a time |
 /// | [`queue(n)`](Self::queue) | `64` | Requests wait here when all workers are busy; a full queue returns `503` |
 /// | [`max_requests(n)`](Self::max_requests) | `500` | Replaces each worker with a fresh process after `n` requests |
-/// | [`request_timeout(d)`](Self::request_timeout) | `30 s` | Stops a request after `d` and replaces its worker (`504` if headers were not sent; cuts an open stream) |
+/// | [`request_timeout(d)`](Self::request_timeout) | `30 s` | Stops a request that takes longer than `d`, its wait for a worker included, and replaces its worker (`504` if headers were not sent; cuts an open stream) |
 /// | [`process_model(m)`](Self::process_model) | `Fork` (`Exec` on Windows) | `Fork` forks workers from one template process with shared OPcache; `Exec` starts PHP separately per worker |
 /// | [`traced_workers(n)`](Self::traced_workers) | all workers when tracing | Enables the PHP call tracer on only `n` workers |
 /// | [`trace_sample(s)`](Self::trace_sample) | every request | Chooses which requests traced workers record |
@@ -147,7 +147,8 @@ impl From<PhpBuild> for WorkerSource {
 /// | [`trusted_proxies(p)`](Self::trusted_proxies) | none | Shows PHP the client that these reverse proxies name |
 ///
 /// After [`App::load_config`], `[serve]` in `ripht.toml` and its `RIPHT_SERVE_*`
-/// variables set each of these too; a method here overrides them.
+/// variables set each of these, `workers` and `request_timeout` too; a method
+/// here overrides them.
 ///
 /// Crashed workers (for example from a segfault in a C extension) are replaced
 /// automatically while the remaining workers keep serving.
@@ -322,7 +323,6 @@ struct PoolSettings {
     workers: Option<u32>,
     queue: Option<u32>,
     max_requests: Option<u32>,
-    request_timeout: Option<Duration>,
     process_model: ProcessModel,
     traced_workers: Option<u32>,
     trace_sample: Option<TraceSample>,
@@ -402,13 +402,14 @@ impl AppServer {
         self
     }
 
-    /// Sets the maximum time a single PHP request may run (default: 30 seconds).
+    /// Sets the maximum time a single PHP request may take, its wait for a worker
+    /// included (default: 30 seconds, or `[serve] request_timeout`).
     ///
     /// A request still running past this deadline is stopped and its worker is
     /// replaced. Clients receive `504 Gateway Timeout` if no response headers
     /// were sent yet, or an ended stream if streaming already began.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
-        self.settings.request_timeout = Some(timeout);
+        self.settings.limits.request_timeout = Some(timeout);
         self
     }
 
@@ -974,9 +975,10 @@ impl AppPool {
         self
     }
 
-    /// Sets the maximum time a single PHP request may run (default: 30 seconds).
+    /// Sets the maximum time a single PHP request may take, its wait for a worker
+    /// included (default: 30 seconds, or `[serve] request_timeout`).
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
-        self.settings.request_timeout = Some(timeout);
+        self.settings.limits.request_timeout = Some(timeout);
         self
     }
 
@@ -1236,7 +1238,11 @@ impl PoolSettings {
         if let Some(max_requests) = self.max_requests {
             builder = builder.max_requests(nonzero("max_requests", max_requests)?);
         }
-        if let Some(timeout) = self.request_timeout {
+        let configured = app
+            .config
+            .as_ref()
+            .and_then(|config| config.limits().request_timeout);
+        if let Some(timeout) = self.limits.request_timeout.or(configured) {
             builder = builder.request_timeout(timeout);
         }
         builder.build().map_err(|error| {

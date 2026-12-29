@@ -130,6 +130,16 @@ fn limit_bodies(mut router: HostRouterConfig, limits: &ServeLimits) -> HostRoute
     router
 }
 
+/// Sets the limit on requests that `limits` holds.
+fn limit_requests(pool: PoolConfig, limits: &ServeLimits) -> PoolConfig {
+    match limits.request_timeout {
+        Some(timeout) => pool
+            .with_request_timeout(timeout)
+            .expect("a timeout of zero was refused before"),
+        None => pool,
+    }
+}
+
 type BoundServer<I> =
     ripht_host::ServerBuilder<I, fn() -> StandardPhpAdapter, StandardPhpAdapter, ServerListener>;
 
@@ -207,7 +217,7 @@ pub struct PhpBuildServer {
     php_ini: Vec<PhpIniEntry>,
     app_server: bool,
     drain_workers_on_signal: bool,
-    /// The limits on client connections. `router` has the other ones.
+    /// The limits on client connections. `pool` and `router` have the other ones.
     connections: ServeLimits,
     child_entry: Option<String>,
 }
@@ -233,13 +243,15 @@ impl PhpBuildServer {
             ServeApplication::Directory(_) => None,
         };
         let workers = config.map_or(NonZeroU32::MIN, Config::workers);
+        let limits = config.map(Config::limits).cloned().unwrap_or_default();
+        let pool = PoolConfig::builder(WorkerCount::Fixed(workers))
+            .build()
+            .expect("the documented default pool policy is valid");
         Self {
-            pool: PoolConfig::builder(WorkerCount::Fixed(workers))
-                .build()
-                .expect("the documented default pool policy is valid"),
+            pool: limit_requests(pool, &limits),
             trace_patterns: config.and_then(configured_trace_patterns),
             php_ini: php_ini::entries(config, &[]),
-            connections: config.map(Config::limits).cloned().unwrap_or_default(),
+            connections: limits,
             router: configured_router(config),
             application,
             runtime,
@@ -287,6 +299,7 @@ impl PhpBuildServer {
             .or(connections.connection_idle_timeout);
         connections.write_timeout = limits.write_timeout.or(connections.write_timeout);
         connections.max_connections = limits.max_connections.or(connections.max_connections);
+        self.pool = limit_requests(self.pool, limits);
         self.router = limit_bodies(self.router, limits);
         self
     }
@@ -499,7 +512,7 @@ impl PhpBuildServer {
 
     /// Replaces the worker pool configuration (worker count, queue size,
     /// timeouts, memory ceilings, and process model), overriding `[serve]
-    /// workers` from the application plan.
+    /// workers` and `[serve] request_timeout` from the application plan.
     #[must_use]
     pub fn pool(mut self, pool: PoolConfig) -> Self {
         self.pool = pool;

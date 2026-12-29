@@ -73,12 +73,12 @@
 
 ### Added
 
-- `[serve]` keys `connection_idle_timeout`, `max_connections`,
-  `request_body_limit`, `request_body_budget`, `request_body_timeout`,
-  `response_buffer_limit` and `response_buffer_budget`, and
-  `[serve.trusted_proxies]` with `networks` and `headers`. The two limits take
-  at most `128M` (`MAX_BODY_BYTES`). Each key has a `RIPHT_SERVE_*` variable and
-  a `ConfigKey`.
+- `[serve]` keys `request_timeout`, `connection_idle_timeout`,
+  `max_connections`, `request_body_limit`, `request_body_budget`,
+  `request_body_timeout`, `response_buffer_limit` and `response_buffer_budget`,
+  and `[serve.trusted_proxies]` with `networks` and `headers`. The two limits
+  take at most `128M` (`MAX_BODY_BYTES`). Each key has a `RIPHT_SERVE_*`
+  variable and a `ConfigKey`.
 - `Config::limits` returns them as `ServeLimits`, and
   `Config::trusted_proxy_networks` and `Config::trusted_proxy_headers` return
   the proxies. `ConfigOverrides` has the same three as fields.

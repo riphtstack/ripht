@@ -109,6 +109,12 @@ if (($_GET['case'] ?? '') === 'ini-strings') {
     return;
 }
 
+if (($_GET['case'] ?? '') === 'sleep') {
+    sleep(60);
+
+    return;
+}
+
 if (($_GET['case'] ?? '') === 'client') {
     echo $_SERVER['REMOTE_ADDR'], '|', strlen((string) file_get_contents('php://input'));
 
@@ -2708,6 +2714,24 @@ fn serve_applies_its_limits_and_trusted_proxies() {
     next.set_read_timeout(Some(REQUEST_BOUND))
         .expect("set the read timeout");
     assert_eq!(Server::read_response(next).0, 200);
+
+    server.stop();
+}
+
+/// A flag wins over `ripht.toml`.
+#[test]
+fn serve_ends_a_page_at_its_request_timeout() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        "[serve]\nrequest_timeout = '1h'\n",
+    )
+    .expect("write ripht.toml");
+    let server = Server::start_with(&fixture, &["--request-timeout", "1s"]);
+    let sent = Instant::now();
+
+    assert_eq!(server.get("/?case=sleep").0, 504);
+    assert!(sent.elapsed() >= Duration::from_secs(1));
 
     server.stop();
 }

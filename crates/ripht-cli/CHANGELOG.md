@@ -76,12 +76,12 @@
   `ripht run -S` allow 8 per worker. A name PHP cannot call, a missing
   `composer.json` and a missing autoload file (`child_autoload_missing`) are
   refused before PHP starts.
-- `ripht serve` takes `--connection-idle-timeout`, `--max-connections`,
-  `--request-body-limit`, `--request-body-budget`, `--request-body-timeout`,
-  `--response-buffer-limit` and `--response-buffer-budget`. The two limits take
-  at most `128M`. `[serve]` in `ripht.toml` has a key for each, such as
-  `max_connections`, and each key a variable, such as
-  `RIPHT_SERVE_MAX_CONNECTIONS`.
+- `ripht serve` takes `--request-timeout`, `--connection-idle-timeout`,
+  `--max-connections`, `--request-body-limit`, `--request-body-budget`,
+  `--request-body-timeout`, `--response-buffer-limit` and
+  `--response-buffer-budget`. The two limits take at most `128M`. `[serve]` in
+  `ripht.toml` has a key for each, such as `max_connections`, and each key a
+  variable, such as `RIPHT_SERVE_MAX_CONNECTIONS`.
 - Behind a reverse proxy, `ripht serve --trusted-proxy <NETWORK>
   --trusted-proxy-header <NAME>` shows PHP the client that the proxy names.
   `[serve.trusted_proxies]` in `ripht.toml` sets the same.

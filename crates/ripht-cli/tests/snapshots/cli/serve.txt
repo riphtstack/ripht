@@ -11,6 +11,7 @@ Options:
       --front-controller <FILE>      Front-controller script relative to the application root (for example, public/index.php)
       --address <ADDRESS>            IP address or localhost, with a port
       --workers <WORKERS>            Number of PHP worker processes
+      --request-timeout <DURATION>   End a PHP request that takes longer than this duration (default: 30s)
       --write-timeout <DURATION>     Close a client connection that reads no response bytes for this duration (default: 60s)
       --max-connections <COUNT>      Client connections open at once (default: 1024)
       --request-body-limit <SIZE>    Largest request body, at most 128M (default: 128M)

@@ -68,7 +68,13 @@ fn each_layer_wins<T: Debug + PartialEq>(
 #[test]
 fn each_duration_follows_the_layers() {
     type Limit = fn(&mut ServeLimits) -> &mut Option<Duration>;
-    let durations: [(_, _, _, Limit); 3] = [
+    let durations: [(_, _, _, Limit); 4] = [
+        (
+            ConfigKey::RequestTimeout,
+            "request_timeout",
+            "RIPHT_SERVE_REQUEST_TIMEOUT",
+            |limits| &mut limits.request_timeout,
+        ),
         (
             ConfigKey::ConnectionIdleTimeout,
             "connection_idle_timeout",
@@ -199,6 +205,7 @@ fn a_limit_nobody_sets_is_left_to_the_server() {
 fn an_unusable_value_is_refused_by_name() {
     let root = tempfile::tempdir().expect("root");
     let durations = [
+        "request_timeout",
         "connection_idle_timeout",
         "write_timeout",
         "request_body_timeout",
@@ -281,6 +288,7 @@ fn a_value_that_is_too_large_names_the_maximum() {
     for (name, value, maximum) in [
         ("workers", "4294967296", "4294967295"),
         ("max_connections", &one_more, &most),
+        ("request_timeout", "1000001h", "1000000h"),
         ("connection_idle_timeout", "1000001h", "1000000h"),
         ("write_timeout", "18446744073709551616ms", "1000000h"),
         ("request_body_timeout", "18446744073709551615s", "1000000h"),

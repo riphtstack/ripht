@@ -162,6 +162,9 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   `request_body_timeout`, `response_buffer_limit`, `response_buffer_budget` and
   `trusted_proxies`. `[serve]` and `[serve.trusted_proxies]` in `ripht.toml` set
   the same after `App::load_config`, and a method overrides them.
+- `[serve] request_timeout` in `ripht.toml` sets how long a PHP request may take.
+  `AppServer::request_timeout`, `AppPool::request_timeout` and
+  `PhpBuildServer::pool` override it.
 - `PhpBuildServer::http_settings` applies the limits and trusted proxies of a
   `Config`. A setting the `Config` lacks keeps its value.
 - A served app's PHP errors and `error_log()` lines arrive as `tracing` events
