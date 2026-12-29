@@ -261,23 +261,6 @@ fn invalid_child_entry_is_refused_before_php_starts() {
     assert!(stderr.contains("Class::method"), "stderr: {stderr}");
 }
 
-#[test]
-fn child_entry_without_autoload_is_refused_with_composer_install() {
-    let application = application("<?php echo 'should not run';", false);
-    let output = output_within(
-        &mut ripht_run(
-            &["--child-entry", "TestChild\\Entry::main"],
-            application.path(),
-        ),
-        CASE_DEADLINE,
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert!(!output.status.success(), "stdout: {:?}", output.stdout);
-    assert!(output.stdout.is_empty(), "PHP ran without autoload");
-    assert!(stderr.contains("composer install"), "stderr: {stderr}");
-}
-
 fn open_file_flags(fd: &impl AsRawFd) -> io::Result<i32> {
     // SAFETY: F_GETFL only reads the open-file flags of a descriptor `fd` keeps open
     // for the duration of the call; it touches no memory.

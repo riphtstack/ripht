@@ -188,6 +188,7 @@ fn a_missing_composer_json_is_named_before_the_autoload_file() {
     let refusal = || {
         let output = run(&arguments, root.path(), "store");
         assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
         String::from_utf8(output.stderr).expect("UTF-8")
     };
 
