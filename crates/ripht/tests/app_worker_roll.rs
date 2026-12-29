@@ -3,12 +3,14 @@
 //! the new generation reads PHP's startup files and cache afresh.
 //!
 //! The binary is its own linked worker. In the directory `ROOT_ENV` names, the
-//! file `refuse` keeps it from starting, and `write` has it write a watched file
-//! each time it starts.
+//! file `refuse` keeps it from starting, `write` has it write a watched file each
+//! time it starts, and `slow` has it add what it read of another one to `loaded`
+//! and then take a while.
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,6 +63,15 @@ fn main() -> Outcome {
             fs::write(&unfinished, "<?php // cache")?;
             fs::rename(&unfinished, root.join("watched/cache.php"))?;
         }
+        if root.join("slow").exists() {
+            let routes = fs::read_to_string(root.join("watched/routes.php"))?;
+            let mut loaded = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(root.join("loaded"))?;
+            writeln!(loaded, "{routes}")?;
+            std::thread::sleep(Duration::from_millis(400));
+        }
     }
     if ripht::worker::dispatch()? {
         return Ok(());
@@ -98,7 +109,8 @@ async fn verify(root: &Path) -> Outcome {
         a_roll_serves_the_release_its_link_names(model).await?;
     }
     a_change_under_a_watched_path_rolls_every_worker(root).await?;
-    a_file_that_every_start_writes_rolls_once_more(root).await?;
+    a_file_that_every_start_writes_rolls_twice_more(root).await?;
+    a_file_saved_during_each_start_is_loaded_at_last(root).await?;
     a_pool_behind_a_caller_owned_server_rolls(root).await?;
     php_startup_files_are_read_again_and_app_ini_is_kept(root).await?;
     eprintln!("app_worker_roll: passed");
@@ -559,7 +571,7 @@ async fn a_change_under_a_watched_path_rolls_every_worker(root: &Path) -> Outcom
     Ok(())
 }
 
-async fn a_file_that_every_start_writes_rolls_once_more(root: &Path) -> Outcome {
+async fn a_file_that_every_start_writes_rolls_twice_more(root: &Path) -> Outcome {
     fs::write(root.join("write"), "")?;
     let server = App::discover(root)?
         .serve("127.0.0.1:0")
@@ -572,16 +584,41 @@ async fn a_file_that_every_start_writes_rolls_once_more(root: &Path) -> Outcome 
         root.join("watched").join("cache.php").display()
     );
 
-    // The start and the roll after it each wrote the file.
+    // The start and the two rolls after it each wrote the file.
     wait_for_warnings(root, &ignored, 1).await?;
-    assert_eq!(workers(&control)?[0].generation.get(), 2);
+    assert_eq!(workers(&control)?[0].generation.get(), 3);
 
     fs::write(root.join("watched/routes.php"), "<?php // edited")?;
     wait_for_warnings(root, &ignored, 2).await?;
-    assert_eq!(workers(&control)?[0].generation.get(), 3);
+    assert_eq!(workers(&control)?[0].generation.get(), 4);
 
     server.shutdown(ShutdownRequest::forced(None)).await?;
     fs::remove_file(root.join("write"))?;
+    Ok(())
+}
+
+async fn a_file_saved_during_each_start_is_loaded_at_last(root: &Path) -> Outcome {
+    fs::write(root.join("slow"), "")?;
+    let server = App::discover(root)?
+        .serve("127.0.0.1:0")
+        .reload_on_change(["watched"])
+        .start()
+        .await?;
+
+    // The first save comes after the start, and the others right after a reload
+    // has read the file.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for save in ["<?php // one", "<?php // two", "<?php // three"] {
+        fs::write(root.join("watched/routes.php"), save)?;
+        let until = Instant::now() + LIMIT;
+        while !fs::read_to_string(root.join("loaded"))?.contains(save) {
+            assert!(Instant::now() < until, "no start read {save:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    server.shutdown(ShutdownRequest::forced(None)).await?;
+    fs::remove_file(root.join("slow"))?;
     Ok(())
 }
 

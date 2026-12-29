@@ -538,8 +538,9 @@ impl AppServer {
     /// watching continues until shutdown.
     ///
     /// Watch source directories only. A file PHP writes there each time it
-    /// starts, such as a cache, causes one more reload, and then a warning that
-    /// names it instead of another reload.
+    /// starts, such as a cache, causes two more reloads, and then a warning that
+    /// names it instead of another reload. The second waits until the file has
+    /// not changed for a second, or for as long as PHP takes to start.
     #[cfg(feature = "watch")]
     pub fn reload_on_change<P: Into<PathBuf>>(
         mut self,
@@ -1701,12 +1702,12 @@ mod reload {
     impl Running {
         async fn roll_on_change(mut self, control: HostControl) {
             let mut changes = Changes::new();
-            let mut starts = Starts::ended_now();
+            let mut starts = Starts::new();
             let stopped = control.wait_stopped();
             tokio::pin!(stopped);
 
             loop {
-                let due = changes.batcher.next_deadline();
+                let due = changes.batcher.next_deadline().or(starts.quiet_at);
                 tokio::select! {
                     _ = &mut stopped => break,
                     event = self.events.recv() => match event {
@@ -1720,9 +1721,11 @@ mod reload {
                         None => break,
                     },
                     () = sleep_until(due), if due.is_some() => {
-                        if !starts.need_reload(changes.began, changes.finish()) {
+                        let changed = !changes.batcher.is_empty();
+                        if changed && !starts.need_reload(changes.began, changes.finish()) {
                             continue;
                         }
+                        let began = Instant::now();
                         if let Err(error) = control.roll_workers(self.request).await {
                             tracing::warn!(
                                 target: "ripht::server",
@@ -1731,7 +1734,7 @@ mod reload {
                                 "PHP workers were not replaced: {error}"
                             );
                         }
-                        starts.end();
+                        starts.end(began);
                     }
                 }
             }
@@ -1788,47 +1791,79 @@ mod reload {
         }
     }
 
-    /// The files that changed while the workers started, the last time and the
-    /// time before. Reloading for what every start writes would never end.
+    /// What changed while the workers started: a file someone saved, which they
+    /// may have read too early, or one that every start writes. Reloading for the
+    /// second kind would never end.
     struct Starts {
         ended: Instant,
+        took: Duration,
+        /// The files that changed during the last start.
         changed: BTreeSet<PathBuf>,
+        /// The files that changed during the start before it.
         changed_before: BTreeSet<PathBuf>,
+        /// The files that changed during two starts in a row. The start after
+        /// `quiet_at` tells the kinds apart: it changes what every start writes.
+        recurring: BTreeSet<PathBuf>,
+        quiet_at: Option<Instant>,
     }
 
     impl Starts {
-        fn ended_now() -> Self {
+        fn new() -> Self {
             Self {
                 ended: Instant::now(),
+                took: Duration::ZERO,
                 changed: BTreeSet::new(),
                 changed_before: BTreeSet::new(),
+                recurring: BTreeSet::new(),
+                quiet_at: None,
             }
         }
 
-        fn end(&mut self) {
+        fn end(&mut self, began: Instant) {
             self.ended = Instant::now();
+            self.took = self.ended - began;
+            self.recurring.retain(|file| self.changed.contains(file));
+            if self
+                .quiet_at
+                .take()
+                .is_some_and(|quiet_at| began < quiet_at)
+            {
+                self.recurring.clear();
+            }
             self.changed_before = std::mem::take(&mut self.changed);
         }
 
-        /// Whether the workers need another start for `files`, whose first
+        /// Whether the workers need another start now for `files`, whose first
         /// change was seen at `began`.
         fn need_reload(&mut self, began: Instant, files: BTreeSet<PathBuf>) -> bool {
             // The watcher reports a change a moment after it happened.
-            if began > self.ended + QUIET_WINDOW {
-                return true;
+            let during_start = began <= self.ended + QUIET_WINDOW;
+            let repeated = during_start && files.is_subset(&self.changed_before);
+            let recurring = files.is_subset(&self.recurring);
+            let waiting = self.quiet_at.is_some();
+            if during_start {
+                self.changed.extend(files.iter().cloned());
             }
-            let repeated = files.is_subset(&self.changed_before);
-            if repeated && !files.is_empty() {
-                let files = named(&files);
-                tracing::warn!(
-                    target: "ripht::server",
-                    event = "reload.file_ignored",
-                    files,
-                    "{files} changed again during reload; skipping further reloads for these paths. Watch source directories only."
-                );
+
+            if during_start && recurring && !waiting {
+                if !files.is_empty() {
+                    let files = named(&files);
+                    tracing::warn!(
+                        target: "ripht::server",
+                        event = "reload.file_ignored",
+                        files,
+                        "{files} changed again during reload; skipping further reloads for these paths. Watch source directories only."
+                    );
+                }
+                return false;
             }
-            self.changed.extend(files);
-            !repeated
+            if repeated || (recurring && waiting) {
+                self.recurring.extend(files);
+                // Saves that hit two starts in a row are less than a start apart.
+                self.quiet_at = Some(Instant::now() + self.took.max(LONGEST_BATCH));
+                return false;
+            }
+            true
         }
     }
 
@@ -1945,22 +1980,46 @@ mod reload {
         }
 
         #[test]
-        fn only_files_that_two_starts_in_a_row_changed_need_no_reload() {
-            let mut starts = Starts::ended_now();
+        fn a_file_that_a_start_after_a_quiet_time_changes_needs_no_reload() {
+            let mut starts = Starts::new();
             let during = starts.ended;
 
             assert!(starts.need_reload(during, files(&["cache.php"])));
-            starts.end();
+            starts.end(during);
             assert!(!starts.need_reload(during, files(&["cache.php"])));
-            assert!(starts.need_reload(during, files(&["cache.php", "web.php"])));
-            starts.end();
+            starts.end(starts.quiet_at.expect("a quiet time"));
             assert!(!starts.need_reload(during, files(&["cache.php"])));
+            assert_eq!(starts.quiet_at, None);
 
-            let later = starts.ended + QUIET_WINDOW * 2;
-            assert!(starts.need_reload(later, files(&["cache.php"])));
-            starts.end();
-            starts.end();
+            assert!(starts.need_reload(during, files(&["cache.php", "web.php"])));
+            starts.end(during);
+            assert!(!starts.need_reload(during, files(&["cache.php"])));
+            assert_eq!(starts.quiet_at, None);
+
+            starts.end(during);
+            starts.end(during);
             assert!(starts.need_reload(during, files(&["cache.php"])));
+        }
+
+        #[test]
+        fn a_file_saved_until_the_next_reload_is_not_ignored() {
+            let mut starts = Starts::new();
+            let during = starts.ended;
+            let later = during + QUIET_WINDOW * 2;
+            starts.need_reload(during, files(&["web.php"]));
+            starts.end(during);
+            starts.took = Duration::from_secs(5);
+            starts.need_reload(during, files(&["web.php"]));
+            let quiet_at = starts.quiet_at;
+
+            assert!(quiet_at > Some(during + starts.took));
+            assert!(!starts.need_reload(later, files(&["web.php"])));
+            assert!(starts.quiet_at > quiet_at);
+
+            assert!(starts.need_reload(later, files(&["routes.php"])));
+            starts.end(during);
+            assert!(!starts.need_reload(during, files(&["web.php"])));
+            assert!(starts.quiet_at.is_some());
         }
     }
 }
