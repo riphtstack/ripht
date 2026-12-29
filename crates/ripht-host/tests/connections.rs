@@ -14,15 +14,17 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use hyper_util::rt::TokioIo;
 use ripht_host::{
-    Acceptor, DynamicRequest, HeldStreams, HostRouterConfig, PhpResponseEvent, PoolConfig,
-    ProcessModel, ResolverConfig, RunningServer, RuntimeAdapter, RuntimeError, ServeError,
-    ServeResolver, ServerBuilder, ShutdownRequest, StreamMessage, WorkerCommand, WorkerCount,
+    Acceptor, DynamicRequest, FactSubscriber, HeldStreams, HostFact, HostRouterConfig,
+    PhpResponseEvent, PoolConfig, ProcessModel, ResolverConfig, RunningServer, RuntimeAdapter,
+    RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownRequest, StreamMessage,
+    WorkerCommand, WorkerCount,
 };
 use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
+use tower::ServiceExt;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt};
 
@@ -588,6 +590,31 @@ async fn a_new_connection_waits_while_none_is_idle() {
     stop(server).await;
 }
 
+/// The server often sees the next connection before it has read the request.
+#[tokio::test]
+async fn a_new_connection_is_not_closed_before_its_request_is_read() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .max_connections(places(1))
+        .start()
+        .await
+        .expect("server");
+
+    for _ in 0..20 {
+        let mut first = connect(&server).await;
+        let mut second = connect(&server).await;
+        let (first, second) = tokio::join!(
+            exchange(&mut first, "/asset.txt"),
+            exchange(&mut second, "/asset.txt")
+        );
+
+        assert!(first.ends_with("static"), "{first}");
+        assert!(second.ends_with("static"), "{second}");
+    }
+
+    stop(server).await;
+}
+
 #[tokio::test]
 async fn an_upgraded_connection_keeps_its_place() {
     let temp = TempDir::new().expect("tempdir");
@@ -830,6 +857,174 @@ fn processor_time() -> Duration {
             Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
         })
         .sum()
+}
+
+/// Begins a stop that gives what is under way 20 seconds.
+fn drain() -> ShutdownRequest {
+    ShutdownRequest::graceful()
+        .drain(Duration::from_secs(20))
+        .deadline(Duration::from_secs(20))
+        .build()
+        .expect("shutdown request")
+}
+
+/// Uploads the first half of a body to PHP and leaves the rest to send.
+async fn begin_upload(client: &mut TcpStream) {
+    client
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nfirst")
+        .await
+        .expect("half an upload");
+}
+
+/// The path, status and outcome of each PHP and static request of a stopped
+/// server, and whether its client left.
+fn records(mut facts: FactSubscriber) -> Vec<String> {
+    let mut records = Vec::new();
+
+    while let Ok(fact) = facts.try_receive() {
+        if let HostFact::RequestCompleted(request) = fact {
+            let left = if request.client_closed {
+                ", client left"
+            } else {
+                ""
+            };
+
+            records.push(format!(
+                "{} {} {}{left}",
+                request.path, request.status_code, request.outcome
+            ));
+        }
+    }
+
+    records.sort();
+    records
+}
+
+#[tokio::test]
+async fn a_graceful_stop_answers_every_request_that_began() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let facts = server.control().subscribe_facts();
+    let mut idle = connect(&server).await;
+    let mut upload = connect(&server).await;
+    let mut download = connect(&server).await;
+    let mut slow = connect(&server).await;
+
+    exchange(&mut idle, "/asset.txt").await;
+    begin_upload(&mut upload).await;
+    download
+        .write_all(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    read_until(&mut download, "\r\n\r\n").await;
+    slow.write_all(SLOW).await.expect("request");
+    tokio::time::sleep(IDLE / 4).await;
+
+    let address = server.local_address();
+    let stopping = tokio::spawn(server.shutdown(drain()));
+    let (closed, _) = until_closed(&mut idle).await;
+
+    assert!(closed < LATE, "an idle connection stayed for {closed:?}");
+    assert!(TcpStream::connect(address).await.is_err());
+
+    let answered = answer(&mut slow).await;
+
+    assert!(answered.contains("connection: close"), "{answered}");
+    assert!(answered.ends_with("slow"), "{answered}");
+    upload.write_all(b" half").await.expect("the other half");
+    assert!(answer(&mut upload).await.ends_with("generation-1:/upload"));
+    assert!(!stopping.is_finished(), "stopped before the download ended");
+
+    let (_, rest) = until_closed(&mut download).await;
+
+    assert!(rest.len() as u64 > LARGE - 8192, "got {} bytes", rest.len());
+    stopping.await.expect("task").expect("shutdown");
+    assert_eq!(
+        records(facts),
+        [
+            "/asset.txt 200 completed",
+            "/large.bin 200 completed",
+            "/upload 200 completed",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_graceful_stop_reads_the_request_of_a_new_connection() {
+    let temp = TempDir::new().expect("tempdir");
+
+    for _ in 0..5 {
+        let (probe, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+        let server = server(&temp)
+            .acceptor(NoDelayProbe(probe))
+            .start()
+            .await
+            .expect("server");
+        let mut client = connect(&server).await;
+
+        accepted.recv().await.expect("accepted");
+        client
+            .write_all(b"GET /asset.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("request");
+
+        let (stopped, answered) = tokio::join!(server.shutdown(drain()), answer(&mut client));
+
+        stopped.expect("shutdown");
+        assert!(answered.ends_with("static"), "{answered}");
+    }
+}
+
+/// A pool leaves its connections to another server, and drains the same way.
+#[tokio::test]
+async fn a_stopping_pool_takes_uploads_that_began_and_refuses_new_ones() {
+    let temp = TempDir::new().expect("tempdir");
+    let pool = server(&temp).start_pool().await.expect("pool");
+    let request = |path: &str, body: Body| {
+        let request = Request::post(path).body(body).expect("request");
+        let answer = pool.service().oneshot(request);
+
+        async move {
+            let answer = answer.await.expect("an answer");
+            let status = answer.status();
+            let body = axum::body::to_bytes(answer.into_body(), 1024)
+                .await
+                .expect("body");
+
+            (status, String::from_utf8(body.to_vec()).expect("text"))
+        }
+    };
+    let (mut rest, body) = tokio::io::duplex(64);
+    let began = tokio::spawn(request(
+        "/upload",
+        Body::from_stream(tokio_util::io::ReaderStream::new(body)),
+    ));
+
+    rest.write_all(b"first").await.expect("half an upload");
+    tokio::time::sleep(IDLE / 4).await;
+    pool.control()
+        .request_shutdown(drain())
+        .await
+        .expect("shutdown request");
+
+    // This one's body never ends.
+    let refused = tokio::time::timeout(
+        LATE,
+        request(
+            "/late",
+            Body::from_stream(tokio_stream::pending::<Result<Bytes, RuntimeError>>()),
+        ),
+    )
+    .await
+    .expect("refused before its body");
+
+    assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+    drop(rest);
+    assert_eq!(
+        began.await.expect("task"),
+        (StatusCode::OK, "generation-1:/upload".to_string())
+    );
+    pool.wait().await.expect("stopped");
 }
 
 /// A transport handshake that waits for the client's first byte, and counts

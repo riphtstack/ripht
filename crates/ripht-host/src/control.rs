@@ -78,6 +78,11 @@ impl ShutdownPhase {
         matches!(self, Self::Running)
     }
 
+    /// Whether requests that arrived before a stop still reach a worker.
+    pub(crate) const fn awaits_requests(self) -> bool {
+        matches!(self, Self::Running | Self::Draining)
+    }
+
     /// Reports whether the host has reached its final stopped phase.
     #[must_use]
     pub const fn is_terminal(self) -> bool {

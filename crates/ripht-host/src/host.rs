@@ -621,6 +621,7 @@ pub struct HostControl {
     facts: FactPublisher,
     listener_stop: Arc<Mutex<Option<ListenerStop>>>,
     streams: StreamHub,
+    drain: Arc<Drain>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -698,6 +699,7 @@ impl MaintenanceWake {
 }
 
 pub(crate) struct AdmissionReservation {
+    arrival: Arrival,
     permit: AdmissionPermit,
     deadline: tokio::time::Instant,
 }
@@ -873,6 +875,7 @@ where
         let (maintenance, maintenance_rx) = MaintenanceWake::channel();
         let background_failures = BackgroundFailures::new(maintenance.clone());
         let streams = StreamHub::new(maintenance.clone());
+        let drain = Drain::new(maintenance.clone());
         let (control, control_rx) = mpsc::channel(8);
         let (ready_tx, ready_rx) = oneshot::channel();
         let (resolver_tx, resolver) = watch::channel(Arc::new(resolver));
@@ -894,6 +897,7 @@ where
                 background_failures: background_failures.clone(),
                 snapshot_origin,
                 streams: streams.clone(),
+                drain: Arc::clone(&drain),
             },
             startup_cancel,
         ));
@@ -906,6 +910,7 @@ where
             facts: facts.clone(),
             listener_stop: Arc::new(Mutex::new(None)),
             streams,
+            drain,
         };
         server_control.streams.serve_publish_call(&mut host_calls);
         let host_port = server_control.host_request_port(shutdown_grace, host_calls);
@@ -977,7 +982,7 @@ where
         Adapter: RuntimeAdapter<Request, Payload = P> + Send,
     {
         let request_id = self.next_request_id()?;
-        let reservation = self.try_reserve()?;
+        let reservation = self.try_reserve(self.arrive()?)?;
 
         self.dispatch_reserved(request_id, reservation, request, adapter)
             .await
@@ -1013,12 +1018,28 @@ where
         next_request_id(&self.request_ids)
     }
 
-    pub(crate) fn try_reserve(&self) -> Result<AdmissionReservation, RuntimeError> {
+    /// Lets a request in at its head, unless the host stops.
+    pub(crate) fn arrive(&self) -> Result<Arrival, RuntimeError> {
+        self.server_control.drain.arrive()
+    }
+
+    /// Completes once a stop no longer waits for requests that have arrived.
+    pub(crate) async fn arrivals_canceled(&self) {
+        let mut status = self.server_control.status.clone();
+        let _ = status
+            .wait_for(|status| !matches!(status, HostSnapshotPublication::Snapshot(snapshot) if snapshot.phase().awaits_requests()))
+            .await;
+    }
+
+    pub(crate) fn try_reserve(
+        &self,
+        arrival: Arrival,
+    ) -> Result<AdmissionReservation, RuntimeError> {
         let snapshot = self
             .server_control
             .snapshot()
             .map_err(|_| RuntimeError::SupervisorClosed)?;
-        if !snapshot.admits_work() {
+        if !snapshot.phase().awaits_requests() {
             return Err(RuntimeError::Admission(crate::AdmissionError::Draining));
         }
         if snapshot.workers().iter().all(|worker| {
@@ -1029,7 +1050,7 @@ where
         }) {
             return Err(RuntimeError::WorkerUnavailable);
         }
-        reserve_admission(&self.capacity, self.request_timeout)
+        reserve_admission(arrival, &self.capacity, self.request_timeout)
     }
 
     pub(crate) async fn dispatch_reserved<Request, Adapter>(
@@ -1094,6 +1115,7 @@ where
         let (admitted_tx, admitted_rx) = oneshot::channel();
         let command = AdmissionCommand {
             request_id,
+            _arrival: reservation.arrival,
             work: Work {
                 payload,
                 frames: frames_tx,
@@ -1214,6 +1236,10 @@ impl HostControl {
 
     pub(crate) fn streams(&self) -> StreamHub {
         self.streams.clone()
+    }
+
+    pub(crate) fn drain(&self) -> &Drain {
+        &self.drain
     }
 
     /// Builds the port that answers this host's worker-initiated requests.
@@ -1452,6 +1478,7 @@ fn validate_payload_size<T: Serialize + ?Sized>(
 }
 
 fn reserve_admission(
+    arrival: Arrival,
     capacity: &Arc<AdmissionCapacity>,
     timeout: Duration,
 ) -> Result<AdmissionReservation, RuntimeError> {
@@ -1460,7 +1487,11 @@ fn reserve_admission(
         .checked_add(timeout)
         .ok_or(RuntimeError::DeadlineOverflow(crate::TimeoutPhase::Request))?;
 
-    Ok(AdmissionReservation { permit, deadline })
+    Ok(AdmissionReservation {
+        arrival,
+        permit,
+        deadline,
+    })
 }
 
 /// Holds why the host cancels a request, once it does.
@@ -1638,6 +1669,7 @@ pub(crate) enum DispatchOrigin {
 
 struct AdmissionCommand<P> {
     request_id: RequestId,
+    _arrival: Arrival,
     work: Work<P>,
     admitted: oneshot::Sender<Result<u64, RuntimeError>>,
 }
@@ -1657,10 +1689,12 @@ impl ShutdownCompletion {
     }
 }
 
+mod drain;
 mod request_port;
 mod slot;
 mod supervisor;
 
+pub(crate) use drain::{Arrival, Drain};
 pub(crate) use request_port::HostRequestPort;
 use supervisor::{ControlCommand, ShutdownScope, Supervisor, run_supervisor};
 

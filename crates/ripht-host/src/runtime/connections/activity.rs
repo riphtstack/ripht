@@ -24,6 +24,10 @@ const LAST_BYTES: Duration = Duration::from_secs(5);
 /// requests.
 const GOODBYE: Duration = Duration::from_secs(1);
 
+/// How long a connection stays open after it was accepted or last used. Its next
+/// request may have arrived without having been read.
+const RECENT: Duration = Duration::from_millis(100);
+
 /// Shared by a connection's task, its transport and its requests.
 pub(super) struct Activity {
     state: Mutex<State>,
@@ -106,20 +110,28 @@ impl Activity {
         }
 
         let closing_at = *state.closing_at.get_or_insert(now);
-        let ends_at = (state.active_at + LAST_BYTES).max(closing_at + GOODBYE);
-
-        if state.used && now < ends_at {
-            Next::Finish(ends_at)
+        let ends_at = if state.used {
+            (state.active_at + LAST_BYTES).max(closing_at + GOODBYE)
         } else {
-            Next::End
+            state.active_at + RECENT
+        };
+
+        match state.used {
+            _ if now >= ends_at => Next::End,
+            true => Next::Finish(ends_at),
+            false => Next::Wait(ends_at),
         }
     }
 
-    /// Since when nothing goes on, unless the connection ends already.
+    /// Since when the connection does nothing, if it can make room for another.
     pub(super) fn idle_since(&self) -> Option<Instant> {
         let state = self.lock();
+        let idle = state.open == 0
+            && !state.writing
+            && state.closing_at.is_none()
+            && state.active_at.elapsed() >= RECENT;
 
-        (state.open == 0 && !state.writing && state.closing_at.is_none()).then_some(state.active_at)
+        idle.then_some(state.active_at)
     }
 
     pub(super) fn wrote(&self, bytes: usize) {

@@ -413,6 +413,7 @@ where
 
         // Workers keep the limit they start with, so it is raised before them.
         let connections = connections.fit_open_files();
+        let grace = self.pool.shutdown_grace();
         let (listener, local_address) = listener_source.open().await?;
         let acceptor = self.acceptor.take();
         let StartedRouter {
@@ -438,7 +439,6 @@ where
             &control,
             "running server dropped after lifecycle task failure",
         );
-        let task_listener_authority = listener_authority.clone();
         let task = tokio::spawn(async move {
             let mut listener_task = listener_task;
             let result = tokio::select! {
@@ -447,12 +447,9 @@ where
                     match reason {
                         Ok(ListenerStopReason::Control) => {
                             let stopped = task_control.wait_stopped().await;
-                            finish_stopped_host(
-                                stopped,
-                                listener_task,
-                                &task_listener_authority,
-                            )
-                            .await
+                            let deadline = task_control.drain().deadline(grace);
+
+                            finish_stopped_host(stopped, listener_task, deadline).await
                         }
                         Ok(ListenerStopReason::Drop) | Err(_) => {
                             let stopped = task_control
@@ -460,18 +457,17 @@ where
                                     "running server dropped".to_string(),
                                 )))
                                 .await;
-                            finish_stopped_host(
-                                stopped,
-                                listener_task,
-                                &task_listener_authority,
-                            )
-                            .await
+                            let deadline = task_control.drain().deadline(grace);
+
+                            finish_stopped_host(stopped, listener_task, deadline).await
                         }
                     }
                 }
                 stopped = task_control.wait_stopped() => {
                     task_control.stop_listener(ListenerStopReason::Control);
-                    finish_stopped_host(stopped, listener_task, &task_listener_authority).await
+                    let deadline = task_control.drain().deadline(grace);
+
+                    finish_stopped_host(stopped, listener_task, deadline).await
                 }
                 listener = &mut listener_task => {
                     finish_listener(listener, &task_control).await
@@ -736,13 +732,22 @@ async fn finish_listener(
     }
 }
 
+/// Lets the listener send the answers still under way until `deadline`
+/// completes.
 async fn finish_stopped_host(
     stopped: Result<ShutdownOutcome, RuntimeError>,
-    listener: JoinHandle<Result<(), RuntimeError>>,
-    listener_authority: &ListenerAuthority,
+    mut listener: JoinHandle<Result<(), RuntimeError>>,
+    deadline: impl Future<Output = ()>,
 ) -> Result<ShutdownOutcome, ServeError> {
-    listener_authority.abort();
-    let listener = match listener.await {
+    let finished = tokio::select! {
+        biased;
+        finished = &mut listener => finished,
+        () = deadline => {
+            listener.abort();
+            listener.await
+        }
+    };
+    let listener = match finished {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(ServeError::Listener(error)),
         Err(error) if error.is_cancelled() => None,
@@ -857,7 +862,10 @@ impl Error for ServeError {
 mod tests {
     use std::future::pending;
 
+    use tokio::time::Instant;
+
     use super::*;
+    use crate::host::{Drain, MaintenanceWake};
 
     #[tokio::test]
     async fn listener_authority_aborts_and_observes_completion() {
@@ -871,15 +879,11 @@ mod tests {
 
     #[tokio::test]
     async fn completed_listener_failure_is_paired_with_cleanup_failure() {
-        let (listener, authority) = spawn_listener(async { Err(RuntimeError::RequestTimeout) });
-        while !authority.abort.is_finished() {
-            tokio::task::yield_now().await;
-        }
+        let (listener, _) = spawn_listener(async { Err(RuntimeError::RequestTimeout) });
 
-        let failure =
-            finish_stopped_host(Err(RuntimeError::SupervisorClosed), listener, &authority)
-                .await
-                .expect_err("listener and cleanup failures must be reported");
+        let failure = finish_stopped_host(Err(RuntimeError::SupervisorClosed), listener, pending())
+            .await
+            .expect_err("listener and cleanup failures must be reported");
 
         assert!(matches!(
             failure,
@@ -888,5 +892,60 @@ mod tests {
                 cleanup: RuntimeError::SupervisorClosed,
             } if matches!(*operation, ServeError::Listener(RuntimeError::RequestTimeout))
         ));
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// How long a stop waits for a listener that needs `answers` for its last
+    /// answers, and whether the listener ended by itself.
+    async fn stop_listener(drain: &Drain, answers: Duration) -> (Duration, bool) {
+        let (ended, ends_itself) = oneshot::channel();
+        let (listener, _) = spawn_listener(async move {
+            tokio::time::sleep(answers).await;
+            let _ = ended.send(());
+
+            Ok(())
+        });
+        let started = Instant::now();
+        let stopped = Err(RuntimeError::SupervisorClosed);
+
+        finish_stopped_host(stopped, listener, drain.deadline(SECOND * 30))
+            .await
+            .expect_err("the host's own failure");
+
+        (started.elapsed(), ends_itself.await.is_ok())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_the_last_answers_until_its_deadline() {
+        let drain = Drain::new(MaintenanceWake::channel().0);
+
+        assert_eq!(
+            stop_listener(&drain, SECOND * 60).await,
+            (SECOND * 30, false),
+            "no deadline"
+        );
+
+        drain.end_by(Some(Instant::now() + SECOND * 10));
+
+        assert_eq!(stop_listener(&drain, SECOND * 2).await, (SECOND * 2, true));
+        assert_eq!(
+            stop_listener(&drain, SECOND * 60).await,
+            (SECOND * 8, false)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_stop_moves_the_deadline() {
+        let drain = Drain::new(MaintenanceWake::channel().0);
+
+        drain.end_by(Some(Instant::now() + SECOND * 10));
+
+        let (waited, ()) = tokio::join!(stop_listener(&drain, SECOND * 60), async {
+            tokio::time::sleep(SECOND).await;
+            drain.end_by(Some(Instant::now()));
+        });
+
+        assert_eq!(waited, (SECOND, false));
     }
 }

@@ -280,7 +280,26 @@ where
         }
         ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
             observer.set_route(route_kind);
-            let read = read_request_body(body, &parts.headers, &state.request_body_limits).await;
+            let arrival = match state.runtime.arrive() {
+                Ok(arrival) => arrival,
+                Err(error) => {
+                    discard_unread_body(body, &parts.headers).await;
+                    observer.mark_runtime_error(&error);
+                    observer.mark_not_running();
+                    return finalize_response(is_head, runtime_error_response(error), observer);
+                }
+            };
+            let read = tokio::select! {
+                biased;
+                read = read_request_body(body, &parts.headers, &state.request_body_limits) => read,
+                () = state.runtime.arrivals_canceled() => {
+                    let error = RuntimeError::RequestCanceled;
+
+                    observer.mark_runtime_error(&error);
+                    observer.mark_not_running();
+                    return finalize_response(is_head, runtime_error_response(error), observer);
+                }
+            };
             let RequestBody { bytes, lease } = match read {
                 Ok(body) => body,
                 Err(error) => {
@@ -289,7 +308,7 @@ where
                     return finalize_response(is_head, error.response(), observer);
                 }
             };
-            let reservation = match state.runtime.try_reserve() {
+            let reservation = match state.runtime.try_reserve(arrival) {
                 Ok(reservation) => reservation,
                 Err(error) => {
                     observer.mark_runtime_error(&error);

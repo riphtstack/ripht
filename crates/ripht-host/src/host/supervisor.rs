@@ -33,8 +33,9 @@ use super::slot::{
     TRACE_CONFIGURATION_TIMEOUT, finish_slot, run_slot,
 };
 use super::{
-    AdmissionCapacity, AdmissionCommand, BackgroundFailures, Cancellation, ShutdownCompletion,
-    ShutdownOutcome, TraceConfiguration, TracePatterns, Work, cancel_request, startup_canceled,
+    AdmissionCapacity, AdmissionCommand, BackgroundFailures, Cancellation, Drain,
+    ShutdownCompletion, ShutdownOutcome, TraceConfiguration, TracePatterns, Work, cancel_request,
+    startup_canceled,
 };
 use crate::access::AccessObserver;
 use crate::pool::{
@@ -501,6 +502,7 @@ pub(super) struct Supervisor<I, P> {
     pub(super) background_failures: BackgroundFailures,
     pub(super) snapshot_origin: HostSnapshotOrigin,
     pub(super) streams: StreamHub,
+    pub(super) drain: Arc<Drain>,
 }
 
 struct BootstrapFailure {
@@ -526,6 +528,7 @@ struct SupervisorRuntime<I, P> {
     background_failures: BackgroundFailures,
     snapshot_origin: HostSnapshotOrigin,
     streams: StreamHub,
+    drain: Arc<Drain>,
     capacity: Arc<AdmissionCapacity>,
     slots: BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     trace_configurators: BTreeMap<IdentityKey, WorkerTraceConfigurator>,
@@ -741,6 +744,7 @@ where
             background_failures: self.background_failures,
             snapshot_origin: self.snapshot_origin,
             streams: self.streams,
+            drain: self.drain,
             capacity: self.capacity,
             slots,
             trace_configurators,
@@ -928,7 +932,12 @@ where
                         self.transition_shutdown(request)
                     }
                 };
-                if snapshot.is_ok() {
+                if let Ok(snapshot) = &snapshot {
+                    self.drain.end_by(
+                        self.shutdown_started
+                            .zip(snapshot.hard_deadline)
+                            .and_then(|(started, deadline)| started.checked_add(deadline)),
+                    );
                     publish_status_if_changed(
                         &self.status_tx,
                         &self.facts,
@@ -1311,6 +1320,7 @@ where
         if !self.admission_open && !self.control_open {
             self.force_shutdown();
         }
+        self.pool.set_arriving(self.drain.arriving());
         self.advance_shutdown();
         self.serve_next_document_root();
         self.start_missing_workers();
@@ -1370,6 +1380,8 @@ where
             .pool
             .request_shutdown_at(request, started.into_std())
             .map_err(RuntimeError::from)?;
+
+        self.drain.begin();
         if snapshot.phase != ShutdownPhase::Running {
             self.streams.shut();
             self.idle_since.clear();
@@ -1578,7 +1590,7 @@ where
 
     async fn stop_for_shutdown(&mut self) {
         if self.shutdown_started.is_none()
-            || self.pool.queued() != 0
+            || self.pool.awaits_requests()
             || self.pool.has_active_leases()
         {
             return;
