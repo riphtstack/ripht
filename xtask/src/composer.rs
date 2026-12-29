@@ -28,23 +28,27 @@ pub(crate) struct Composer {
 }
 
 pub(crate) fn run(args: Composer) -> DynResult<()> {
-    let crate_dir = crate::workspace_root()?.join(CRATE);
+    compare(&args, &crate::workspace_root()?.join(CRATE), SITE)
+}
+
+/// Runs the command for the crate in `crate_dir` and the releases on `site`.
+fn compare(args: &Composer, crate_dir: &Path, site: &str) -> DynResult<()> {
     let source = fs::read_to_string(crate_dir.join("src/lib.rs"))?;
     let bundled = Version::parse(constant(&source, "VERSION")?)?;
-    let versions = String::from_utf8(download(&format!("{SITE}/versions"))?)?;
+    let versions = String::from_utf8(download(&format!("{site}/versions"))?)?;
     let newest = newest_release(&versions)
-        .ok_or_else(|| format!("{SITE}/versions names no stable 2.x release"))?;
+        .ok_or_else(|| format!("{site}/versions names no stable 2.x release"))?;
     println!("Composer {bundled} is in {CRATE}, and {newest} is the newest 2.x release");
 
     if args.check {
-        ensure_published(&crate_dir, SITE, &bundled)?;
+        ensure_published(crate_dir, site, &bundled)?;
         println!("{CRATE}/composer.phar has Composer's checksum and signature");
     }
     if newest <= bundled {
         return Ok(());
     }
     if args.update {
-        update(&crate_dir, SITE, &newest)?;
+        update(crate_dir, site, &newest)?;
         println!("{CRATE} holds Composer {newest}");
     }
     if args.check {
@@ -404,6 +408,8 @@ const SHA256: &str = "0000";
             fs::write(crate_dir.join("src/lib.rs"), OLD_SOURCE).unwrap();
             fs::write(crate_dir.join("LICENSES.txt"), LICENSES).unwrap();
             fs::write(crate_dir.join("composer.phar"), "2.11.4").unwrap();
+            let versions = r#"{"stable": [{"version": "2.12.0"}]}"#;
+            fs::write(release.root.path().join("site/versions"), versions).unwrap();
 
             let path = download.join("composer.phar");
             fs::write(&path, phar).unwrap();
@@ -442,10 +448,17 @@ const SHA256: &str = "0000";
             update(&self.crate_dir(), &self.site(), &Version::new(2, 12, 0))
         }
 
-        /// Checks `phar` as the crate's PHAR.
+        /// Runs `cargo xtask composer --check` with `phar` as the crate's Composer 2.12.0.
         fn check(&self, phar: &[u8]) -> DynResult<()> {
-            fs::write(self.crate_dir().join("composer.phar"), phar).unwrap();
-            ensure_published(&self.crate_dir(), &self.site(), &Version::new(2, 12, 0))
+            let crate_dir = self.crate_dir();
+            let source = OLD_SOURCE.replace("2.11.4", "2.12.0");
+            fs::write(crate_dir.join("src/lib.rs"), source).unwrap();
+            fs::write(crate_dir.join("composer.phar"), phar).unwrap();
+            let args = Composer {
+                check: true,
+                update: false,
+            };
+            compare(&args, &crate_dir, &self.site())
         }
 
         fn assert_refused(&self, reason: &str) {
