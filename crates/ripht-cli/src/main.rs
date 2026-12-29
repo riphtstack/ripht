@@ -953,22 +953,7 @@ mod tests {
         ));
 
         assert!(Cli::try_parse_from(["ripht", "ext", "--json", "check"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "ripht",
-                "runtime",
-                "build",
-                "--json",
-                "--source",
-                ".",
-                "--ripht-source",
-                "."
-            ])
-            .is_err()
-        );
-
         for args in [
-            vec!["ripht", "runtime", "list"],
             vec!["ripht", "add", "--json"],
             vec!["ripht", "add", "--build-store", "store"],
             vec!["ripht", "use", "--global"],

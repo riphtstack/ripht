@@ -7,6 +7,7 @@
 
 mod support;
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
@@ -125,21 +126,25 @@ fn setup_makes_the_symlink_once_and_keeps_other_files() {
     std::fs::create_dir(&target).expect("bin");
     let target = target.to_str().expect("UTF-8 path");
 
-    for _ in 0..2 {
-        let output = run(&ripht(), &["setup", "--bin", target], directory.path());
-        stdout(&output);
-        let php = Path::new(target).join("php");
+    let php = Path::new(target).join("php");
+    let mut links = Vec::new();
+    for created in [true, false] {
+        let output = run(
+            &ripht(),
+            &["setup", "--json", "--bin", target],
+            directory.path(),
+        );
+        let setup: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
+        assert_eq!(setup["data"]["created"], created);
         assert_eq!(
             std::fs::canonicalize(&php).expect("the link resolves"),
             std::fs::canonicalize(ripht()).expect("ripht resolves")
         );
-        assert!(
-            std::fs::symlink_metadata(&php)
-                .expect("php")
-                .file_type()
-                .is_symlink()
-        );
+        let link = std::fs::symlink_metadata(&php).expect("php");
+        assert!(link.is_symlink());
+        links.push((link.ino(), link.ctime_nsec()));
     }
+    assert_eq!(links[0], links[1], "the second run left the link alone");
 
     let other = directory.path().join("other");
     std::fs::create_dir(&other).expect("other");
@@ -215,7 +220,7 @@ fn phpunit_runs_separate_process_tests_on_ripht() {
         .expect("phpunit runs");
 
     let report = stdout(&output);
-    assert!(report.contains("OK (2 tests, 2 assertions)"), "{report}");
+    assert!(report.contains("OK (2 tests, 3 assertions)"), "{report}");
 }
 
 #[test]
