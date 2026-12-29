@@ -202,9 +202,9 @@ jobs:
         shell: pwsh
         run: cargo check --locked -p ripht --features native
 
-      - name: Lint the terminal, console and PHP parser
+      - name: Lint the terminal, console, PHP parser and bundled Composer
         shell: pwsh
-        run: cargo clippy --locked -p ripht-terminal -p ripht-console -p ripht-php-ast --all-targets -- -D warnings
+        run: cargo clippy --locked -p ripht-terminal -p ripht-console -p ripht-php-ast -p ripht-composer --all-targets -- -D warnings
 
       - name: Test the terminal
         shell: pwsh
@@ -217,6 +217,10 @@ jobs:
       - name: Test the PHP parser
         shell: pwsh
         run: .github/scripts/windows-test.ps1 '-p ripht-php-ast --no-fail-fast'
+
+      - name: Test the bundled Composer
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht-composer --no-fail-fast'
 
   # The suites that link or start PHP, against the pinned Windows prefixes.
   # RIPHT_REQUIRE_BINDGEN makes bindgen's layout check of ffi.rs a hard gate.
