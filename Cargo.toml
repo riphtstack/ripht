@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/ripht",
-    "crates/ripht/examples/embedded_app",
+    "crates/ripht/examples/tally",
     "crates/ripht-app",
     "crates/ripht-cli",
     "crates/ripht-host",
