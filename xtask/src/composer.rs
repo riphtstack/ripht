@@ -18,7 +18,8 @@ const RULE: &str =
 /// Compare the Composer in `ripht-composer` with Composer's newest release.
 #[derive(Debug, Args)]
 pub(crate) struct Composer {
-    /// Fail when a newer 2.x release exists.
+    /// Fail when a newer 2.x release exists, and when `composer.phar` is not the one that Composer
+    /// published and signed.
     #[arg(long)]
     check: bool,
     /// Replace the Composer in `ripht-composer` with the newest 2.x release.
@@ -35,6 +36,10 @@ pub(crate) fn run(args: Composer) -> DynResult<()> {
         .ok_or_else(|| format!("{SITE}/versions names no stable 2.x release"))?;
     println!("Composer {bundled} is in {CRATE}, and {newest} is the newest 2.x release");
 
+    if args.check {
+        ensure_published(&crate_dir, SITE, &bundled)?;
+        println!("{CRATE}/composer.phar has Composer's checksum and signature");
+    }
     if newest <= bundled {
         return Ok(());
     }
@@ -51,22 +56,23 @@ pub(crate) fn run(args: Composer) -> DynResult<()> {
     Ok(())
 }
 
+/// Fails unless the PHAR in `crate_dir` is Composer `release` as `site` publishes it.
+fn ensure_published(crate_dir: &Path, site: &str, release: &Version) -> DynResult<()> {
+    let phar = fs::read(crate_dir.join("composer.phar"))?;
+    ensure_genuine(
+        &phar,
+        crate_dir,
+        &format!("{site}/download/{release}/composer.phar"),
+    )
+    .map_err(|error| format!("{CRATE}/composer.phar is not Composer {release}: {error}").into())
+}
+
 /// Writes Composer `release` from `site` to `crate_dir`, once its checksum, signature, version and
 /// licenses are checked.
 fn update(crate_dir: &Path, site: &str, release: &Version) -> DynResult<()> {
     let url = format!("{site}/download/{release}/composer.phar");
     let phar = download(&url)?;
-    let checksum = format!("{:x}", Sha256::digest(&phar));
-    let published = String::from_utf8(download(&format!("{url}.sha256sum"))?)?;
-    if published.split_whitespace().next() != Some(&checksum) {
-        return Err(format!(
-            "{url} has the SHA-256 {checksum}, but Composer publishes {}",
-            published.trim()
-        )
-        .into());
-    }
-    let signature = download(&format!("{url}.sig"))?;
-    ensure_signed(&phar, &signature, &crate_dir.join("releases.pub"))?;
+    ensure_genuine(&phar, crate_dir, &url)?;
 
     let files = phar_files(&phar)
         .ok_or_else(|| format!("{url} cannot be read: it is damaged or compressed"))?;
@@ -82,10 +88,29 @@ fn update(crate_dir: &Path, site: &str, release: &Version) -> DynResult<()> {
     let source = fs::read_to_string(&source_path)?;
     let updated = source
         .replace(constant(&source, "VERSION")?, &release.to_string())
-        .replace(constant(&source, "SHA256")?, &checksum);
+        .replace(constant(&source, "SHA256")?, &sha256(&phar));
     fs::write(crate_dir.join("composer.phar"), &phar)?;
     fs::write(source_path, updated)?;
     Ok(())
+}
+
+/// Fails unless `phar` has the checksum and the signature that Composer publishes beside `url`.
+fn ensure_genuine(phar: &[u8], crate_dir: &Path, url: &str) -> DynResult<()> {
+    let checksum = sha256(phar);
+    let published = String::from_utf8(download(&format!("{url}.sha256sum"))?)?;
+    if published.split_whitespace().next() != Some(&checksum) {
+        return Err(format!(
+            "composer.phar has the SHA-256 {checksum}, but {url}.sha256sum has {}",
+            published.trim()
+        )
+        .into());
+    }
+    let signature = download(&format!("{url}.sig"))?;
+    ensure_signed(phar, &signature, &crate_dir.join("releases.pub"))
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// The value of the string constant `name` in Rust source.
@@ -409,9 +434,18 @@ const SHA256: &str = "0000";
             fs::write(self.download().join("composer.phar.sig"), json).unwrap();
         }
 
+        fn site(&self) -> String {
+            format!("file://{}", self.root.path().join("site").display())
+        }
+
         fn update(&self) -> DynResult<()> {
-            let site = format!("file://{}", self.root.path().join("site").display());
-            update(&self.crate_dir(), &site, &Version::new(2, 12, 0))
+            update(&self.crate_dir(), &self.site(), &Version::new(2, 12, 0))
+        }
+
+        /// Checks `phar` as the crate's PHAR.
+        fn check(&self, phar: &[u8]) -> DynResult<()> {
+            fs::write(self.crate_dir().join("composer.phar"), phar).unwrap();
+            ensure_published(&self.crate_dir(), &self.site(), &Version::new(2, 12, 0))
         }
 
         fn assert_refused(&self, reason: &str) {
@@ -456,6 +490,20 @@ const SHA256: &str = "0000";
         release.sign(&release.crate_dir().join("composer.phar"));
 
         release.assert_refused("signature");
+    }
+
+    #[test]
+    fn the_crate_s_phar_is_the_one_that_composer_published_and_signed() {
+        let genuine = phar(&composer("2.12.0", "Cable's text"));
+        let release = Release::publish(&genuine);
+        release.check(&genuine).unwrap();
+
+        let error = release.check(b"another phar").unwrap_err().to_string();
+        assert!(error.contains(&sha256(b"another phar")), "{error}");
+
+        release.sign(&release.crate_dir().join("releases.pub"));
+        let error = release.check(&genuine).unwrap_err().to_string();
+        assert!(error.contains("the signature"), "{error}");
     }
 
     #[test]
