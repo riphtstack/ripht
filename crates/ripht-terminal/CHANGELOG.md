@@ -2,36 +2,39 @@
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `TerminalInputError::source` and `TerminalControlError::source` do not repeat
+  the I/O error that the text already holds.
+
+#### Renamed or replaced
+
+| Old | New |
+| --- | --- |
+| `measure_color` | `resolve_color` |
+| `RawMode::restore` | `RawMode::suspend` |
+| `RawMode::reenter` | `RawMode::resume` |
+| `TerminalInput::restore` | `TerminalInput::suspend` |
+| `DRAIN_BOUND` | `TerminalOutput::DRAIN_TIMEOUT` (macOS and Linux) |
+| `ReceiveError::Timeout` | `ReceiveError::TimedOut` |
+
 ### Changed
 
-- **Breaking:** Renamed `measure_color` to `resolve_color`.
-- **Breaking:** Renamed `RawMode::restore` to `RawMode::suspend` and
-  `RawMode::reenter` to `RawMode::resume`.
-- **Breaking:** Moved `DRAIN_BOUND` to `TerminalOutput::DRAIN_TIMEOUT` (Unix).
-- **Breaking:** Renamed `ReceiveError::Timeout` to `ReceiveError::TimedOut`.
-- **Breaking:** `TerminalInputError::source` and `TerminalControlError::source`
-  do not repeat the I/O error that the text already holds.
-- `TerminalInputError::InvalidState` formats its state in plain words instead
-  of `Debug` output.
 - On macOS, `TerminalInput::open` reads the controlling terminal even when
-  standard input is redirected or closed, matching Linux.
+  standard input is redirected or closed, as on Linux.
+- `resolve_color` returns `Ansi16` on Windows when `TERM` is unset.
+- `TerminalInputError::InvalidState` names its state in plain words.
 
 ### Fixed
 
 - `TerminalInput::wait` returns waiting input or a pending wake even when its
   deadline has already passed.
-- Concurrent keys, wakes, and terminal resizes are delivered without loss, and
+- Keys, wakes and terminal resizes that come at the same time all arrive, and
   long pastes arrive whole on Linux.
-- `TerminalInputWaker::wake` coalesces repeated calls while a wake is already
-  pending instead of failing once the internal pipe fills.
-- `resolve_color` recognizes `TERM` containing `direct` (such as
-  `xterm-direct`) as `TrueColor`, matches `TERM` case-insensitively (any `256`
-  yields `Ansi256`), and returns `Ansi16` on Windows when `TERM` is unset.
-
-### Removed
-
-- **Breaking:** `TerminalInput::restore`. Use `TerminalInput::suspend`, which
-  does the same.
+- `TerminalInputWaker::wake` can be called any number of times before the wake
+  is read. It failed once its pipe was full.
+- `resolve_color` returns `TrueColor` when `TERM` contains `direct`, such as
+  `xterm-direct`, and `Ansi256` when it contains `256`, both in any letter case.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

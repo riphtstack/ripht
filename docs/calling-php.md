@@ -26,7 +26,7 @@ fn main() -> ripht::Result<()> {
 {"hello":"Rust"}
 ```
 
-A request also takes `.body()`, `.content_type()`, `.ini(name, value)` for one PHP setting, `.server_name()` and `.https(true)`. On the response, `status()`, `text()`, `body()`, `headers()` and `header(name)` read what PHP sent, and `into_http_response()` turns it into an `http::Response<Vec<u8>>`. `into_http_response()` leaves out any header that HTTP does not allow, while `headers()` lists every header PHP sent. An in-process web request changes the process working directory to the script directory while PHP runs and restores it afterwards; after an in-process console command, any `chdir()` the script made stays in effect, as with `php`.
+A request also takes `.body()`, `.content_type()`, `.ini(name, value)` for one PHP setting, `.server_name()` and `.https(true)`. On the response, `status()`, `text()`, `body()`, `headers()` and `header(name)` read what PHP sent, and `into_http_response()` turns it into an `http::Response<Vec<u8>>`. `into_http_response()` leaves out any header that HTTP does not allow, while `headers()` lists every header PHP sent. An in-process web request changes the process's working directory to the script's while the script runs, and changes it back before shutdown functions and destructors run; after an in-process console command, any `chdir()` the script made stays in effect, as with `php`.
 
 ## PHP errors come back as values
 

@@ -7,7 +7,7 @@ Two kinds of settings meet in a Ripht app. `ripht.toml` is Ripht's own: where th
 | Key | Default | What it sets |
 |---|---|---|
 | `[app] public` | first of `public`, `web`, `htdocs`, `www` containing `index.php` (otherwise `public`) | the directory requests are served from |
-| `[app] front_controller` | `<public>/index.php` | the script that answers requests for paths that are not files |
+| `[app] front_controller` | `<public>/index.php` | the script that handles requests for paths that are not files |
 | `[php] build` | none | the PHP build `ripht use` selected (`"builtin"` is reserved for the PHP built into the executable and cannot be set in `[php] build`) |
 | `[build] store` | `$RIPHT_HOME/builds` | where the project keeps PHP builds. On Windows, it holds the builds `ripht use` installs for Cargo; `ripht setup --from`, `ripht serve`, `ripht doctor` and `ripht ext` keep theirs in `<RIPHT_HOME>\runtimes`, which only `RIPHT_HOME` moves |
 | `[serve] address` | `127.0.0.1:8747` | the address `ripht serve` listens on (accepts an IP address or `localhost` with a port; other hostnames are refused) |
@@ -15,11 +15,11 @@ Two kinds of settings meet in a Ripht app. `ripht.toml` is Ripht's own: where th
 | `[serve] connection_idle_timeout` | `75s` | how long a client connection may stay open without an active request |
 | `[serve] write_timeout` | `60s` | how long a client may read no response bytes before its connection is closed |
 | `[serve] max_connections` | 1024, plus one for each held stream the server allows | the client connections open at once. A number set here is exact |
-| `[serve] request_body_limit` | `128M` | the largest request body; a larger one gets `413` |
-| `[serve] request_body_budget` | four times the limit | the bytes all request bodies share; one that needs more gets `503` |
+| `[serve] request_body_limit` | `128M` | the largest request body, `128M` at most. A larger body gets `413` |
+| `[serve] request_body_budget` | four times the limit | the bytes all request bodies share; one that needs more gets `503`. A budget below the limit counts as the limit |
 | `[serve] request_body_timeout` | `60s` | how long a request body may send nothing before it gets `408` |
-| `[serve] response_buffer_limit` | `128M` | the largest buffered response; the client of a larger one gets `502` |
-| `[serve] response_buffer_budget` | four times the limit | the bytes all buffered responses share; the client of one that needs more gets `503` |
+| `[serve] response_buffer_limit` | `128M` | the largest buffered response, `128M` at most. The client of a larger one gets `502` |
+| `[serve] response_buffer_budget` | four times the limit | the bytes all buffered responses share; the client of one that needs more gets `503`. A budget below the limit counts as the limit |
 | `[serve.trusted_proxies] networks`, `headers` | none | the reverse proxies in front of the server and the headers they set. PHP sees the client those headers name. Set both |
 | `[serve.trace] include`, `exclude` | none | trace patterns for a served app |
 | `[php.ini]` | none | INI directives PHP starts with, such as `memory_limit = "512M"` |
@@ -41,7 +41,7 @@ headers = ["X-Forwarded-For", "X-Forwarded-Proto"]
 
 Every key but `[php.ini]` has a `RIPHT_*` variable named after its section and key: `RIPHT_SERVE_MAX_CONNECTIONS` sets `[serve] max_connections`. A variable for a list takes a JSON array: `RIPHT_SERVE_TRUSTED_PROXIES_NETWORKS='["10.0.0.0/8"]'`. `RIPHT_PHP_BUILD` overrides `[php] build` when the `ripht` command picks a PHP build. The flags of `ripht serve` have the names of the `[serve]` keys, such as `--max-connections`; `--trusted-proxy` and `--trusted-proxy-header` take one network or header each, so repeat them for more. A flag wins over a variable, and a variable over `ripht.toml`. An unknown key in `ripht.toml` is an error.
 
-`[php.ini]` values are strings, so write `memory_limit = "512M"`, not a bare number; a dotted directive works unquoted, as in `opcache.enable = "1"`. The entries apply before PHP starts, so `opcache.*`, `disable_functions` and other startup-only directives take effect, and they win over any `php.ini`, `PHPRC` or `PHP_INI_SCAN_DIR`. `ripht serve -d NAME=VALUE` sets one over `[php.ini]`, and in a Rust program `App::php_ini(name, value)` does the same. A directive PHP does not know, or a value it cannot read, stops startup with an error that names the directive and where it was set. An unreadable setting stops startup before `opcache.preload` runs. PHP reads each value as it reads a line of `php.ini`, so put a path that holds `~`, `(` or `&` in single quotes of its own: `error_log = "'C:/Logs~1/php.log'"`. `ripht serve -d` adds the quotes as `php -d` does, unless the value starts with a letter, a digit or a quote. `ripht run` and `php` never read `[php.ini]`, so they keep behaving exactly like PHP's own command.
+`[php.ini]` values are strings, so write `memory_limit = "512M"`, not a bare number; a dotted directive works unquoted, as in `opcache.enable = "1"`. The entries apply before PHP starts, so `opcache.*`, `disable_functions` and other startup-only directives take effect, and they win over any `php.ini`, `PHPRC` or `PHP_INI_SCAN_DIR`. `ripht serve -d NAME=VALUE` sets one over `[php.ini]`, and in a Rust program `App::php_ini(name, value)` does the same. A directive PHP does not know, or a value it cannot read, stops startup with an error that names the directive and where it was set. An unreadable setting stops startup before `opcache.preload` runs. An `extension` or `zend_extension` that PHP can't load doesn't stop the server; PHP prints the reason on stderr. PHP reads each value as it reads a line of `php.ini`, so put a path that holds `~`, `(` or `&` in single quotes of its own: `error_log = "'C:/Logs~1/php.log'"`. `ripht serve -d` adds the quotes as `php -d` does, unless the value starts with a letter, a digit or a quote. `ripht run` and `php` never read `[php.ini]`, so they keep behaving exactly like PHP's own command.
 
 The `ripht serve` command reads all of this. A Rust program reads it only when it calls `App::load_config()`; the app server then uses the public directory and the front controller, and each `[serve]` setting whose method the program doesn't call: `.workers()`, `.write_timeout()`, `.trusted_proxies()` and so on, and `App::trace` for `[serve.trace]`. The address stays whatever the program passes to `serve()`.
 

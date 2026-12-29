@@ -51,4 +51,4 @@ The program above builds and runs that way with no PHP prefix set. Project index
 
 ## Lower level
 
-To parse one file or a string instead of a whole app, `ripht::SourceEngine` parses single files and strings and answers the same queries without an `App`; the [`inspect_source` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/inspect_source.rs) shows it. `SourceEngine::parse` runs on the calling thread (expressions with more than about 10,000 operators need more than 2 MiB of stack), while project indexing runs on a worker pool with a larger stack.
+To parse one file or a string instead of a whole app, `ripht::SourceEngine` parses single files and strings and runs the same queries without an `App`; the [`inspect_source` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/inspect_source.rs) shows it. `SourceEngine::parse` runs on the calling thread (expressions with more than about 10,000 operators need more than 2 MiB of stack), while project indexing runs on a worker pool with a larger stack.
