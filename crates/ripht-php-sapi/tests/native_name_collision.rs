@@ -8,8 +8,9 @@
 //! the table, Ripht's own `fastcgi_finish_request` included, and return
 //! `FAILURE`, which `php_module_startup` discards. The only signal PHP gives is
 //! an `E_CORE_WARNING`. The table below therefore puts `fastcgi_finish_request`
-//! first and `strlen` second: the reported name must be the PHP built-in that
-//! collided, not the function that was silently lost along with it.
+//! first and `STRLEN` second: the reported name must be the one that collided, not
+//! the function that was silently lost along with it. PHP lowercases ASCII when it
+//! keys `CG(function_table)`, so `STRLEN` is the name `strlen` holds.
 //!
 //! This is also the teardown proof. Startup succeeded when the collision is
 //! found, so `php_module_shutdown` and `sapi_shutdown` both run on a failed
@@ -42,7 +43,7 @@ fn native_functions() -> &'static [Function] {
         // process lifetime, and the handler uses PHP's calling convention.
         unsafe {
             Function::new_unchecked(
-                c"strlen".as_ptr(),
+                c"STRLEN".as_ptr(),
                 zif_strlen_impostor,
                 ARGINFO_STRLEN.as_ptr() as *const c_void,
                 0,
@@ -68,10 +69,10 @@ fn a_native_named_like_a_php_function_fails_engine_startup() {
         .expect("configure must precede the first start() in this binary");
 
     let first = Engine::start().err();
-    assert_eq!(collided_name(first), "strlen");
+    assert_eq!(collided_name(first), "STRLEN");
 
     let second = Engine::start().err();
-    assert_eq!(collided_name(second), "strlen");
+    assert_eq!(collided_name(second), "STRLEN");
 
     assert!(matches!(
         native::Registrations::new()

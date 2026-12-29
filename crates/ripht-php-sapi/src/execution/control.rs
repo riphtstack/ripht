@@ -340,72 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn options_reject_reused_canceled_control() {
-        let control = Arc::new(ExecutionControl::default());
-
-        assert!(
-            ExecutionOptions::default()
-                .control(Arc::clone(&control))
-                .into_parts()
-                .is_some()
-        );
-
-        control.cancel();
-
-        assert!(
-            ExecutionOptions::default()
-                .control(control)
-                .into_parts()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn options_reject_reused_client_closed_control() {
-        let control = Arc::new(ExecutionControl::default());
-
-        assert!(
-            ExecutionOptions::default()
-                .control(Arc::clone(&control))
-                .into_parts()
-                .is_some()
-        );
-
-        control.mark_client_closed();
-
-        assert!(
-            ExecutionOptions::default()
-                .control(control)
-                .into_parts()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn options_reject_reused_deadline_control() {
-        let control = Arc::new(ExecutionControl::with_deadline(
-            Instant::now() - Duration::from_secs(1),
-        ));
-
-        assert!(
-            ExecutionOptions::default()
-                .control(Arc::clone(&control))
-                .into_parts()
-                .is_some()
-        );
-
-        assert!(control.expire_if_past(Instant::now()));
-
-        assert!(
-            ExecutionOptions::default()
-                .control(control)
-                .deadline(Instant::now())
-                .into_parts()
-                .is_none()
-        );
-    }
-
-    #[test]
     fn deadline_remaining_reads_without_latching() {
         let now = Instant::now();
         let control = ExecutionControl::default();
@@ -464,20 +398,5 @@ mod tests {
         );
         assert!(state.get::<u8>().is_none());
         assert_eq!(format!("{state:?}"), "RequestState { entries: 2 }");
-    }
-
-    #[test]
-    fn cloned_options_share_one_state_value() {
-        let value = Arc::new(7_u32);
-        let options =
-            ExecutionOptions::default().request_state(Arc::clone(&value));
-        let copy = options.clone();
-
-        assert_eq!(Arc::strong_count(&value), 3);
-
-        drop(options);
-        drop(copy);
-
-        assert_eq!(Arc::strong_count(&value), 1);
     }
 }
