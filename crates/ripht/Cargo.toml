@@ -370,3 +370,9 @@ name = "app_transform_serve"
 path = "tests/app_transform_serve.rs"
 harness = false
 required-features = ["serve", "native", "transform"]
+
+[[test]]
+name = "worker_or_child"
+path = "tests/worker_or_child.rs"
+harness = false
+required-features = ["serve"]

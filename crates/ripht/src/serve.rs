@@ -37,9 +37,10 @@ mod server_signals;
 #[doc(hidden)]
 pub use server_signals::{ServerSignal, ServerSignals, StopSignal};
 
-pub use app_server::dispatch_with;
 pub(crate) use app_server::undispatched_worker_config;
-pub use app_server::{AppPool, AppServer, ListenAddress, WorkerSource, dispatch};
+pub use app_server::{
+    AppPool, AppServer, ListenAddress, WorkerSource, dispatch, dispatch_with, is_worker_or_child,
+};
 
 use ripht_host::{Acceptor, ListenerSource, TransportAcceptor};
 

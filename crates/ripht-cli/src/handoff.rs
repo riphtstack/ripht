@@ -88,9 +88,7 @@ impl LeasedBuild {
 /// `ripht serve` and `ripht doctor`, and `Ok(None)` for `ripht run`.
 pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<Problem>> {
     #[cfg(unix)]
-    let php_child = crate::problem::is_env_enabled("RIPHT_CHILD_PROCESS");
-    #[cfg(unix)]
-    let child = php_child || ripht::advanced::serve::php_worker::is_worker_process();
+    let child = ripht::worker::is_worker_or_child();
     #[cfg(unix)]
     let passed = take_descriptor(child);
     let executable = running_executable()?;

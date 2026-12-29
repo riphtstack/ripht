@@ -45,6 +45,14 @@ impl fmt::Display for OtherThreads {
 
 impl Error for OtherThreads {}
 
+/// `1` in a PHP child. The child removes it before its PHP starts.
+pub(crate) const CHILD_PROCESS_ENV: &str = "RIPHT_CHILD_PROCESS";
+
+/// Whether `ripht_process_run` started this process.
+pub(crate) fn is_php_child() -> bool {
+    std::env::var_os(CHILD_PROCESS_ENV).is_some_and(|marker| marker == "1")
+}
+
 /// Whether `name` is one of `names`. Windows ignores case in variable names.
 pub(crate) fn is_one_of(name: &OsStr, names: &[&str]) -> bool {
     names.iter().any(|known| {

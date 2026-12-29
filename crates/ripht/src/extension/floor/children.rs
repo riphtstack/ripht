@@ -41,6 +41,7 @@ use super::process;
 use super::reactor::Reactor;
 use crate::command::stdout::ChunkStdout;
 use crate::extension::RegisteredExtensions;
+use crate::process_env::CHILD_PROCESS_ENV;
 
 #[cfg(feature = "serve")]
 mod ready;
@@ -53,10 +54,6 @@ use unix as platform;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
-
-/// Set to `1` on a spawned PHP child, so its `EngineProcess::enter` boots the
-/// child instead of returning. Stripped from the child's environment at once.
-pub(crate) const CHILD_PROCESS_ENV: &str = "RIPHT_CHILD_PROCESS";
 
 /// The inherited socket's descriptor number (Unix) or `SOCKET` value (Windows), for
 /// the child's Rust only. Stripped from the child's environment at once.
@@ -313,11 +310,6 @@ pub(crate) fn set_boot(state: &ChildProcessState, boot: process::ChildBoot) -> b
         let _ = state.ready.set(ready::Pool::new(boot.prespawn));
     }
     true
-}
-
-/// Whether this process was spawned by [`spawn_child`].
-pub(crate) fn is_php_child() -> bool {
-    env::var_os(CHILD_PROCESS_ENV).is_some_and(|marker| marker == "1")
 }
 
 /// Spawns the child behind `ripht_process_run` and returns its parent-end handle

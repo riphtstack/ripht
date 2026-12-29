@@ -99,7 +99,7 @@ impl EngineProcess {
     /// Returns [`EngineProcessError::AlreadyEntered`] if called a second time
     /// in the same process.
     pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
-        if children::is_php_child() {
+        if crate::process_env::is_php_child() {
             Self::enter_child(registered, SapiConfig::new(), Vec::new(), Vec::new());
         }
 

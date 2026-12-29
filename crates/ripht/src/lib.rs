@@ -491,9 +491,10 @@ pub mod worker {
     //! serves PHP with linked workers, call [`dispatch_with`] (or [`dispatch`]) in
     //! synchronous `main` **before** starting Tokio. If the current process was
     //! spawned as a PHP worker, dispatch runs the worker loop and returns
-    //! `Ok(true)` so `main` can exit immediately.
+    //! `Ok(true)` so `main` can exit immediately. A program with arguments of its
+    //! own asks [`is_worker_or_child`] first.
 
-    pub use crate::serve::{dispatch, dispatch_with};
+    pub use crate::serve::{dispatch, dispatch_with, is_worker_or_child};
 }
 
 #[cfg(feature = "serve")]

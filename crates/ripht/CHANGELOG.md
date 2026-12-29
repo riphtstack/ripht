@@ -178,6 +178,8 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   of the HTTP server, match `ripht::advanced::serve::HostServeError`.
 - `ExtensionError::InvalidRegistration::key`, the refused name, which the text
   shows too. An invalid host call name is refused with it.
+- `ripht::worker::is_worker_or_child` tells a program that Ripht started it as a
+  PHP worker or a PHP child, before it reads its own arguments.
 - `PhpClass::new`, `PhpClass::namespace`, `PhpNamespace::name` and
   `ExtensionSet::new`.
 - New exports: `ripht::terminal::{TerminalInputWait, TerminalInputWaker}`,

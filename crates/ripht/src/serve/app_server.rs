@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use crate::app::RuntimeIdentity;
 use crate::app::php_ini::{self, PhpIniEntry};
 use crate::config::ServeLimits;
+use crate::process_env::is_php_child;
 use crate::{App, EnvVars, Result};
 use crate::{RollRequest, ShutdownRequest};
 
@@ -743,7 +744,7 @@ impl AppServer {
     /// [`start`](Self::start) instead), if binding or worker startup fails, or
     /// if requests were abandoned during a forced shutdown.
     pub fn run(self) -> Result<()> {
-        if is_linked_worker() || is_child() {
+        if is_linked_worker() || is_php_child() {
             return dispatch_with(&self.app).map(|_| ());
         }
         ensure_parent()?;
@@ -1081,7 +1082,7 @@ fn roll_in_background(control: &super::HostControl) {
 }
 
 fn ensure_linked_parent() -> Result<()> {
-    if is_linked_worker() || is_child() {
+    if is_linked_worker() || is_php_child() {
         let message = "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app \
             without functions, classes, transforms or extensions) in main before starting Tokio.";
         return Err(ServeError::without_source(ServeErrorKind::WorkerNotReady, message).into());
@@ -1424,15 +1425,15 @@ fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCom
     Ok(command)
 }
 
-fn is_child() -> bool {
-    #[cfg(feature = "native")]
-    {
-        crate::extension::floor::is_php_child()
-    }
-    #[cfg(not(feature = "native"))]
-    {
-        false
-    }
+/// Whether Ripht started this process, as a PHP worker or as a PHP child.
+///
+/// Both run this program's `main` again. Ask before `main` reads the program's
+/// own arguments, and when the answer is `true`, call [`dispatch_with`] and
+/// nothing else. The worker program of a separate PHP build calls
+/// [`run_application_worker`](super::run_application_worker) there.
+#[must_use]
+pub fn is_worker_or_child() -> bool {
+    super::is_worker_process() || is_php_child()
 }
 
 fn is_linked_worker() -> bool {
@@ -1498,7 +1499,7 @@ pub fn dispatch_with(app: &App) -> Result<bool> {
 
 fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     #[cfg(feature = "native")]
-    if is_child() {
+    if is_php_child() {
         let app = app.filter(|app| app.children.is_some()).ok_or_else(|| {
             ServeError::without_source(
                 ServeErrorKind::WorkerDispatch,
