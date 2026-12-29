@@ -98,7 +98,7 @@ impl RequestBodyError {
         let (status, message) = match self {
             Self::TransferCoding => (
                 StatusCode::NOT_IMPLEMENTED,
-                "request transfer coding is not supported\n",
+                "request transfer encoding is not supported\n",
             ),
             Self::Trailers => (
                 StatusCode::BAD_REQUEST,

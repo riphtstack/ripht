@@ -312,7 +312,7 @@ fn release_url(value: &str) -> Result<(Uri, bool), &'static str> {
     let authority = uri
         .authority()
         .filter(|authority| !authority.as_str().contains('@'))
-        .ok_or("must name a server, without a user name or password")?;
+        .ok_or("must name a host, without a username or password")?;
     let loopback = matches!(authority.host(), "127.0.0.1" | "[::1]");
     match uri.scheme_str() {
         Some("https") => Ok((uri, false)),

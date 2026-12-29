@@ -154,7 +154,7 @@ fn with_project_env(text: &str, file: &Path, workspace: &Path) -> io::Result<Str
             return Ok(text.to_owned());
         }
         return Err(io::Error::other(format!(
-            "{PROJECT_ENV} is already set. This Cargo workspace can use one Ripht project file."
+            "{PROJECT_ENV} is already set. This Cargo workspace can use only one Ripht project file."
         )));
     }
 
