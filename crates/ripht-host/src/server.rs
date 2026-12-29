@@ -912,11 +912,11 @@ impl fmt::Display for ServeError {
 impl Error for ServeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::RouteMount(error) => Some(error),
-            Self::Bind { source, .. } | Self::ProvidedListener(source) => Some(source),
-            Self::Runtime(error) => Some(error),
-            Self::Cleanup { operation, .. } => Some(operation),
-            Self::ListenerTask(error) => Some(error),
+            Self::RouteMount(error) => error.source(),
+            Self::Bind { source, .. } | Self::ProvidedListener(source) => source.source(),
+            Self::Runtime(error) => error.source(),
+            Self::Cleanup { operation, .. } => operation.source(),
+            Self::ListenerTask(error) => error.source(),
             Self::RouterTransform { .. }
             | Self::ListenerStopped
             | Self::WriteTimeout(_)
@@ -934,6 +934,35 @@ mod tests {
 
     use super::*;
     use crate::host::{Drain, MaintenanceWake};
+
+    #[tokio::test]
+    async fn a_serve_error_prints_its_cause_once() {
+        let full = || std::io::Error::other("the disk is full");
+        let bind = || ServeError::Bind {
+            address: ([127, 0, 0, 1], 80).into(),
+            source: full(),
+        };
+        let nesting = RouteMountError::Nesting {
+            prefix: crate::MountPrefix::new("/api").expect("a prefix"),
+            message: "the disk is full".to_owned(),
+        };
+        let task = tokio::spawn(async { panic!("the disk is full") });
+
+        for error in [
+            ServeError::RouteMount(nesting),
+            bind(),
+            ServeError::ProvidedListener(full()),
+            ServeError::Runtime(RuntimeError::Io(full())),
+            ServeError::Cleanup {
+                operation: Box::new(bind()),
+                cleanup: RuntimeError::UnexpectedEof,
+            },
+            ServeError::ListenerTask(task.await.map(|()| ()).expect_err("the task panicked")),
+        ] {
+            assert!(error.to_string().contains("the disk is full"), "{error}");
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
 
     #[tokio::test]
     async fn listener_authority_aborts_and_observes_completion() {
