@@ -144,8 +144,8 @@
   `SIGHUP` or `SIGQUIT` always exits with that signal's status.
 - `-d html_errors`, `-d max_execution_time` and `-d max_input_time` take effect
   in `ripht run`, and `output_buffering` from `php.ini` or `-d` does too.
-- `ripht run` keeps php's exit status when nobody reads its output, works from a
-  deleted directory, and ends with status 0 for a directory, as php does.
+- `ripht run` keeps php's exit status when nobody reads its output, and works
+  from a deleted directory.
 - `ripht run -S … -v`, `-i` and `-m` print and exit, `-t` is accepted without
   `-S`, and `--trace` with `-S` says that tracing needs a PHP program.
 - `ripht run --config FILE` reads that file, and a missing one is named.
