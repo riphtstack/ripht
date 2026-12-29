@@ -939,7 +939,7 @@ mod tests {
         })
     }
 
-    fn frame(root: &Path, script: &Path) -> PhpRequestFrame {
+    pub(crate) fn frame(root: &Path, script: &Path) -> PhpRequestFrame {
         request_frame(&frame_value(root, script))
     }
 

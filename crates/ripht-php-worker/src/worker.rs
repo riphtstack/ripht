@@ -1081,6 +1081,71 @@ mod tests {
         );
     }
 
+    /// The output is full before the request arrives, so the refusal stays in
+    /// its write, where it has to hold the lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_trace_refusal_is_written_under_the_output_lock() {
+        use std::num::NonZeroU64;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        use ripht_php_protocol::WorkerInputFrame;
+
+        let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+        let runtime = WorkerRuntimeIdentity::try_new("fixture", "fixture", Vec::new())
+            .expect("runtime identity");
+        let (requests, mut to_worker) = UnixStream::pair().expect("requests");
+        let (responses, mut from_worker) = UnixStream::pair().expect("responses");
+        let filler = responses.try_clone().expect("responses clone");
+        let output = Arc::new(Mutex::new(std::fs::File::from(OwnedFd::from(responses))));
+        let request_loop = unstarted_worker().requests;
+        let worker = std::thread::spawn({
+            let output = Arc::clone(&output);
+            let requests = std::fs::File::from(OwnedFd::from(requests));
+
+            move || request_loop.run(requests, output, identity, runtime)
+        });
+        read_versioned_frame::<WorkerReady>(&mut from_worker)
+            .expect("read readiness")
+            .expect("readiness");
+
+        let writer = lock(&output);
+        filler.set_nonblocking(true).expect("nonblocking");
+        while (&filler).write(&[0]).is_ok() {}
+        filler.set_nonblocking(false).expect("blocking");
+        drop(writer);
+
+        write_frame(
+            &mut to_worker,
+            &WorkerInputFrame::<()>::ConfigureTrace {
+                revision: 1,
+                identity,
+                include: vec!["App\\*".to_string()],
+                exclude: Vec::new(),
+                capture_types: false,
+            },
+        )
+        .expect("trace configuration");
+        let request = crate::tests::frame(Path::new("/app"), Path::new("/app/index.php"));
+        write_frame(
+            &mut to_worker,
+            &WorkerInputFrame::request(1, identity, None, request),
+        )
+        .expect("request");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while output.try_lock().is_ok() {
+            assert!(Instant::now() < deadline, "nothing holds the lock");
+            std::thread::yield_now();
+        }
+
+        drop(from_worker);
+        assert!(worker.join().expect("worker thread").is_err());
+    }
+
     static HOOK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     fn after_request_hook() {
