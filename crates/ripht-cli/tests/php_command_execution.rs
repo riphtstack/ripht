@@ -589,25 +589,32 @@ fn a_script_from_a_pipe_matches_stock_php() {
             ),
             run(&["."], None),
         ]
-        .map(|output| (output.status.code(), output.stdout, output.stderr))
+        .map(|output| {
+            let text = [output.stdout, output.stderr].map(|text| without_pipe_numbers(&text));
+            (output.status.code(), text)
+        })
         .into_iter()
-        .chain([(Some(i32::from(written.is_ok())), Vec::new(), Vec::new())])
+        .chain([(Some(i32::from(written.is_ok())), Default::default())])
         .collect::<Vec<_>>()
     };
 
     let stock = run(&stock_php(), &[]);
     assert_eq!(stock[0].0, Some(7));
-    for (ripht, stock) in run(&ripht(), &["run"]).iter().zip(&stock) {
-        assert_eq!(
-            String::from_utf8_lossy(&ripht.1),
-            String::from_utf8_lossy(&stock.1)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&ripht.2),
-            String::from_utf8_lossy(&stock.2)
-        );
-        assert_eq!(ripht.0, stock.0);
-    }
+    assert_eq!(run(&ripht(), &["run"]), stock);
+}
+
+/// Linux names a pipe after a process and a number, as in `/proc/8104/fd/pipe:[44444730]`.
+fn without_pipe_numbers(text: &[u8]) -> String {
+    String::from_utf8_lossy(text)
+        .split_inclusive(['|', ' '])
+        .map(|part| {
+            if part.starts_with("/proc/") {
+                part.replace(|character: char| character.is_ascii_digit(), "")
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect()
 }
 
 #[test]
