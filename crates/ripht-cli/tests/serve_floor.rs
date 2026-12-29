@@ -790,6 +790,34 @@ fn serve_drains_once_when_its_terminal_closes() {
     assert_eq!(server.signal(true, 0), -1, "a process outlived ripht serve");
 }
 
+/// People press Ctrl-C and close the window right away.
+#[test]
+fn serve_drains_on_when_its_terminal_closes_after_ctrl_c() {
+    let fixture = Fixture::new();
+    let (started, release) = blocking_front_controller(&fixture);
+    let (serve, terminal) = Server::spawn_on_terminal(&fixture, &["--workers", "1"]);
+    let (mut server, terminal) = Server::listening(serve, terminal);
+    let response = server.request("/");
+    wait_for_marker(&started);
+
+    server.signal_group(libc::SIGINT);
+    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    drop(terminal);
+    server.signal_group(libc::SIGHUP);
+    thread::sleep(Duration::from_millis(300));
+    fs::write(&release, "").expect("release PHP");
+
+    assert_eq!(
+        Server::read_response(response),
+        (200, b"request finished".to_vec())
+    );
+    assert!(
+        wait_bounded(&mut server.child)
+            .expect("ripht serve exits")
+            .success()
+    );
+}
+
 /// The kernel gives a signal sent to the worker process to any thread that does
 /// not block it, so every worker thread but PHP's must block both stop signals.
 #[cfg(target_os = "linux")]

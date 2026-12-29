@@ -557,9 +557,12 @@ impl AppServer {
     /// - **Graceful shutdown:** `SIGINT`/`SIGTERM` (Unix), `Ctrl-C`/`Ctrl-Break`
     ///   (Windows) or closing the server's terminal stops accepting new
     ///   connections, drains in-flight requests for up to 5 seconds, forces
-    ///   remaining workers to stop, and exits within 10 seconds. A second signal
-    ///   stops immediately. A closed console window on Windows drains for up to 3
-    ///   seconds, since Windows ends the process after 5.
+    ///   remaining workers to stop, and exits within 10 seconds. A closed console
+    ///   window on Windows drains for up to 3 seconds, since Windows ends the
+    ///   process after 5.
+    /// - **Immediate shutdown:** A second `SIGINT`/`SIGTERM` or
+    ///   `Ctrl-C`/`Ctrl-Break` stops at once. Closing the terminal during a
+    ///   shutdown changes nothing.
     /// - **Zero-downtime reload:** On Unix, `SIGHUP` (`kill -HUP <pid>`) rolls
     ///   workers one at a time via
     ///   [`HostControl::roll_workers`](crate::HostControl::roll_workers) so PHP
@@ -616,10 +619,9 @@ impl AppServer {
                 "stopping on {first:?}"
             );
             control.request_shutdown(first.shutdown_request()).await?;
-            let second = async { while signals.next().await == ServerSignal::Reload {} };
             tokio::select! {
                 outcome = &mut finished => return ensure_clean_shutdown(outcome?),
-                () = second => {}
+                () = signals.second_stop(first) => {}
             }
             let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
             control.request_shutdown(forced).await?;

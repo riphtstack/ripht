@@ -1,7 +1,8 @@
 //! `AppServer::run` on Windows. Ctrl-Break to its process group and Ctrl-C on
 //! its own console drain the request in flight, a second one stops at once, and
 //! a script cannot send console events. Closing the console drains the request
-//! in flight and leaves the program time for the code after `run`. The workers
+//! in flight and leaves the program time for the code after `run`, also while
+//! a Ctrl-C already drains it. The workers
 //! of one server share one OPcache, and a server whose executable is a copy at
 //! another path starts beside it.
 //!
@@ -43,6 +44,8 @@ mod windows {
     const DEADLINE: Duration = Duration::from_secs(30);
     /// Windows ends a process 5 s after its console closes.
     const CLOSE_BOUND: Duration = Duration::from_secs(4);
+    /// By then a host has heard that its console closed.
+    const CLOSE_ARRIVES: Duration = Duration::from_millis(500);
     /// What the served program does after `run` returns takes this long.
     const AFTER_RUN: Duration = Duration::from_millis(300);
     /// The status of a process Windows ended for a console event.
@@ -161,6 +164,11 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             project,
         )?;
         scenario(
+            "closing_the_console_after_ctrl_c_lets_the_drain_go_on",
+            closing_the_console_after_ctrl_c_lets_the_drain_go_on,
+            project,
+        )?;
+        scenario(
             "closing_the_console_stops_inside_the_bound",
             closing_the_console_stops_inside_the_bound,
             project,
@@ -236,17 +244,35 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
         host.wait_until_ready()?;
         let held = host.hold("/?hold")?;
-        if !host.send("close")? {
-            host.ensure(
-                std::env::var_os("CI").is_none(),
-                "CI opens closable consoles",
-            )?;
-            eprintln!(
-                "app_server_windows: skipped closing: the host's console has no window to close"
-            );
+        if !host.close_console()? {
             return Ok(());
         }
         host.wait_until_draining()?;
+        host.release()?;
+
+        let response = join(held)?;
+        host.ensure(
+            response == "held",
+            &format!("in-flight request: {response}"),
+        )?;
+        let status = host.exit_within(CLOSE_BOUND)?;
+        host.ensure(
+            status.code() == Some(0) && host.root.join("finished").is_file(),
+            &format!("exit before the code after run finished: {status:?}"),
+        )
+    }
+
+    /// People press Ctrl-C and close the window right away.
+    fn closing_the_console_after_ctrl_c_lets_the_drain_go_on(project: &Path) -> Outcome {
+        let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
+        host.wait_until_ready()?;
+        let held = host.hold("/?hold")?;
+        host.send("ctrl-c")?;
+        host.wait_until_draining()?;
+        if !host.close_console()? {
+            return Ok(());
+        }
+        thread::sleep(CLOSE_ARRIVES);
         host.release()?;
 
         let response = join(held)?;
@@ -266,14 +292,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         host.wait_until_ready()?;
         let held = host.hold("/?hold")?;
         let closed = Instant::now();
-        if !host.send("close")? {
-            host.ensure(
-                std::env::var_os("CI").is_none(),
-                "CI opens closable consoles",
-            )?;
-            eprintln!(
-                "app_server_windows: skipped closing: the host's console has no window to close"
-            );
+        if !host.close_console()? {
             return Ok(());
         }
 
@@ -483,6 +502,21 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             }
             self.ensure(status.success(), &format!("--send {event}: {error}"))?;
             Ok(true)
+        }
+
+        /// `false` when this console has no window to close, which CI's always has.
+        fn close_console(&mut self) -> Outcome<bool> {
+            let closed = self.send("close")?;
+            if !closed {
+                self.ensure(
+                    std::env::var_os("CI").is_none(),
+                    "CI opens closable consoles",
+                )?;
+                eprintln!(
+                    "app_server_windows: skipped closing: the host's console has no window to close"
+                );
+            }
+            Ok(closed)
         }
 
         fn exit_within(&mut self, bound: Duration) -> Outcome<ExitStatus> {

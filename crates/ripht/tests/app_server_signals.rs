@@ -73,6 +73,8 @@ echo getmypid();
 
         sighup_replaces_the_workers_and_never_hastens_a_sigterm(root)?;
         a_closed_terminal_drains_the_server_once(root)?;
+        a_terminal_that_closes_during_a_drain_changes_nothing(root)?;
+        a_second_sigterm_ends_the_drain_of_a_closed_terminal(root)?;
         a_terminal_that_closes_after_sighup_stops_the_server(root)?;
         a_server_started_with_hangups_ignored_outlives_its_terminal(root)?;
         sighup_replaces_the_workers_of_a_background_server(root)?;
@@ -109,15 +111,56 @@ echo getmypid();
 
         drop(window);
         server.signal_group(libc::SIGHUP)?;
-        wait_until("the server closes its port", || {
-            Ok(TcpStream::connect(server.address).is_err())
-        })?;
+        server.wait_until_draining()?;
         server.signal_group(libc::SIGHUP)?;
         thread::sleep(Duration::from_millis(300));
         release(root, held)?;
         server.assert_stopped_cleanly()?;
 
         assert!(server.is_gone(), "a process outlived the server");
+        Ok(())
+    }
+
+    /// People press Ctrl-C and close the window right away.
+    fn a_terminal_that_closes_during_a_drain_changes_nothing(root: &Path) -> Outcome {
+        for stop in [libc::SIGINT, libc::SIGTERM] {
+            let (window, terminal) = open_terminal()?;
+            let mut server = Server::start(root, terminal, libc::SIG_DFL)?;
+            let held = server.hold(root)?;
+
+            server.signal_group(stop)?;
+            server.wait_until_draining()?;
+            drop(window);
+            server.signal_group(libc::SIGHUP)?;
+            thread::sleep(Duration::from_millis(300));
+            release(root, held)?;
+            server.assert_stopped_cleanly()?;
+        }
+        Ok(())
+    }
+
+    fn a_second_sigterm_ends_the_drain_of_a_closed_terminal(root: &Path) -> Outcome {
+        let (window, terminal) = open_terminal()?;
+        let mut server = Server::start(root, terminal, libc::SIG_DFL)?;
+        let held = server.hold(root)?;
+
+        drop(window);
+        server.wait_until_draining()?;
+        server.signal(libc::SIGTERM)?;
+        thread::sleep(Duration::from_millis(300));
+        assert!(server.leader.try_wait()?.is_none(), "one SIGTERM drains");
+        let second = Instant::now();
+        server.signal(libc::SIGTERM)?;
+        wait_until("the server exits", || {
+            Ok(server.leader.try_wait()?.is_some())
+        })?;
+
+        assert!(
+            second.elapsed() < Duration::from_secs(2),
+            "the drain went on"
+        );
+        assert!(held.join().expect("the client thread").is_err());
+        fs::remove_file(root.join("held"))?;
         Ok(())
     }
 
@@ -294,6 +337,12 @@ echo getmypid();
         fn wait_until_replaced(&self, old: &BTreeSet<u32>) -> Outcome {
             wait_until("every worker is replaced", || {
                 Ok(self.workers()?.is_disjoint(old))
+            })
+        }
+
+        fn wait_until_draining(&self) -> Outcome {
+            wait_until("the server closes its port", || {
+                Ok(TcpStream::connect(self.address).is_err())
             })
         }
 

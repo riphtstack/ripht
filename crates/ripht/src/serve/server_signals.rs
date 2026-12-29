@@ -67,8 +67,8 @@ pub enum ServerSignal {
 ///
 /// `SIGHUP` asks for a reload, and is also what closing the server's terminal
 /// sends. A closed terminal stops the server once, however many `SIGHUP`s it
-/// causes. A server that started without a terminal, or with `SIGHUP` ignored
-/// as `nohup` leaves it, always reloads.
+/// causes, and never ends a drain early. A server that started without a
+/// terminal, or with `SIGHUP` ignored as `nohup` leaves it, always reloads.
 pub struct ServerSignals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
@@ -188,6 +188,20 @@ impl ServerSignals {
             hold_console_close();
         }
         ServerSignal::Stop(signal)
+    }
+
+    /// Waits, while a server drains because of `first`, for the signal that
+    /// stops it at once: its second interrupt or `SIGTERM`. A closing terminal
+    /// is not one, before or during the drain.
+    pub async fn second_stop(&mut self, first: StopSignal) {
+        let mut requested = first != StopSignal::TerminalClosed;
+        loop {
+            match self.next().await {
+                ServerSignal::Reload | ServerSignal::Stop(StopSignal::TerminalClosed) => {}
+                ServerSignal::Stop(_) if requested => return,
+                ServerSignal::Stop(_) => requested = true,
+            }
+        }
     }
 }
 

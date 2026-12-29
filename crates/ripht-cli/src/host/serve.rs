@@ -330,11 +330,10 @@ fn run_serve(
                 .await
                 .map_err(stop_error)?;
 
-            let second = async { while signals.next().await == ServerSignal::Reload {} };
             tokio::select! {
                 biased;
                 result = &mut completion => break 'serve result,
-                () = second => {}
+                () = signals.second_stop(signal) => {}
             }
             let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
             let snapshot = control.request_shutdown(forced).await.map_err(stop_error)?;
