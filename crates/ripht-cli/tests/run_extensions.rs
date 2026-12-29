@@ -8,10 +8,10 @@ mod support;
 
 use std::env;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Compiles the probe extension against the prefix's headers into `directory`.
 fn build_probe(directory: &Path) {
@@ -131,33 +131,28 @@ fn the_development_server_takes_the_same_extension_dir() {
         r#"<?php echo ini_get("extension_dir");"#,
     )
     .expect("write index.php");
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("free port")
-        .port();
-    let address = format!("127.0.0.1:{port}");
-    let _server = KillOnDrop(
+    let mut server = KillOnDrop(
         support::isolated_command(
             env!("CARGO_BIN_EXE_ripht"),
             &root.path().join(".ripht-test-home"),
         )
-        .args(["run", "-n", "-S", &address, "-t"])
+        .args(["run", "-n", "-S", "127.0.0.1:0", "-t"])
         .arg(root.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("ripht run -S starts"),
     );
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut stream = loop {
-        match TcpStream::connect(&address) {
-            Ok(stream) => break stream,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => panic!("the server did not listen: {error}"),
-        }
-    };
+    let log = support::lines(server.0.stderr.take().expect("stderr is piped"));
+    let banner = log
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the server says that it started");
+    let address = banner
+        .rsplit_once("http://")
+        .and_then(|(_, address)| address.strip_suffix(") started"))
+        .unwrap_or_else(|| panic!("no address in the banner: {banner}"));
+    let mut stream = TcpStream::connect(address).expect("connect to the server");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("read timeout");

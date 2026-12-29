@@ -16,8 +16,8 @@ use support::{exit_within, finish_within, isolated_command, stock_php};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
-/// Runs `script` with stdout on a pipe whose reader takes one line and closes.
-/// Returns the line, the exit code, and stderr.
+/// Runs `script` with stdout on a pipe whose reader takes one line, closes, and
+/// then creates the file `closed` beside the script. Returns the line, the exit code, and stderr.
 fn run_until_the_reader_closes(script: &str) -> (String, Option<i32>, String) {
     let root = tempfile::tempdir().expect("temporary application directory");
     let path = root.path().join("main.php");
@@ -35,11 +35,13 @@ fn run_until_the_reader_closes(script: &str) -> (String, Option<i32>, String) {
     .stderr(Stdio::piped())
     .spawn()
     .expect("ripht run starts");
+    let closed = root.path().join("closed");
     let (sender, first) = mpsc::channel();
     thread::spawn(move || {
         let mut line = String::new();
         // The reader is dropped here: every later write fails with EPIPE.
         let _ = BufReader::new(reader).read_line(&mut line);
+        std::fs::write(closed, "").expect("say that the reader is closed");
         let _ = sender.send(line);
     });
     let Ok(first_line) = first.recv_timeout(DEADLINE) else {
@@ -67,7 +69,8 @@ fn a_closed_stdout_reader_ends_the_script_with_255() {
 #[test]
 fn a_script_ignoring_the_abort_exits_with_its_own_status() {
     let (first_line, code, stderr) = run_until_the_reader_closes(
-        "<?php ignore_user_abort(true); echo \"first\\n\"; usleep(300000); \
+        "<?php ignore_user_abort(true); echo \"first\\n\"; \
+         while (!file_exists(__DIR__ . '/closed')) { usleep(5000); clearstatcache(); } \
          for ($i = 0; $i < 64; $i++) { echo str_repeat('x', 1024), \"\\n\"; } exit(3);",
     );
 

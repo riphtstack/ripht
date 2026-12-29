@@ -53,7 +53,7 @@ fn handoff_keeps_an_unregistered_build_leased_and_hides_the_descriptor() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let reached = pause.join("reached");
     while !fs::read_to_string(&reached).is_ok_and(|generation| generation == id.as_str()) {
         assert!(

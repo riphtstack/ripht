@@ -188,7 +188,7 @@ exec /bin/cat
         .spawn()
         .unwrap();
     let pid = child.id().to_string();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if fs::read_to_string(&ready).is_ok_and(|value| value.trim() == pid) {
             kill(Pid::from_raw(child.id() as i32), Signal::SIGINT).unwrap();

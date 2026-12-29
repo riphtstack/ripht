@@ -312,10 +312,10 @@ impl Server {
                 // which would ignore the timeouts and drop half-received requests.
                 stream.set_nonblocking(false).unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .set_read_timeout(Some(Duration::from_secs(30)))
                     .unwrap();
                 stream
-                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .set_write_timeout(Some(Duration::from_secs(30)))
                     .unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut request = String::new();

@@ -52,6 +52,21 @@ function nextFrame(int $handle, string &$buffer): ?string
     return null;
 }
 
+/** What `stty -a` reports once the terminal takes whole lines, or no longer does, or after 5 s. */
+function terminalModes(bool $wholeLines): string
+{
+    $deadline = microtime(true) + 5.0;
+    do {
+        $modes = (string) shell_exec('stty -a 2>&1');
+        $isDone = str_contains($modes, '-icanon') !== $wholeLines;
+        if (!$isDone) {
+            usleep(10_000);
+        }
+    } while (!$isDone && microtime(true) < $deadline);
+
+    return $modes;
+}
+
 $config = json_decode((string) file_get_contents(__DIR__ . '/session-config.json'), true);
 $config['mode'] = 'alt';
 
@@ -67,10 +82,9 @@ if (($open['ok'] ?? false) === true) {
         'v' => 3,
         'elements' => [['kind' => 'message', 'tone' => 'success', 'text' => 'PTY-PROOF', 'hint' => null]],
     ], JSON_THROW_ON_ERROR));
-    usleep(300_000);
-    $during = (string) shell_exec('stty -a 2>&1');
+    $during = terminalModes(wholeLines: false);
     ripht_fd_close($handle);
-    usleep(300_000);
+    terminalModes(wholeLines: true);
 }
 
 $child = null;
