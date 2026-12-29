@@ -359,7 +359,7 @@ pub(crate) fn spawn_child(
         Some(child) => child,
         None => launch(
             &preamble(state, fingerprints, program)?,
-            Launch::Managed,
+            false,
             &state
                 .environment
                 .get()
@@ -422,7 +422,7 @@ pub(super) fn refill(facts: &ProcessFacts) {
         let env = std::sync::Arc::clone(env);
         let directory = state.directory.get().cloned();
 
-        pool.refill(move || launch(&bytes, Launch::Spare, &env, directory.as_deref()));
+        pool.refill(move || launch(&bytes, true, &env, directory.as_deref()));
     }
 }
 
@@ -471,24 +471,15 @@ fn environment(state: &ForkState) -> Environment {
         .collect()
 }
 
-enum Launch {
-    Managed,
-    #[cfg(feature = "serve")]
-    Spare,
-}
-
+/// Starts a child. A `spare` one boots and then waits for the byte that hands it to a
+/// task.
 fn launch(
     preamble: &[u8],
-    mode: Launch,
+    spare: bool,
     inherited: &Environment,
     directory: Option<&Path>,
 ) -> Result<Child, String> {
     let exe = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
-    let spare = match mode {
-        #[cfg(feature = "serve")]
-        Launch::Spare => true,
-        Launch::Managed => false,
-    };
     let (socket, child_end) = Reactor::child_sockets(preamble)?;
     let owner = std::process::id().to_string();
     let spawned = platform::spawn(
