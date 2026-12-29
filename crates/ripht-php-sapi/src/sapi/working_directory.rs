@@ -1,4 +1,4 @@
-//! The folder the process is in between requests.
+//! The directory the process is in between requests.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 
-/// Opens a folder to enter it, which needs no permission to list it.
+/// Opens a directory to enter it, which needs no permission to list it.
 #[cfg(target_os = "macos")]
 const ENTER_ONLY: libc::c_int = libc::O_SEARCH;
 #[cfg(target_os = "linux")]
@@ -23,25 +23,25 @@ const FILE_SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
 #[cfg(windows)]
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
-/// A folder held open, so that the process can go back to it.
+/// A directory held open, so that the process can go back to it.
 ///
-/// On Unix the open folder is the way back, whatever happens to its path. On
-/// Windows it goes by path, and the open folder keeps the path valid: opened
+/// On Unix the open directory is the way back, whatever happens to its path. On
+/// Windows it goes by path, and the open directory keeps the path valid: opened
 /// without `FILE_SHARE_DELETE`, it can't be renamed or deleted. Windows itself
-/// holds only the current folder that way, which a script's folder replaces.
-pub(crate) struct ProcessFolder {
+/// holds only the current directory that way, which a script's directory replaces.
+pub(crate) struct WorkingDirectory {
     #[cfg_attr(windows, expect(dead_code, reason = "held open"))]
-    folder: File,
+    directory: File,
     #[cfg(windows)]
     path: std::path::PathBuf,
 }
 
-impl ProcessFolder {
-    /// The folder the process is in.
+impl WorkingDirectory {
+    /// The directory the process is in.
     ///
     /// # Errors
     ///
-    /// Returns the system's error when the process could not enter the folder
+    /// Returns the system's error when the process could not enter the directory
     /// again.
     pub(crate) fn current() -> io::Result<Self> {
         let mut options = OpenOptions::new();
@@ -56,21 +56,21 @@ impl ProcessFolder {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
 
         Ok(Self {
-            folder: options.open(".")?,
+            directory: options.open(".")?,
             #[cfg(windows)]
             path: std::env::current_dir()?,
         })
     }
 
-    /// Puts the process in this folder.
+    /// Puts the process in this directory.
     ///
     /// # Errors
     ///
-    /// Returns the system's error, as when the folder's permissions changed.
+    /// Returns the system's error, as when the directory's permissions changed.
     pub(crate) fn enter(&self) -> io::Result<()> {
         #[cfg(unix)]
-        // SAFETY: `folder` is an open descriptor.
-        if unsafe { libc::fchdir(self.folder.as_raw_fd()) } != 0 {
+        // SAFETY: `directory` is an open descriptor.
+        if unsafe { libc::fchdir(self.directory.as_raw_fd()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         #[cfg(windows)]

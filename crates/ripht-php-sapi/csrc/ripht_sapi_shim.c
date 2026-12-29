@@ -748,8 +748,8 @@ void ripht_sapi_set_skip_shebang(uint8_t skip) {
     CG(skip_shebang) = skip != 0;
 }
 
-/* Rust (`process_folder.rs`) changes the folder instead: PHP goes back by path,
- * and a folder can lose its path while the script runs. */
+/* Rust (`working_directory.rs`) changes the directory instead: PHP goes back by
+ * path, and a directory can lose its path while the script runs. */
 void ripht_sapi_disable_script_chdir(void) {
     SG(options) |= SAPI_OPTION_NO_CHDIR;
 }

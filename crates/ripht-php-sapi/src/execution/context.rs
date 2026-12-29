@@ -97,7 +97,7 @@ pub struct ExecutionContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRouter {
     /// Path to the router PHP script, which runs in the process's current
-    /// folder.
+    /// directory.
     pub script: PathBuf,
     /// When `true`, execute [`ExecutionContext::script_path`] if the router
     /// returns `false`; when `false`, leave the declined request to the host.
@@ -266,15 +266,15 @@ impl ExecutionContext {
                     .as_deref()
                     .unwrap_or(&self.script_path),
             )?,
-            folder: absolute
+            directory: absolute
                 .as_deref()
                 .and_then(Path::parent)
-                .map(|folder| php_path(folder).into_owned()),
+                .map(|directory| php_path(directory).into_owned()),
         })
     }
 
     /// `None` when only a relative path leads to the script: an absolute one
-    /// can be too long, or pass a folder the process may not enter.
+    /// can be too long, or pass a directory the process may not enter.
     fn absolute_script_path(&self) -> Option<PathBuf> {
         let absolute = std::path::absolute(&self.script_path).ok()?;
 
@@ -300,8 +300,8 @@ impl ExecutionContext {
 pub(crate) struct PrimaryScript {
     /// The path PHP opens.
     pub(crate) path: CString,
-    /// The folder a web request runs it in; `None` for the process's own.
-    pub(crate) folder: Option<PathBuf>,
+    /// The directory a web request runs it in; `None` for the process's own.
+    pub(crate) directory: Option<PathBuf>,
 }
 
 /// Each name and value as a C string; `refused` names the first pair holding
@@ -382,7 +382,10 @@ mod tests {
             .expect("the script");
 
         assert_eq!(script.path.as_bytes(), br"\\files\app\index.php");
-        assert_eq!(script.folder.as_deref(), Some(Path::new(r"\\files\app")));
+        assert_eq!(
+            script.directory.as_deref(),
+            Some(Path::new(r"\\files\app"))
+        );
     }
 
     #[test]

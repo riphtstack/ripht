@@ -816,7 +816,7 @@ impl Executor {
                     ffi::ripht_sapi_execute_router(router_cstr.as_ptr());
                 drop(handoff);
                 // As php -S, which undoes the router's own `chdir()`.
-                let _ = ctx.leave_script_folder();
+                let _ = ctx.leave_script_directory();
                 ctx.router_declined
                     .set(declined);
                 if declined && !router.runs_script_on_decline {
@@ -831,7 +831,7 @@ impl Executor {
         Ok(())
     }
 
-    /// Runs `script` as the request's primary script, in its folder.
+    /// Runs `script` as the request's primary script, in its directory.
     unsafe fn run_primary_script(script: &PrimaryScript, ctx: &ServerContext) {
         // SAFETY: The caller owns the initialized engine and active request.
         // `script` and the stack-local file handle live through every
@@ -847,13 +847,13 @@ impl Executor {
 
             ffi::ripht_sapi_disable_script_chdir();
             ffi::ripht_sapi_script_arming();
-            if let Some(folder) = &script.folder {
-                ctx.enter_script_folder(folder);
+            if let Some(directory) = &script.directory {
+                ctx.enter_script_directory(directory);
             }
             let handoff = super::EngineHandoff::begin();
             let _ = ffi::php_execute_script(&mut file_handle);
             drop(handoff);
-            let _ = ctx.leave_script_folder();
+            let _ = ctx.leave_script_directory();
             ffi::zend_destroy_file_handle(&mut file_handle);
         }
     }
@@ -1198,7 +1198,7 @@ impl RequestGuard {
                 RequestEnd::NotStarted => {}
             }
             // A shutdown function or a destructor can change it once more.
-            let left_script_folder = (*ctx_ptr).leave_script_folder();
+            let left_script_directory = (*ctx_ptr).leave_script_directory();
             ffi::ripht_tracer_forget_request_fibers();
             debug_assert!(
                 !ffi::ripht_bailout_latched(),
@@ -1234,14 +1234,14 @@ impl RequestGuard {
 
             // Last, so that a subscriber finds the engine between requests.
             #[cfg(feature = "tracing")]
-            if let Err(error) = left_script_folder {
+            if let Err(error) = left_script_directory {
                 error!(
                     %error,
-                    "the process can't go back to the folder it was in before the request"
+                    "the process can't go back to the directory it was in before the request"
                 );
             }
             #[cfg(not(feature = "tracing"))]
-            let _ = left_script_folder;
+            let _ = left_script_directory;
 
             (server_ctx, exit_status)
         }

@@ -25,8 +25,8 @@ use crate::execution::{
     ResponseSink, SinkResult,
 };
 use crate::sapi::ServerVarsCString;
-use crate::sapi::process_folder::ProcessFolder;
 use crate::sapi::response::{BufferedResponseSink, ResponseLifecycle};
+use crate::sapi::working_directory::WorkingDirectory;
 
 /// Bytes a buffered response reserves up front, and has free after it grows.
 const OUTPUT_BUFFER_CAPACITY: usize = 64 * 1024;
@@ -223,9 +223,9 @@ pub struct ServerContext {
     /// `getmyinode()`, `get_current_user()`), for
     /// `SG(request_info).path_translated`.
     pub path_translated: CString,
-    /// The folder the process was in when a web request began. `None` for a CLI
-    /// request, or when the process could not enter that folder again.
-    process_folder: Option<ProcessFolder>,
+    /// The directory the process was in when a web request began. `None` for a
+    /// CLI request, or when the process could not enter that directory again.
+    working_directory: Option<WorkingDirectory>,
     status_code: Cell<u16>,
     response: ResponseLifecycle,
     receiver: RefCell<Receiver>,
@@ -316,7 +316,7 @@ impl ServerContext {
     ) -> Self {
         Self {
             path_translated: CString::default(),
-            process_folder: None,
+            working_directory: None,
             post_data: Vec::new(),
             post_position: Cell::new(0),
             status_code: Cell::new(200),
@@ -429,19 +429,22 @@ impl ServerContext {
         to_copy
     }
 
-    /// Puts the process in a web request's script folder, if it can come back.
-    pub(crate) fn enter_script_folder(&self, folder: &Path) {
-        if self.process_folder.is_some() {
-            // PHP, too, runs a script whose folder it can't enter.
-            let _ = std::env::set_current_dir(folder);
+    /// Puts the process in a web request's script directory, if it can come back.
+    pub(crate) fn enter_script_directory(&self, directory: &Path) {
+        if self
+            .working_directory
+            .is_some()
+        {
+            // PHP, too, runs a script whose directory it can't enter.
+            let _ = std::env::set_current_dir(directory);
         }
     }
 
-    /// Puts the process back in the folder it was in before a web request.
-    pub(crate) fn leave_script_folder(&self) -> io::Result<()> {
-        self.process_folder
+    /// Puts the process back in the directory it was in before a web request.
+    pub(crate) fn leave_script_directory(&self) -> io::Result<()> {
+        self.working_directory
             .as_ref()
-            .map_or(Ok(()), ProcessFolder::enter)
+            .map_or(Ok(()), WorkingDirectory::enter)
     }
 
     /// Runs `step`, then the steps PHP took inside it. Returns whether the
@@ -962,7 +965,7 @@ impl ServerContext {
         self.router = ctx.router;
         self.vars = Some(strings.vars);
         if !self.is_cli() {
-            self.process_folder = ProcessFolder::current().ok();
+            self.working_directory = WorkingDirectory::current().ok();
         }
         self.env_vars = strings.env_vars;
         self.ini_overrides = strings.ini_overrides;
