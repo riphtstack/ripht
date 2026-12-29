@@ -525,7 +525,7 @@ impl Reactor {
                 .get(&id)
                 .ok_or_else(|| "unknown_handle".to_string())?;
             #[cfg(target_os = "macos")]
-            if !reactor.non_socket.contains(&id) {
+            if max > 0 && !reactor.non_socket.contains(&id) {
                 sys::unix::wait_for_data(fd, limit).map_err(|error| format!("read: {error}"))?;
             }
             let len = max.min(READ_CAP);
