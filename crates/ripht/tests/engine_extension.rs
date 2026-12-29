@@ -375,7 +375,7 @@ fn a_failure_that_names_its_extension_is_not_wrapped_again() {
 /// Declares `Host` twice and `PhpNative`, and keeps what its registry says.
 #[cfg(all(feature = "serve", feature = "native"))]
 #[derive(Clone, Default)]
-struct Curious(Arc<Mutex<Option<(ExtensionName, Vec<Capability>)>>>);
+struct Curious(Arc<Mutex<String>>);
 
 #[cfg(all(feature = "serve", feature = "native"))]
 impl Extension for Curious {
@@ -387,8 +387,8 @@ impl Extension for Curious {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        let declared = registry.capabilities().iter().collect();
-        *self.0.lock().expect("lock") = Some((registry.extension().clone(), declared));
+        let declared: Vec<Capability> = registry.capabilities().iter().collect();
+        *self.0.lock().expect("lock") = format!("{}: {declared:?}", registry.extension());
 
         Ok(())
     }
@@ -401,11 +401,8 @@ fn a_registry_tells_an_extension_its_name_and_declared_capabilities() {
     set_of([curious.clone()]).build().expect("the set builds");
 
     assert_eq!(
-        curious.0.lock().expect("lock").take(),
-        Some((
-            name("curious"),
-            vec![Capability::Host, Capability::PhpNative]
-        ))
+        *curious.0.lock().expect("lock"),
+        "curious: [Host, PhpNative]"
     );
 }
 
