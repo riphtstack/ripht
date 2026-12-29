@@ -269,7 +269,7 @@ fn path_exists(path: &Path) -> Result<bool, Box<Problem>> {
 fn failure(error: &io::Error) -> Box<Problem> {
     Box::new(Problem::io(
         CliProblemCode::BundledPhpFailed,
-        "Ripht could not set up the PHP build that came with it.",
+        "Ripht could not set up its bundled PHP build.",
         error,
     ))
 }

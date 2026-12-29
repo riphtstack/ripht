@@ -187,7 +187,7 @@ fn lint_each(
         };
         match lint
             .prepare()
-            .and_then(|prepared| prepared.execute_to_stdout_without_limit())
+            .and_then(|prepared| prepared.execute_to_stdout_without_timeout())
         {
             Ok(result) => {
                 if result.exit_status() != 0 {
@@ -415,7 +415,7 @@ pub(super) fn execute_arguments(
                 process.child_boot(ChildBoot::new(autoload, entry).unlimited())?;
             }
 
-            prepared.execute_to_stdout_without_limit()
+            prepared.execute_to_stdout_without_timeout()
         }
     };
 

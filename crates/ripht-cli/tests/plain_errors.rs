@@ -189,7 +189,7 @@ fn a_refused_build_name_comes_with_the_whole_rule() {
 
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
-        "error: 'builtin' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.\n"
+        "error: 'builtin' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes, or underscores, starting with a letter or number, and not `builtin`.\n"
     );
 }
 
