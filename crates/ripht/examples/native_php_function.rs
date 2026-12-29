@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use ripht::Engine;
 use ripht::PhpValue;
 use ripht::advanced::execution::SapiConfig;
-use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
+use ripht::advanced::execution::native::{
+    self, ArgInfo, Function, NativeType, ReturnValue, ZvalRef,
+};
 use ripht::execution::WebRequest;
 
 unsafe extern "C" fn zif_ripht_content_hash(
@@ -20,9 +22,7 @@ unsafe extern "C" fn zif_ripht_content_hash(
     // `invoke` validates them and contains Rust panics.
     let _ = unsafe {
         native::invoke(execute_data, return_value, |call| {
-            let Some(value) = call.arg_string(1) else {
-                return Ok(PhpValue::Null);
-            };
+            let value = call.typed_arg(1, ZvalRef::bytes)?;
 
             let hash = value.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
                 (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)

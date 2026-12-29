@@ -5,7 +5,7 @@
 use std::os::raw::c_void;
 
 use ripht_php_sapi::native::{
-    ArgInfo, Function, NativeType, PhpValue, ReturnValue,
+    ArgInfo, Function, NativeType, PhpValue, ReturnValue, ZvalRef,
 };
 use ripht_php_sapi::{Engine, SapiConfig, WebRequest, native};
 
@@ -17,9 +17,7 @@ unsafe extern "C" fn zif_ripht_content_hash(
     // `invoke` validates them and contains all Rust panics.
     let _ = unsafe {
         native::invoke(execute_data, return_value, |call| {
-            let Some(value) = call.arg_string(1) else {
-                return Ok(PhpValue::Null);
-            };
+            let value = call.typed_arg(1, ZvalRef::bytes)?;
 
             let hash =
                 value
