@@ -31,7 +31,7 @@ fn main() -> ripht::Result<()> {
 | `.write_timeout(d)` | 60 s | A client that reads no response bytes for `d` is disconnected. Every write that completes starts the time over, and a request that waits for PHP, such as a quiet event stream, is never closed |
 | `.max_connections(n)` | 1,024, plus one for each held stream the server allows | At most `n` client connections are open at once, held streams included. When they are all taken, the one idle longest closes to make room; if none is idle, new ones wait in the system's queue |
 | `.request_body_limit(n)` | 128 MiB, which is the maximum | A request body over `n` bytes gets `413` |
-| `.request_body_budget(n)` | 4× the limit | The bytes all request bodies share while they arrive. One that needs more gets `503`. A budget below the limit counts as the limit |
+| `.request_body_budget(n)` | 4× the limit | The bytes all request bodies share while arriving. One that needs more gets `503`. A budget below the limit counts as the limit |
 | `.request_body_timeout(d)` | 60 s | A request body that sends nothing for `d` gets `408` |
 | `.response_buffer_limit(n)` | 128 MiB, which is the maximum | PHP's response over `n` bytes is replaced with `502`. [Streams](#server-sent-events) are not buffered |
 | `.response_buffer_budget(n)` | 4× the limit | The bytes all buffered responses share. One that needs more is replaced with `503`. A budget below the limit counts as the limit |
@@ -284,7 +284,7 @@ A roll picks up what PHP reads when it starts:
 | the realpath cache | `ripht.toml`, `.env` and `composer.json` |
 | the release that a link in the app's path names. Give the server the link's path (`ripht serve /srv/app/current`): started from inside the directory with `.`, it can't see the link | |
 
-With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error. After a failed roll the server keeps serving the current release until the next one, unless a new worker was already ready. A roll also starts missing workers without waiting for the next try.
+With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error. A roll also ends with an error when a new worker exits before its first request. After a failed roll the server keeps serving the current release until the next one, unless a new worker was already ready. A roll also starts missing workers without waiting for the next try.
 
 In a Tokio program, `roll_workers` on the server's control rolls and returns what happened:
 

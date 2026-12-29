@@ -109,4 +109,4 @@ The [`tally` example](https://github.com/riphtstack/ripht/tree/main/crates/ripht
 
 ## App bundles
 
-To move the app as one file, `ripht app pack --output hello.bundle hello` writes the app directory, not the executable, as one deterministic archive, and `ripht app unpack --cache DIR hello.bundle` extracts it on the server. Ship the executable beside it.
+To move the app as one file, `ripht app pack --output hello.bundle hello` writes the app directory, not the executable, as one deterministic archive, and `ripht app unpack --cache DIR hello.bundle` extracts it on the server. Ship the executable beside it. `.git` stays out. Files that usually contain secrets are packed, and a warning names them: `.env`, `.env.*` (`.env.example` and `.env.dist` are fine) and Composer's `auth.json`.

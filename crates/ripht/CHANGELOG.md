@@ -208,8 +208,8 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
 - `CommandStartup::sapi_config` sets `implicit_flush = 1` at startup and leaves
   `output_buffering` to `php.ini` and `-d`.
 - A write timeout of zero is `ServeErrorKind::Pool` instead of `Host`.
-- `ServeErrorKind::RuntimeIdentityMismatch` says "does not match the PHP
-  build's" and names both values.
+- `ServeErrorKind::RuntimeIdentityMismatch` names both values, the
+  application's and the PHP build's.
 
 ### Fixed
 

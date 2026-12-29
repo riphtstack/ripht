@@ -91,8 +91,8 @@
 - `ripht run` runs a script from a pipe, a FIFO or `/dev/stdin`, such as
   `ripht run <(…)`.
 - `ripht run --help` lists Ripht's own options.
-- `ripht serve` and `ripht doctor` warn about `RIPHT_` variables that Ripht does
-  not read.
+- `ripht serve` and `ripht doctor` warn about unknown environment variables that
+  start with `RIPHT_APP_`, `RIPHT_PHP_` or `RIPHT_SERVE_`.
 - JSON keys: `builds[].made_by_newer_ripht` in `ripht builds --json`,
   `downloads` and `leftovers[].detail` in `ripht clean --json`, `build_store` in
   `ripht use --json`, and `unknown_variables` in `ripht doctor --json`.
@@ -126,8 +126,12 @@
   path when the public directory or front controller cannot be served.
   `ripht serve` also names an address in use and a worker program it cannot
   start.
-- Errors name the path that failed, and `RIPHT_DEBUG=1` shows their technical
-  cause.
+- Errors name the file or directory that failed, and most say why without
+  `RIPHT_DEBUG=1`. For a mistake in a settings file, they give the line.
+- Usage errors show backslashes and accented letters as typed, say when a flag
+  was given twice, and name both flags when two exclude each other.
+- `ripht app pack` leaves `.git` out, and warns about packed files that usually
+  contain secrets, such as `.env`.
 - Every command that needs your home directory reports a missing or relative one
   as `php_home_unavailable` and names `RIPHT_HOME`.
 
@@ -148,6 +152,10 @@
   from a deleted directory.
 - `ripht run -S … -v`, `-i` and `-m` print and exit, `-t` is accepted without
   `-S`, and `--trace` with `-S` says that tracing needs a PHP program.
+- `ripht run` waits for a slow reader of its output as long as php does. It
+  could end after 30 seconds.
+- `ripht use` keeps the comments, blank lines and line endings of `ripht.toml`
+  and `.cargo/config.toml`.
 - `ripht run --config FILE` reads that file, and a missing one is named.
 - `ripht serve` accepts `extension` and `zend_extension` in `[php.ini]` and
   `-d`.
@@ -171,8 +179,8 @@
   Composer starts. On macOS and Linux it keeps running.
 - `ripht doctor` and `ripht ext check` go on after a `SIGINT`, `SIGTERM` or
   `SIGHUP` that was ignored when they started.
-- `ripht serve` prints why it could not start even with logging off, and as JSON
-  with `--log-format json`.
+- `ripht serve` prints why it could not start: as JSON with `--log-format json`,
+  and as plain text with `--log-level off`.
 - `ripht doctor` prints only its report on standard output. What the application
   prints goes to standard error.
 - `ripht use` waits up to 30 seconds for a new PHP build's first start, since
