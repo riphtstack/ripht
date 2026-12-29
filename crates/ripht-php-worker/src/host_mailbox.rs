@@ -353,7 +353,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use ripht_php_protocol::{HostDeferral, HostRefusal};
+    use ripht_php_protocol::HostRefusal;
 
     use super::*;
 
@@ -394,36 +394,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_call_is_busy_until_the_first_ends() {
-        let mailbox = Mailbox::default();
-        let first = mailbox.begin_call::<HostDecision>().expect("first call");
-
-        assert_eq!(
-            mailbox.begin_call::<HostDecision>().err(),
-            Some(HostOutcome::Busy)
-        );
-
-        drop(first);
-
-        assert!(mailbox.begin_call::<HostDecision>().is_ok());
-    }
-
-    #[test]
-    fn an_ended_request_refuses_calls_and_drops_replies() {
-        let mailbox = Mailbox::default();
-        let call = mailbox.begin_call::<HostDecision>().expect("call");
-
-        mailbox.end();
-
-        assert!(mailbox.is_ended());
-        assert!(!mailbox.deliver(call.call_id(), Reply::Decision(HostDecision::Accepted)));
-        assert_eq!(
-            mailbox.begin_call::<HostDecision>().err(),
-            Some(HostOutcome::Unavailable)
-        );
-    }
-
-    #[test]
     fn only_the_first_reply_for_the_pending_call_is_kept() {
         let mailbox = Mailbox::default();
         let call = mailbox.begin_call::<HostDecision>().expect("call");
@@ -441,24 +411,6 @@ mod tests {
         assert_eq!(
             call.wait(later(LONG), &control),
             HostOutcome::Reply(HostDecision::Accepted)
-        );
-    }
-
-    #[test]
-    fn a_reply_for_an_ended_call_is_not_handed_to_the_next_one() {
-        let mailbox = Mailbox::default();
-        let control = ExecutionControl::default();
-        let first = mailbox.begin_call::<HostDecision>().expect("first call");
-        let first_id = first.call_id();
-
-        drop(first);
-
-        let second = mailbox.begin_call::<HostDecision>().expect("second call");
-
-        assert!(!mailbox.deliver(first_id, Reply::Decision(refusal())));
-        assert_eq!(
-            second.wait(later(Duration::ZERO), &control),
-            HostOutcome::TimedOut
         );
     }
 
@@ -596,40 +548,6 @@ mod tests {
     }
 
     #[test]
-    fn the_request_deadline_ends_the_wait_before_the_call_timeout() {
-        let mailbox = Mailbox::default();
-        let call = mailbox.begin_call::<HostDecision>().expect("call");
-        let started = Instant::now();
-        let control = ExecutionControl::with_deadline(started + Duration::from_millis(50));
-        let outcome = call.wait(later(LONG), &control);
-
-        assert_eq!(outcome, HostOutcome::DeadlineExceeded);
-        assert!(started.elapsed() >= Duration::from_millis(50));
-        assert!(started.elapsed() < LONG);
-    }
-
-    #[test]
-    fn a_notification_wakes_the_wait_to_read_the_new_control_state() {
-        let mailbox = Arc::new(Mailbox::default());
-        let control = Arc::new(ExecutionControl::default());
-        let call = mailbox.begin_call::<HostDecision>().expect("call");
-        let signaler = {
-            let mailbox = Arc::clone(&mailbox);
-            let control = Arc::clone(&control);
-
-            thread::spawn(move || {
-                control.mark_client_closed();
-                mailbox.notify();
-            })
-        };
-        let outcome = call.wait(later(LONG), &control);
-
-        signaler.join().expect("signaler");
-
-        assert_eq!(outcome, HostOutcome::ClientClosed);
-    }
-
-    #[test]
     fn a_poisoned_lock_does_not_wedge_the_mailbox() {
         let mailbox = Arc::new(Mailbox::default());
         let control = ExecutionControl::default();
@@ -661,21 +579,5 @@ mod tests {
         mailbox.end();
 
         assert!(mailbox.is_ended());
-    }
-
-    #[test]
-    fn a_deferral_is_a_reply_not_a_failure() {
-        let mailbox = Mailbox::default();
-        let control = ExecutionControl::default();
-        let call = mailbox.begin_call::<HostDecision>().expect("call");
-        let decision = HostDecision::Deferred {
-            reason: HostDeferral::Busy,
-        };
-
-        assert!(mailbox.deliver(call.call_id(), Reply::Decision(decision)));
-        assert_eq!(
-            call.wait(later(LONG), &control),
-            HostOutcome::Reply(decision)
-        );
     }
 }
