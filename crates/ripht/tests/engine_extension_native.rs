@@ -680,16 +680,7 @@ mod host_control {
 
     #[test]
     fn registers_exactly_the_three_host_functions_in_order() {
-        assert_eq!(function_names(&host_control()), NAMES);
-    }
-
-    #[test]
-    fn every_function_takes_no_arguments() {
-        let registered = host_control();
-
-        for function in native_functions(&registered) {
-            assert_eq!(function.num_args(), 0, "{:?}", function.name());
-        }
+        assert_eq!(owned_names(&host_control()), NAMES);
     }
 
     #[test]
@@ -721,7 +712,7 @@ mod host_control {
             .build()
             .expect("an empty set builds");
 
-        assert!(native_functions(&registered).is_empty());
+        assert!(owned_native_functions(&registered).is_empty());
         assert_eq!(worker_fingerprint(&registered), "");
     }
 

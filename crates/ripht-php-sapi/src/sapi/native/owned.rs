@@ -146,8 +146,9 @@ impl OwnedFunction {
     }
 
     /// Like [`OwnedFunction::throwing`], except PHP first checks argument
-    /// counts and coerces/validates scalar parameters using the calling file's
-    /// `strict_types` rules before invoking `handler`.
+    /// counts, coerces/validates scalar parameters using the calling file's
+    /// `strict_types` rules and validates array parameters before invoking
+    /// `handler`.
     ///
     /// PHP code a coercion runs, such as an object's `__toString()`, cannot
     /// switch fibers: `Fiber::start()`, `suspend()`, `resume()` and `throw()`

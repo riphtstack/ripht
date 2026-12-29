@@ -86,6 +86,14 @@ const CASES: &[Case] = &[
         every_optional_parameter_has_a_default,
     ),
     (
+        "wrong_arguments_throw_what_php_throws",
+        wrong_arguments_throw_what_php_throws,
+    ),
+    (
+        "only_names_that_are_not_utf8_throw",
+        only_names_that_are_not_utf8_throw,
+    ),
+    (
         "preamble_is_consumed_before_php_reads",
         preamble_is_consumed_before_php_reads,
     ),
@@ -665,6 +673,132 @@ echo json_encode(['count' => count($natives), 'optional' => $optional]);"#,
                 },
             }),
         || format!("unexpected parameters: {natives}"),
+    )
+}
+
+/// A wrong, missing or extra argument throws what a PHP function with the same
+/// parameter throws, and the caller's `strict_types` decides what is converted.
+fn wrong_arguments_throw_what_php_throws(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let outcomes = run_json(
+        r#"$calls = <<<'CALLS'
+return [
+    'int' => [fn () => ripht_fd_read('x', 10), fn () => intdiv('x', 10)],
+    'int as a string' => [fn () => ripht_fd_read('5', 10), fn () => intdiv('5', 10)],
+    'missing' => [fn () => ripht_fd_read(1), fn () => intdiv(1)],
+    'extra' => [fn () => ripht_fd_read(1, 10, 1), fn () => intdiv(1, 10, 1)],
+    'string' => [fn () => ripht_duplex_open([]), fn () => strlen([])],
+    'string as an int' => [fn () => ripht_duplex_open(5), fn () => strlen(5)],
+    'bool' => [fn () => ripht_fd_arm(1, [], true), fn () => var_export(1, [])],
+    '?int' => [fn () => ripht_fd_poll('x'), fn () => mt_srand('x')],
+    'array' => [fn () => ripht_process_run('x'), fn () => array_sum('x')],
+];
+CALLS;
+$outcome = static function (Closure $call): string {
+    try {
+        $call();
+    } catch (Throwable $error) {
+        return get_class($error) . ': ' . $error->getMessage();
+    }
+
+    return 'accepted';
+};
+$unnamed = static fn (string $outcome): string => preg_replace('/\w+\(\)|\(\$\w+\)/', '', $outcome);
+$different = [];
+foreach (['', 'declare(strict_types=1);'] as $types) {
+    foreach (eval($types . $calls) as $case => [$ripht, $php]) {
+        [$ripht, $php] = [$outcome($ripht), $outcome($php)];
+        if ($unnamed($ripht) !== $unnamed($php)) {
+            $different["$types $case"] = [$ripht, $php];
+        }
+    }
+}
+$uncounted = [];
+foreach (get_defined_functions()['internal'] as $name) {
+    if (str_starts_with($name, 'ripht_')) {
+        $arguments = array_fill(0, (new ReflectionFunction($name))->getNumberOfParameters() + 1, null);
+        $ended = $outcome(fn () => $name(...$arguments));
+        if (!str_starts_with($ended, "ArgumentCountError: $name() expects ")) {
+            $uncounted[$name] = $ended;
+        }
+    }
+}
+echo json_encode([
+    'named' => $outcome(fn () => ripht_fd_read('x', 10)),
+    'different' => $different,
+    'uncounted' => $uncounted,
+]);"#,
+    )?;
+
+    ensure(
+        outcomes
+            == serde_json::json!({
+                "named": "TypeError: ripht_fd_read(): Argument #1 ($handle) must be of type int, string given",
+                "different": [],
+                "uncounted": [],
+            }),
+        || format!("unexpected outcomes: {outcomes:#}"),
+    )
+}
+
+/// A name the program chose throws `ValueError` when it is not UTF-8. A token or a
+/// fingerprint is a value to check, so it is refused as any other wrong one.
+fn only_names_that_are_not_utf8_throw(process: EngineProcess) -> CaseResult {
+    process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
+    process.start(cli_config())?;
+
+    let outcomes = run_json(
+        r#"$outcome = static function (Closure $call): string {
+    try {
+        return $call()['reason'] ?? 'accepted';
+    } catch (Throwable $error) {
+        return get_class($error) . ': ' . $error->getMessage();
+    }
+};
+$names = [
+    'endpoint' => fn () => ripht_duplex_open("\xff"),
+    'job' => fn () => ripht_offload_call("\xff", ''),
+    'host' => fn () => ripht_net_connect("\xff", 80, false),
+    'waiter' => fn () => ripht_reactor_wait("\xff"),
+    'sender' => fn () => ripht_reactor_notify("\xff"),
+];
+$checked = [
+    'watch token' => fn (string $token) => ripht_reactor_unwatch('waiter', $token),
+    'work token' => fn (string $token) => ripht_reactor_consume_work('waiter', $token),
+    'fingerprint' => fn (string $fp) => ripht_fingerprint_verify('body', $fp),
+];
+echo json_encode([
+    'names' => array_map($outcome, $names),
+    'checked' => array_map(fn (Closure $call) => [
+        $outcome(fn () => $call("\xff")) => $outcome(fn () => $call('wrong')),
+    ], $checked),
+]);"#,
+    )?;
+    let refused = |outcome: &str| serde_json::json!({ outcome: outcome });
+    let token = if cfg!(unix) {
+        "wrong_thread"
+    } else {
+        "unsupported_platform"
+    };
+
+    ensure(
+        outcomes
+            == serde_json::json!({
+                "names": {
+                    "endpoint": "ValueError: ripht_duplex_open(): Argument #1 ($endpoint) must be valid UTF-8",
+                    "job": "ValueError: ripht_offload_call(): Argument #1 ($job) must be valid UTF-8",
+                    "host": "ValueError: ripht_net_connect(): Argument #1 ($host) must be valid UTF-8",
+                    "waiter": "ValueError: ripht_reactor_wait(): Argument #1 ($waiter) must be valid UTF-8",
+                    "sender": "ValueError: ripht_reactor_notify(): Argument #1 ($sender) must be valid UTF-8",
+                },
+                "checked": {
+                    "watch token": refused(token),
+                    "work token": refused(token),
+                    "fingerprint": refused("fingerprint_invalid"),
+                },
+            }),
+        || format!("unexpected outcomes: {outcomes:#}"),
     )
 }
 

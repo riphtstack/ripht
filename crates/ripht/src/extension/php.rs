@@ -129,6 +129,11 @@ impl PhpRegistry<'_> {
     /// throws [`PhpException`](crate::PhpException) on `Err` (or PHP `Error` on
     /// panic).
     ///
+    /// PHP checks the arguments against `arg_info` before the closure runs, as it
+    /// does for its own functions: a wrong type throws `TypeError`, a wrong number
+    /// `ArgumentCountError`, and the calling file's `strict_types` decides which
+    /// scalars are converted.
+    ///
     /// Same lifetime, slot, and safety rules as [`register_function`](Self::register_function).
     ///
     /// # Safety
@@ -147,7 +152,7 @@ impl PhpRegistry<'_> {
     ) -> Result<(), ExtensionError> {
         let key = self.validate(Some(name))?;
         // SAFETY: the caller guarantees `arg_info` meets the arginfo contract.
-        let owned = unsafe { OwnedFunction::throwing(name, arg_info, num_args, handler) }
+        let owned = unsafe { OwnedFunction::throwing_parsed(name, arg_info, num_args, handler) }
             .map_err(|error| self.refused(error))?;
 
         self.add_owned(key, owned);
@@ -235,31 +240,19 @@ impl ExtensionRegistry<'_> {
     pub fn php(&mut self) -> Result<PhpRegistry<'_>, ExtensionError> {
         self.ensure_declared(Capability::PhpNative)?;
 
-        let (extension, registrations) = self.php_parts();
-
-        Ok(PhpRegistry {
-            extension,
-            registrations,
-        })
+        Ok(self.ripht_natives())
     }
-}
 
-#[cfg(feature = "serve")]
-impl ExtensionRegistry<'_> {
-    /// Registers natives a capability brings with it, owned by the extension
-    /// that is registering, whether or not it declared
+    /// The registry for natives a capability brings with it, owned by the
+    /// extension that is registering, whether or not it declared
     /// [`Capability::PhpNative`].
-    pub(super) fn ripht_natives(
-        &mut self,
-        functions: &'static [Function],
-    ) -> Result<(), ExtensionError> {
+    pub(super) fn ripht_natives(&mut self) -> PhpRegistry<'_> {
         let (extension, registrations) = self.php_parts();
 
         PhpRegistry {
             extension,
             registrations,
         }
-        .register_functions(functions)
     }
 }
 

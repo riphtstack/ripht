@@ -1,7 +1,6 @@
-use std::ffi::c_void;
 use std::time::Duration;
 
-use ripht_php_sapi::native::{self, ArgInfo, Call, Function, NativeType, PhpValue, ReturnValue};
+use ripht_php_sapi::native::{ArgInfo, Call, NativeType, PhpValue};
 use ripht_php_worker::{
     DEFAULT_HOST_CALL_TIMEOUT, HostDecision, HostOutcome, HostPort, HostRequestKind,
     HostStatusFacts,
@@ -20,9 +19,6 @@ const EXECUTION_TIME: &str = "execution_time";
 /// Reason reported when the host answered with a decision the request cannot
 /// take.
 const UNEXPECTED_REPLY: &str = "unexpected_reply";
-
-/// Reason reported when the native failed before it produced an answer.
-const INTERNAL_ERROR: &str = "internal_error";
 
 /// Execution time a call leaves unspent when it clamps its wait to
 /// `max_execution_time`.
@@ -49,10 +45,9 @@ const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 /// ```
 ///
 /// Every function takes zero arguments and returns an associative array with an
-/// `'outcome'` key—never throwing a PHP exception. Passing any argument returns
-/// `['outcome' => 'unavailable', 'reason' => 'internal_error']`. All returned
-/// counts fit in 32 bits; no PIDs, worker generations, slots, or internal
-/// cursors ever reach PHP.
+/// `'outcome'` key, also when the host refuses or does not answer. Passing any
+/// argument throws `ArgumentCountError`. All returned counts fit in 32 bits; no
+/// PIDs, worker generations, slots, or internal cursors ever reach PHP.
 ///
 /// # Return shapes
 ///
@@ -76,7 +71,7 @@ const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 /// // Any of the three when deferred, refused, or unavailable:
 /// ['outcome' => 'deferred',    'reason' => 'busy']          // busy | timed_out
 /// ['outcome' => 'refused',     'reason' => 'shutting_down'] // stale_identity | shutting_down | not_supported | rejected
-/// ['outcome' => 'unavailable', 'reason' => 'no_port']       // no_port | execution_time | unexpected_reply | internal_error | timeout | host_abort | client_closed | deadline_exceeded | shutdown | write_failed | busy | unavailable
+/// ['outcome' => 'unavailable', 'reason' => 'no_port']       // no_port | execution_time | unexpected_reply | timeout | host_abort | client_closed | deadline_exceeded | shutdown | write_failed | busy | unavailable
 /// ```
 ///
 /// # Drain, recycle, and `max_execution_time`
@@ -105,97 +100,23 @@ impl Extension for HostControlExtension {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.php()?.register_functions(&FUNCTIONS)
+        let mut php = registry.php()?;
+
+        for (name, kind) in [
+            (c"ripht_host_status", HostRequestKind::Status),
+            (c"ripht_host_drain", HostRequestKind::Drain),
+            (c"ripht_host_recycle_worker", HostRequestKind::RecycleWorker),
+        ] {
+            // SAFETY: `ARGINFO` is a static whose one row is a return-type row.
+            unsafe { php.function_throwing(name, &ARGINFO, 0, move |call| Ok(ask(call, kind))) }?;
+        }
+
+        Ok(())
     }
 }
 
 /// Return-type row only: the functions take no arguments and return an array.
 static ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
-
-static FUNCTIONS: [Function; 3] = [
-    // SAFETY: the name and arginfo point to immutable static data, and the
-    // handler uses PHP's native function calling convention.
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_host_status".as_ptr(),
-            zif_ripht_host_status,
-            ARGINFO.as_ptr().cast(),
-            0,
-        )
-    },
-    // SAFETY: as above.
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_host_drain".as_ptr(),
-            zif_ripht_host_drain,
-            ARGINFO.as_ptr().cast(),
-            0,
-        )
-    },
-    // SAFETY: as above.
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_host_recycle_worker".as_ptr(),
-            zif_ripht_host_recycle_worker,
-            ARGINFO.as_ptr().cast(),
-            0,
-        )
-    },
-];
-
-unsafe extern "C" fn zif_ripht_host_status(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-) {
-    // SAFETY: PHP supplies both pointers for this active native invocation.
-    unsafe { respond(execute_data, return_value, HostRequestKind::Status) }
-}
-
-unsafe extern "C" fn zif_ripht_host_drain(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-) {
-    // SAFETY: PHP supplies both pointers for this active native invocation.
-    unsafe { respond(execute_data, return_value, HostRequestKind::Drain) }
-}
-
-unsafe extern "C" fn zif_ripht_host_recycle_worker(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-) {
-    // SAFETY: PHP supplies both pointers for this active native invocation.
-    unsafe { respond(execute_data, return_value, HostRequestKind::RecycleWorker) }
-}
-
-/// Answers one native call with the host's decision on `kind`.
-///
-/// A failure or a panic inside the closure leaves the `internal_error`
-/// answer in the return value.
-///
-/// # Safety
-///
-/// `execute_data` and `return_value` must be the pointers PHP supplied to the
-/// active native invocation, as [`native::invoke`] requires.
-unsafe fn respond(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-    kind: HostRequestKind,
-) {
-    // SAFETY: guaranteed by this function's caller; `invoke` validates both
-    // pointers, contains Rust panics, and writes the fallback on failure.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            unavailable(INTERNAL_ERROR),
-            |call| {
-                call.ensure_arg_count(0)?;
-
-                Ok(ask(call, kind))
-            },
-        )
-    };
-}
 
 /// Sends `kind` to the host and returns what PHP sees.
 fn ask(call: &Call<'_>, kind: HostRequestKind) -> PhpValue {
@@ -304,6 +225,8 @@ fn unavailable(reason: &str) -> PhpValue {
 mod tests {
     use ripht_php_worker::{HostDeferral, HostPhase, HostRefusal, HostWorkerCounts};
 
+    use ripht_php_sapi::native::PhpKey;
+
     use super::*;
 
     const KINDS: [HostRequestKind; 3] = [
@@ -338,7 +261,7 @@ mod tests {
 
         fields
             .iter()
-            .find(|(candidate, _)| candidate == &native::PhpKey::from(key))
+            .find(|(candidate, _)| candidate == &PhpKey::from(key))
             .map(|(_, found)| found)
             .unwrap_or_else(|| panic!("{value:?} has no key {key}"))
     }
@@ -351,8 +274,8 @@ mod tests {
         fields
             .iter()
             .map(|(key, _)| match key {
-                native::PhpKey::String(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                native::PhpKey::Index(index) => index.to_string(),
+                PhpKey::String(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                PhpKey::Index(index) => index.to_string(),
             })
             .collect()
     }

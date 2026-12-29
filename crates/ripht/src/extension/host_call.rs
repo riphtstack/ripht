@@ -217,24 +217,24 @@ pub fn host_calls(registered: &RegisteredExtensions) -> HostCalls {
 }
 
 #[cfg(feature = "native")]
-pub(super) use native_call::{NATIVES, failure};
+pub(super) use native_call::{failure, register_native};
 
 /// `Ripht\Host\Native\call`, the worker side of a host call.
 #[cfg(feature = "native")]
 mod native_call {
-    use std::ffi::c_void;
     use std::time::Duration;
 
     use ripht_php_sapi::native::{
-        self, ArgInfo, Call, Function, NativeType, PhpException, PhpResult, PhpValue, ReturnValue,
-        ZvalRef,
+        ArgInfo, Call, NativeType, PhpException, PhpResult, PhpValue, ZvalRef,
     };
     use ripht_php_worker::{
         DEFAULT_HOST_CALL_TIMEOUT, HostCallFailure, HostCallResult, HostPort, MAX_HOST_CALL_TIMEOUT,
     };
 
     use crate::extension::descriptor::name_problem;
+    use crate::extension::error::ExtensionError;
     use crate::extension::host_control::call_timeout;
+    use crate::extension::php::PhpRegistry;
 
     /// `string $name, string $payload = '', ?float $timeout = null): string`.
     static ARGINFO: [ArgInfo; 4] = [
@@ -244,28 +244,15 @@ mod native_call {
         ArgInfo::default_null(c"timeout".as_ptr(), NativeType::Float),
     ];
 
-    /// The native a set that declares [`Capability::HostCall`] registers once.
+    /// Registers the native a set that declares [`Capability::HostCall`] has once.
     ///
     /// [`Capability::HostCall`]: crate::extension::Capability::HostCall
-    pub(in crate::extension) static NATIVES: [Function; 1] = [
-        // SAFETY: the name and arginfo point to immutable static data, the
-        // arginfo has one return row and three parameter rows, and the handler
-        // uses PHP's native function calling convention.
-        unsafe {
-            Function::new_unchecked(
-                c"Ripht\\Host\\Native\\call".as_ptr(),
-                zif_call,
-                ARGINFO.as_ptr().cast(),
-                3,
-            )
-        },
-    ];
-
-    unsafe extern "C" fn zif_call(execute_data: *mut c_void, return_value: *mut ReturnValue) {
-        // SAFETY: PHP supplies both pointers for this active native invocation;
-        // `invoke_throwing` validates them, contains Rust panics, and throws
-        // the handler's error.
-        let _ = unsafe { native::invoke_throwing(execute_data, return_value, call) };
+    pub(in crate::extension) fn register_native(
+        php: &mut PhpRegistry<'_>,
+    ) -> Result<(), ExtensionError> {
+        // SAFETY: `ARGINFO` is a static built only from `ArgInfo` constructors, with
+        // one return row and three parameter rows.
+        unsafe { php.function_throwing(c"Ripht\\Host\\Native\\call", &ARGINFO, 3, call) }
     }
 
     /// Reads the arguments, waits for the host, and returns its bytes or throws
@@ -355,16 +342,6 @@ mod native_call {
                 assert!(wait(refused).is_err(), "{refused}");
             }
         }
-
-        /// PHP keeps this entry: three parameter rows under the namespaced name.
-        #[test]
-        fn the_native_declares_three_parameters_under_its_namespace() {
-            assert_eq!(NATIVES[0].num_args(), 3);
-            assert_eq!(
-                NATIVES[0].name().map(|name| name.to_bytes()),
-                Some(&b"Ripht\\Host\\Native\\call"[..])
-            );
-        }
     }
 }
 
@@ -436,13 +413,9 @@ mod tests {
             .build()
             .expect("the set builds");
         let natives = registered
-            .native_functions()
+            .owned_native_functions()
             .iter()
-            .filter(|function| {
-                function
-                    .name()
-                    .is_some_and(|name| name.to_bytes() == b"Ripht\\Host\\Native\\call")
-            })
+            .filter(|function| function.name() == c"Ripht\\Host\\Native\\call")
             .count();
 
         assert_eq!(natives, 1);

@@ -646,8 +646,7 @@ impl RegisteredExtensions {
                 .iter()
                 .any(|registered| registered.capabilities().contains(Capability::HostCall))
         {
-            registry
-                .ripht_natives(&super::host_call::NATIVES)
+            super::host_call::register_native(&mut registry.ripht_natives())
                 .map_err(|error| error.attributed_to(entry.descriptor.name()))?;
         }
 

@@ -87,11 +87,8 @@ impl OffloadPool {
     /// the reply from, or a refusal reason: `unknown_job` when the table is not
     /// filled or the name is not a registered job, a reactor or socketpair reason, or
     /// `offload_queue: …` when the pool cannot start.
-    pub(crate) fn call(&self, reactor: &Reactor, job: &[u8], input: &[u8]) -> Result<u64, String> {
-        let Some(job) = std::str::from_utf8(job)
-            .ok()
-            .and_then(|name| self.jobs.get()?.get(name).copied())
-        else {
+    pub(crate) fn call(&self, reactor: &Reactor, job: &str, input: &[u8]) -> Result<u64, String> {
+        let Some(job) = self.jobs.get().and_then(|jobs| jobs.get(job).copied()) else {
             return Err("unknown_job".to_string());
         };
 
@@ -381,9 +378,7 @@ mod tests {
         let pool = OffloadPool::new();
 
         assert_eq!(
-            pool.call(&Reactor::new(), b"anything", b"")
-                .err()
-                .as_deref(),
+            pool.call(&Reactor::new(), "anything", b"").err().as_deref(),
             Some("unknown_job")
         );
     }
@@ -397,12 +392,12 @@ mod tests {
         assert!(pool.fill(jobs));
         assert!(!pool.fill(JobTable::new()), "the table is filled once");
         assert_eq!(
-            pool.call(&reactor, b"other", b"").err().as_deref(),
+            pool.call(&reactor, "other", b"").err().as_deref(),
             Some("unknown_job")
         );
 
         let handle = pool
-            .call(&reactor, b"reverse", b"ab")
+            .call(&reactor, "reverse", b"ab")
             .expect("the job is queued");
         let deadline = Instant::now() + PATIENCE;
         let mut reply = Vec::new();
