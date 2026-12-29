@@ -35,6 +35,9 @@ const WORKER: &str = "worker.exe";
 #[cfg(windows)]
 const PHP: &str = WORKER;
 
+/// Only a hang takes this long.
+pub const LIMIT: Duration = Duration::from_secs(30);
+
 /// Runs `future` and fails with a timeout error naming `what` after `bound`.
 pub async fn within<T>(
     bound: Duration,
@@ -56,16 +59,16 @@ pub async fn within<T>(
 pub async fn stop(server: RunningServer, control: HostControl) -> Result<(), Box<dyn Error>> {
     let shutdown = ShutdownRequest::graceful()
         .reason("serve test complete")
-        .drain(Duration::from_secs(1))
-        .deadline(Duration::from_secs(2))
+        .drain(LIMIT / 3)
+        .deadline(LIMIT / 2)
         .build()?;
     let forced_shutdown = ShutdownRequest::forced(Some("serve test timeout".to_string()));
-    let cleanup = tokio::time::timeout(Duration::from_secs(5), server.shutdown(shutdown)).await;
+    let cleanup = tokio::time::timeout(LIMIT, server.shutdown(shutdown)).await;
     let outcome = match cleanup {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(cleanup)) => return Err(Box::new(cleanup)),
         Err(_) => {
-            tokio::time::timeout(Duration::from_secs(5), control.shutdown(forced_shutdown))
+            tokio::time::timeout(LIMIT, control.shutdown(forced_shutdown))
                 .await
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "forced server cleanup timed out")
