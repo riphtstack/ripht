@@ -252,7 +252,7 @@ mod native_call {
     ) -> Result<(), ExtensionError> {
         // SAFETY: `ARGINFO` is a static built only from `ArgInfo` constructors, with
         // one return row and three parameter rows.
-        unsafe { php.function_throwing(c"Ripht\\Host\\Native\\call", &ARGINFO, 3, call) }
+        unsafe { php.register_function(c"Ripht\\Host\\Native\\call", &ARGINFO, 3, call) }
     }
 
     /// Reads the arguments, waits for the host, and returns its bytes or throws

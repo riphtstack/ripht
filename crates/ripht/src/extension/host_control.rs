@@ -108,7 +108,7 @@ impl Extension for HostControlExtension {
             (c"ripht_host_recycle_worker", HostRequestKind::RecycleWorker),
         ] {
             // SAFETY: `ARGINFO` is a static whose one row is a return-type row.
-            unsafe { php.function_throwing(name, &ARGINFO, 0, move |call| Ok(ask(call, kind))) }?;
+            unsafe { php.register_function(name, &ARGINFO, 0, move |call| Ok(ask(call, kind))) }?;
         }
 
         Ok(())

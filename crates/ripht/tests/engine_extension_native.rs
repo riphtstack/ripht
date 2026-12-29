@@ -424,13 +424,11 @@ impl Extension for Owned {
         // SAFETY: every table these tests pass is a static whose rows come
         // from `ArgInfo::return_type`.
         unsafe {
-            registry.php()?.register_function(
-                self.name,
-                self.rows,
-                self.num_args,
-                PhpValue::Null,
-                move |_| Ok(PhpValue::String(captured.clone())),
-            )
+            registry
+                .php()?
+                .register_function(self.name, self.rows, self.num_args, move |_| {
+                    Ok(PhpValue::String(captured.clone()))
+                })
         }
     }
 }

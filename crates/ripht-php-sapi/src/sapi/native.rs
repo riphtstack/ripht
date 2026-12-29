@@ -28,13 +28,14 @@
 //!   ([`PhpValue::List`](crate::native::PhpValue::List)), ordered associative
 //!   arrays ([`PhpValue::assoc`](crate::native::PhpValue::assoc)), or exact
 //!   `stdClass` data maps ([`PhpValue::map`](crate::native::PhpValue::map)).
-//! - Use [`invoke_throwing`](crate::native::invoke_throwing) or
-//!   [`OwnedFunction::throwing`](crate::native::OwnedFunction::throwing) to
-//!   return [`PhpResult`](crate::native::PhpResult)`<`[`PhpValue`](crate::native::PhpValue)`>`
-//!   and throw PHP `TypeError`, `ValueError`, `ArgumentCountError`, `Error`,
+//! - From an [`OwnedFunction`](crate::native::OwnedFunction) or under
+//!   [`invoke_throwing`](crate::native::invoke_throwing), return
+//!   [`PhpResult`](crate::native::PhpResult)`<`[`PhpValue`](crate::native::PhpValue)`>`
+//!   to throw PHP `TypeError`, `ValueError`, `ArgumentCountError`, `Error`,
 //!   or any declared `Throwable` class via
 //!   [`PhpException`](crate::native::PhpException).
-//! - Panics inside Rust handlers never unwind across C frames: under
+//! - Panics inside Rust handlers never unwind across C frames: from an
+//!   [`OwnedFunction`](crate::native::OwnedFunction) or under
 //!   [`invoke_throwing`](crate::native::invoke_throwing) PHP receives an
 //!   `Error` with message `"native function panicked"`, and under
 //!   [`invoke`](crate::native::invoke) PHP receives your fallback value;
@@ -194,7 +195,7 @@ pub type NativeResult<T> = Result<T, NativeError>;
 #[non_exhaustive]
 /// Error returned by native-bridge argument and value helpers.
 ///
-/// Under [`invoke_throwing`] (or [`OwnedFunction::throwing`]), `NativeError`
+/// Under [`invoke_throwing`] or in an [`OwnedFunction`], `NativeError`
 /// converts automatically into [`PhpException`] with `?`: type mismatches
 /// become `TypeError`, missing or mismatched argument counts become
 /// `ArgumentCountError`, invalid UTF-8 becomes `ValueError`, and other errors
@@ -1528,28 +1529,6 @@ pub unsafe fn invoke<F>(
 where
     F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
 {
-    // SAFETY: forwarded from this function's caller.
-    unsafe {
-        invoke_with_fallback(execute_data, return_value, &fallback, respond)
-    }
-}
-
-/// [`invoke`] with the fallback borrowed, so an owned native keeps one value
-/// for every call instead of cloning it per call. A fatal error stays latched
-/// for the C trampoline to re-raise.
-///
-/// # Safety
-///
-/// As [`invoke`].
-unsafe fn invoke_with_fallback<F>(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-    fallback: &PhpValue,
-    respond: F,
-) -> NativeResult<()>
-where
-    F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
-{
     // SAFETY: reads the latch the guarded C calls set.
     if unsafe { ffi::ripht_bailout_latched() } {
         return Err(NativeError::ScriptEnded);
@@ -1566,7 +1545,7 @@ where
 
             if execute_data.is_null() {
                 debug_assert!(super::current_thread_holds_engine());
-                write_fallback(return_value, fallback);
+                write_fallback(return_value, &fallback);
                 drop(entry);
                 return Err(NativeError::MissingCallFrame);
             }
@@ -1579,7 +1558,8 @@ where
                 catch_unwind(AssertUnwindSafe(|| respond(&call))),
                 || Err(NativeError::Panic),
             );
-            let outcome = call.write_response(return_value, fallback, response);
+            let outcome =
+                call.write_response(return_value, &fallback, response);
 
             drop(call);
 

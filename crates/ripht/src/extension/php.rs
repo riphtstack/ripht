@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 
 use ripht_php_sapi::SapiError;
 use ripht_php_sapi::native::{
-    ArgInfo, Call, Function, NativeResult, OwnedFunction, PhpResult, PhpValue,
-    builtin_function_names, php_name_problem,
+    ArgInfo, Call, Function, OwnedFunction, PhpResult, PhpValue, builtin_function_names,
+    php_name_problem,
 };
 
 use super::descriptor::{Capability, ExtensionName};
@@ -80,13 +80,22 @@ impl PhpRegistry<'_> {
         Ok(())
     }
 
-    /// Registers a single native PHP function backed by a Rust closure that
-    /// returns `fallback` on error or panic.
+    /// Registers a native PHP function backed by a Rust closure. To PHP it
+    /// behaves like one of PHP's own functions.
     ///
-    /// The closure runs on the PHP execution thread inside [`Call`] and may
-    /// capture state (kept alive for the process lifetime alongside PHP's
-    /// function table). Panics are caught and return `fallback`, so captured
-    /// state must remain usable if an earlier call panicked.
+    /// PHP checks the arguments against `arg_info` before the closure runs: a
+    /// wrong number throws `ArgumentCountError`, a wrong scalar or array throws
+    /// `TypeError`, and the calling file's `strict_types` decides which scalars are
+    /// converted. A call that fails the check never reaches the closure. PHP code a
+    /// conversion runs, such as an object's `__toString()`, cannot switch fibers.
+    ///
+    /// An `Err` is thrown as the [`PhpException`](crate::PhpException) it
+    /// describes, and a panic as `Error` (`native function panicked`).
+    ///
+    /// The closure runs on the PHP execution thread inside [`Call`] and may capture
+    /// state, which lives as long as the process, beside PHP's function table.
+    /// Later calls run the closure again after a panic, so captured state must
+    /// remain usable.
     ///
     /// `arg_info` holds the return-type row at index `0` followed by `num_args`
     /// parameter rows. All closure natives share one of PHP's six reserved
@@ -112,66 +121,24 @@ impl PhpRegistry<'_> {
         name: &'static CStr,
         arg_info: &'static [ArgInfo],
         num_args: u32,
-        fallback: PhpValue,
-        handler: impl for<'f> Fn(&'f Call<'f>) -> NativeResult<PhpValue> + Send + Sync + 'static,
-    ) -> Result<(), ExtensionError> {
-        let key = self.validate(Some(name))?;
-        // SAFETY: the caller guarantees `arg_info` meets the arginfo contract.
-        let owned = unsafe { OwnedFunction::new(name, arg_info, num_args, fallback, handler) }
-            .map_err(|error| self.refused(error))?;
-
-        self.add_owned(key, owned);
-
-        Ok(())
-    }
-
-    /// Registers a single native PHP function backed by a Rust closure that
-    /// throws [`PhpException`](crate::PhpException) on `Err` (or PHP `Error` on
-    /// panic).
-    ///
-    /// PHP checks the arguments against `arg_info` before the closure runs, as it
-    /// does for its own functions: a wrong type throws `TypeError`, a wrong number
-    /// `ArgumentCountError`, and the calling file's `strict_types` decides which
-    /// scalars are converted.
-    ///
-    /// Same lifetime, slot, and safety rules as [`register_function`](Self::register_function).
-    ///
-    /// # Safety
-    ///
-    /// Same `arg_info` layout contract as [`register_function`](Self::register_function).
-    ///
-    /// # Errors
-    ///
-    /// Same validation and conflict errors as [`register_function`](Self::register_function).
-    pub unsafe fn function_throwing(
-        &mut self,
-        name: &'static CStr,
-        arg_info: &'static [ArgInfo],
-        num_args: u32,
         handler: impl for<'f> Fn(&'f Call<'f>) -> PhpResult<PhpValue> + Send + Sync + 'static,
     ) -> Result<(), ExtensionError> {
         let key = self.validate(Some(name))?;
         // SAFETY: the caller guarantees `arg_info` meets the arginfo contract.
-        let owned = unsafe { OwnedFunction::throwing_parsed(name, arg_info, num_args, handler) }
-            .map_err(|error| self.refused(error))?;
+        let owned =
+            unsafe { OwnedFunction::new(name, arg_info, num_args, handler) }.map_err(|error| {
+                match error {
+                    SapiError::InvalidNativeFunction { reason, .. } => self.invalid(reason),
+                    _ => self.invalid("the function cannot be built"),
+                }
+            })?;
 
-        self.add_owned(key, owned);
-
-        Ok(())
-    }
-
-    fn add_owned(&mut self, key: Vec<u8>, owned: OwnedFunction) {
         self.registrations
             .owners
             .insert(key, self.extension.clone());
         self.registrations.owned.push(owned);
-    }
 
-    fn refused(&self, error: SapiError) -> ExtensionError {
-        match error {
-            SapiError::InvalidNativeFunction { reason, .. } => self.invalid(reason),
-            _ => self.invalid("the function cannot be built"),
-        }
+        Ok(())
     }
 
     /// Returns the lowercase byte key of `name`, or the reason to refuse it.

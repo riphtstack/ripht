@@ -316,13 +316,11 @@ impl Extension for OwnedNative {
         // SAFETY: `OWNED_ARGINFO` is a static holding one
         // `ArgInfo::return_type` row.
         unsafe {
-            registry.php()?.register_function(
-                c"floor_test_owned",
-                &OWNED_ARGINFO,
-                0,
-                PhpValue::Null,
-                move |_| Ok(PhpValue::from(built_by.as_str())),
-            )
+            registry
+                .php()?
+                .register_function(c"floor_test_owned", &OWNED_ARGINFO, 0, move |_| {
+                    Ok(PhpValue::from(built_by.as_str()))
+                })
         }
     }
 }

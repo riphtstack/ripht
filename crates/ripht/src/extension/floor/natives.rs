@@ -712,7 +712,7 @@ where
 ///
 /// # Safety
 ///
-/// `arginfo` must meet the contract of [`PhpRegistry::function_throwing`]: the
+/// `arginfo` must meet the contract of [`PhpRegistry::register_function`]: the
 /// return-type row first, then parameter rows with process-lifetime names, every row
 /// built by an `ArgInfo` constructor.
 unsafe fn owned(
@@ -725,7 +725,7 @@ unsafe fn owned(
 
     // SAFETY: the caller guarantees `arginfo` meets the contract; `parameters` is
     // its parameter-row count, so PHP reads no row past the table.
-    unsafe { php.function_throwing(name, arginfo, parameters, body) }
+    unsafe { php.register_function(name, arginfo, parameters, body) }
 }
 
 /// Reads argument `n`, a name the program chose, or throws `ValueError` when it is

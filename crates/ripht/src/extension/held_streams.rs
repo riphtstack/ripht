@@ -55,7 +55,7 @@ impl Extension for HeldStreamsExtension {
         // SAFETY: `ARGINFO` is a static built only from `ArgInfo` constructors, with
         // one return row and four parameter rows.
         unsafe {
-            registry.ripht_natives().function_throwing(
+            registry.ripht_natives().register_function(
                 c"Ripht\\Stream\\Native\\publish",
                 &ARGINFO,
                 4,
