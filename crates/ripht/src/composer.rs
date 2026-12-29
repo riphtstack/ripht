@@ -38,6 +38,8 @@
 //! - **`sudo`**: On macOS and Linux, Composer runs `sudo -K` when it starts, which ends a cached
 //!   `sudo` login. `COMPOSER_ALLOW_SUPERUSER=1` on the command avoids it, and also lets a
 //!   project's plugins run when your program runs as root.
+//! - **Tests**: An ordinary `#[test]` runs in the test program, which does not run PHP. Start your
+//!   program there instead of calling [`Composer::command`].
 //! - **Licenses**: The feature adds the
 //!   [`ripht-composer`](https://docs.rs/ripht-composer) crate to your program. Ship its
 //!   `LICENSES.txt` with your program.
