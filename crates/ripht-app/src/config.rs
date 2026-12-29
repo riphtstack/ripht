@@ -478,7 +478,7 @@ pub enum ConfigError {
         site: ConfigSourceSite,
         /// The refused value, or the refused entry of a list, on one line and
         /// cut where it is long. `None` for a setting whose value may be private.
-        value: Option<String>,
+        value: Option<Box<str>>,
     },
     /// The same `RIPHT_*` environment variable appeared more than once in the
     /// iterator passed to [`ConfigBuilder::environment`].
@@ -2032,6 +2032,6 @@ fn invalid(key: ConfigKey, refused: Written<'_>, site: &ConfigSourceSite) -> Con
     ConfigError::InvalidValue {
         key,
         site: site.clone(),
-        value: key.shows_value().then(|| refused.to_string()),
+        value: key.shows_value().then(|| refused.to_string().into()),
     }
 }

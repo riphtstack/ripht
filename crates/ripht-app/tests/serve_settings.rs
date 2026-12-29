@@ -291,7 +291,7 @@ fn a_timeout_from_code_is_checked_too() {
             matches!(
                 &error,
                 ConfigError::InvalidValue { key: ConfigKey::ConnectionIdleTimeout, value: Some(value), .. }
-                    if *value == format!("{timeout:?}")
+                    if **value == *format!("{timeout:?}")
             ),
             "{error}"
         );
