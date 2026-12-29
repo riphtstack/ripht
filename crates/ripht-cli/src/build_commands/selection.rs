@@ -28,14 +28,14 @@ use ripht::config::PhpSelection;
 use ripht::execution::PHP_VERSION;
 use ripht::runtime::RuntimeProfile;
 use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, resolve_build_name};
-use toml_edit::Item;
 
 use super::{RemovedBuildReport, Session, StoreError};
 use crate::locations::store_without_option;
 use crate::made_by::php_branch;
 use crate::problem::{CliProblemCode, Problem, ProblemCode, Source, shell_text};
 use crate::project::{
-    cargo, lock_project, project_document, project_file, project_target, set_project_build,
+    cargo, lock_project, pinned_build, project_file, project_target, set_project_build,
+    settings_text,
 };
 use crate::unusable_build::{UnusableBuild, store_from_option, use_by_default, use_here};
 
@@ -178,10 +178,9 @@ impl Session {
         let project = self.config.as_ref().and_then(project_file).map(|file| {
             let target = project_target(&file).map_err(|error| self.project_error(&file, error))?;
             let directory = lock_project(&target, false).map_err(|error| self.project_error(&file, error))?;
-            let (document, _) = project_document(&target).map_err(|error| self.project_error(&file, error))?;
-            if let Some(pin) = document.get("php").and_then(Item::as_table_like)
-                .and_then(|php| php.get("build")).and_then(Item::as_str)
-                && is_pinned(&self.store.named_builds().map_err(|error| self.fail(&error))?, pin, &name) {
+            let pin = settings_text(&target).and_then(|(text, _)| pinned_build(&text)).map_err(|error| self.project_error(&file, error))?;
+            if let Some(pin) = pin
+                && is_pinned(&self.store.named_builds().map_err(|error| self.fail(&error))?, &pin, &name) {
                 let config = self.config.as_ref().expect("project session");
                 let problem = Problem::reported(
                     CliProblemCode::BuildInUse,
