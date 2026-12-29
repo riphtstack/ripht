@@ -722,6 +722,40 @@ fn setup_installs_the_release_and_reuses_its_launcher() {
     assert_eq!(fs::metadata(&launcher).unwrap().ino(), inode);
 }
 
+/// The running `ripht` could not use the build it installed, and the release's
+/// own `ripht` can.
+#[test]
+fn setup_refuses_the_release_of_another_ripht_and_names_the_command_that_installs_it() {
+    for (digit, age) in [(b'0', "an older"), (b'9', "a newer")] {
+        let release = Release::new(true);
+        let other = release.root.path().join("other release");
+        let launcher = other.join("bin/ripht");
+        fs::create_dir_all(other.join("bin")).unwrap();
+        fs::copy(&release.launcher, &launcher).unwrap();
+        fs::write(&launcher, with_version_digits(&release.launcher, digit)).unwrap();
+        // macOS starts no program that differs from what was signed.
+        if cfg!(target_os = "macos") {
+            let sign = ["--force", "--sign", "-"];
+            let signed = Command::new("/usr/bin/codesign")
+                .args(sign)
+                .arg(&launcher)
+                .output();
+            assert!(signed.unwrap().status.success());
+        }
+        write_bundle_with_worker_binary(&other.join("runtime"), &launcher, PHP_VERSION);
+        let setup = ["setup", "--from", "other release", "--bin", "bin"];
+        let expected = format!(
+            "error: 'other release' holds the release of {age} Ripht, and Ripht {0} installs only v{0}.",
+            env!("CARGO_PKG_VERSION")
+        );
+
+        let hint = "'other release/bin/ripht' setup --from 'other release' --bin bin";
+        assert_eq!(release.follow_the_hint(&setup, &[], hint), expected);
+        let installed = fs::read(&release.launcher).unwrap();
+        assert_eq!(installed, fs::read(&launcher).unwrap());
+    }
+}
+
 #[test]
 fn setup_reinstalls_a_named_build_whose_files_are_gone() {
     let release = Release::new(true);

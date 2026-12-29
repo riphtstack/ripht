@@ -33,6 +33,7 @@ use crate::bundled::{
 use crate::locations::{SERVED_STORE_DIR, home_problem, is_executable, ripht_home};
 use crate::made_by::MadeBy;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
+use crate::release::RELEASE_TAG;
 use crate::waiting::announce_store_wait;
 use crate::{emit_json_response, render_problem, write_stdout};
 
@@ -46,6 +47,14 @@ pub(crate) fn install(
 ) -> Result<(), Box<dyn Error>> {
     let launcher = source.join("bin").join(LAUNCHER);
     let runtime = source.join("runtime");
+    ensure_own_release(source, &runtime, bin).map_err(|problem| {
+        render_problem(
+            json,
+            CommandName::Setup,
+            Some(ProblemPhase::Inputs),
+            *problem,
+        )
+    })?;
     #[cfg_attr(
         windows,
         expect(unused_variables, reason = "Windows installs no launcher")
@@ -87,6 +96,49 @@ pub(crate) fn install(
     {
         publish_only(&release, &destination)
     }
+}
+
+/// Refuses a release of another Ripht, whose build this one cannot use. A build
+/// that cannot be read is left to `verify`.
+fn ensure_own_release(
+    source: &Path,
+    runtime: &Path,
+    #[cfg_attr(
+        windows,
+        expect(unused_variables, reason = "Windows installs no launcher")
+    )]
+    bin: Option<&Path>,
+) -> Result<(), Box<Problem>> {
+    let age = match MadeBy::read(runtime) {
+        Ok(MadeBy::Older { .. }) => "an older",
+        Ok(MadeBy::Newer { .. }) => "a newer",
+        Ok(MadeBy::Same) | Err(_) => return Ok(()),
+    };
+    let problem = Problem::reported(
+        CliProblemCode::SetupReleaseMismatch,
+        format!(
+            "'{}' holds the release of {age} Ripht, and Ripht {} installs only {RELEASE_TAG}.",
+            source.display(),
+            env!("CARGO_PKG_VERSION")
+        ),
+    );
+    #[cfg(windows)]
+    let problem = problem.advice("Get that one from https://github.com/riphtstack/ripht/releases.");
+    #[cfg(unix)]
+    let problem = {
+        let source = source.display().to_string();
+        let mut own_setup = vec![
+            format!("{source}/bin/{LAUNCHER}"),
+            "setup".to_owned(),
+            "--from".to_owned(),
+            source,
+        ];
+        if let Some(bin) = bin {
+            own_setup.extend(["--bin".to_owned(), bin.display().to_string()]);
+        }
+        problem.next(own_setup)
+    };
+    Err(Box::new(problem))
 }
 
 /// The release being installed and how `ripht setup` was asked to install it.
