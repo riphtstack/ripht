@@ -111,6 +111,65 @@ fn a_store_that_cannot_be_read_is_named() {
 }
 
 #[test]
+fn a_command_reads_the_project_file_that_config_names() {
+    let temp = tempdir().unwrap();
+    fs::write(temp.path().join("cedar.toml"), "[php]\nbuild = 5\n").unwrap();
+    fs::write(temp.path().join("craft.yml"), "php-version: 8.5.14\n").unwrap();
+    for command in [
+        &["serve"][..],
+        &["doctor"],
+        &["ext", "list"],
+        &["ext", "check"],
+        &["use"],
+        &["builds"],
+        &["add", "build"],
+        &["remove", "cedar"],
+        &["clean"],
+        &["build", "craft.yml"],
+    ] {
+        let output = ripht_command(temp.path())
+            .args(["--config", "cedar.toml"])
+            .args(command)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{command:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cedar.toml"), "{command:?}: {stderr}");
+        assert!(
+            stderr.contains("must be the name of a PHP build"),
+            "{command:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn serve_logs_json_to_a_pipe_unless_it_is_told_otherwise() {
+    let temp = tempdir().unwrap();
+    for (format, is_json) in [
+        (&[][..], true),
+        (&["--log-format", "json"], true),
+        (&["--log-format", "compact"], false),
+    ] {
+        let output = ripht_command(temp.path())
+            .args(["serve", "missing"])
+            .args(format)
+            .output()
+            .unwrap();
+
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("missing"), "{format:?}: {stderr}");
+        for line in stderr.lines() {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(line).is_ok(),
+                is_json,
+                "{format:?}: {line}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_failed_start_is_reported_whatever_the_log_level() {
     let temp = tempdir().unwrap();
     for (arguments, rust_log) in [

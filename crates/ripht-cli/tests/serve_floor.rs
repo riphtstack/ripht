@@ -98,7 +98,7 @@ if (($_GET['case'] ?? '') === 'hold') {
 }
 
 if (($_GET['case'] ?? '') === 'ini-strings') {
-    echo implode('|', array_map('ini_get', ['user_agent', 'docref_root', 'docref_ext', 'error_prepend_string', 'error_append_string', 'from']));
+    echo implode('|', array_map('ini_get', ['user_agent', 'docref_root', 'docref_ext', 'error_prepend_string', 'error_append_string', 'from', 'arg_separator.input']));
 
     return;
 }
@@ -1134,13 +1134,15 @@ fn serve_reads_a_define_as_php_does() {
             "error_prepend_string=^/usr/x",
             "-d",
             "error_append_string='/logs/a~1'",
+            "--define",
+            "arg_separator.input",
         ],
     );
     assert_eq!(
         server.get("/?case=ini-strings"),
         (
             200,
-            b"/logs/a~1|/logs/a(1)|/logs/a;b|^/usr/x|/logs/a~1|/toml/a".to_vec()
+            b"/logs/a~1|/logs/a(1)|/logs/a;b|^/usr/x|/logs/a~1|/toml/a|1".to_vec()
         )
     );
     server.stop();

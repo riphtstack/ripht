@@ -604,25 +604,29 @@ fn ext_check_runs_composer_with_the_php_of_the_build() {
     assert!(args.contains("--format=json"));
     assert!(args.contains("--no-dev"));
 
-    let dev_output = support::ripht_command(temp.path())
-        .args([
-            "ext",
-            "check",
-            "--dev",
-            "--build-store",
-            store.to_str().unwrap(),
-            app.to_str().unwrap(),
-            "--composer",
-            composer.to_str().unwrap(),
-        ])
-        .env("RIPHT_TEST_PHP_ARGS", &php_args)
-        .env("RIPHT_TEST_COMPOSER_OUTPUT", &composer_output)
-        .output()
-        .unwrap();
+    fs::write(&composer_output, "not a report").unwrap();
+    for command in [&["ext", "check"][..], &["doctor"], &["serve"]] {
+        for dev in [&[][..], &["--dev"]] {
+            let output = support::ripht_command(temp.path())
+                .args(command)
+                .args(dev)
+                .args(["--build-store", store.to_str().unwrap()])
+                .args(["--composer", composer.to_str().unwrap()])
+                .arg(&app)
+                .env("RIPHT_TEST_PHP_ARGS", &php_args)
+                .env("RIPHT_TEST_COMPOSER_OUTPUT", &composer_output)
+                .output()
+                .unwrap();
 
-    assert!(dev_output.status.success());
-    let dev_args = fs::read_to_string(&php_args).unwrap();
-    assert!(!dev_args.contains("--no-dev"));
+            assert_eq!(output.status.code(), Some(1), "{command:?} {dev:?}");
+            let args = fs::read_to_string(&php_args).unwrap();
+            assert_eq!(
+                args.contains("--no-dev"),
+                dev.is_empty(),
+                "{command:?} {dev:?}: {args}"
+            );
+        }
+    }
 }
 
 /// Composer's own `composer` is an executable PHAR that names the `php` on

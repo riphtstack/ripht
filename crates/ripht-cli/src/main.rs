@@ -1002,20 +1002,41 @@ mod tests {
             EngineProcess::enter(engine::engine_extensions().expect("the engine extensions build"))
                 .expect("this test enters the engine process once");
 
-        for (argv, label) in [
-            (vec!["ripht", "builds"], CommandName::Builds),
-            (vec!["ripht", "clean"], CommandName::Clean),
-        ] {
-            let error = run(
+        let refusal = |argv: &[&str]| {
+            run(
                 Cli::try_parse_from(argv).unwrap(),
                 CommandContext {
                     process: &process,
                     build: None,
                 },
             )
-            .unwrap_err();
+            .unwrap_err()
+            .to_string()
+        };
 
-            assert_eq!(error.to_string(), unsupported_platform(label).message);
+        for (argv, label) in [
+            (&["ripht", "builds"][..], CommandName::Builds),
+            (&["ripht", "clean"], CommandName::Clean),
+            (&["ripht", "add", "build"], CommandName::Add),
+            (&["ripht", "remove", "cedar"], CommandName::Remove),
+            (&["ripht", "build", "craft.yml"], CommandName::Build),
+            (&["ripht", "spc"], CommandName::Spc),
+        ] {
+            assert_eq!(refusal(argv), unsupported_platform(label).message);
+        }
+        for (argv, message) in [
+            (
+                &["ripht", "app", "unpack", "a", "--cache", "b"][..],
+                "`ripht app` requires macOS or Linux",
+            ),
+            (&["ripht", "setup"], "pass --from <DIR>"),
+            (
+                &["ripht", "setup", "--from", "a", "--bin", "b"],
+                "remove --bin",
+            ),
+        ] {
+            let refusal = refusal(argv);
+            assert!(refusal.contains(message), "{refusal}");
         }
     }
 }

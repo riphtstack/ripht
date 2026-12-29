@@ -137,6 +137,49 @@ fn add_and_switch_between_the_project_and_global_build() {
 }
 
 #[test]
+fn every_build_command_works_in_the_store_that_build_store_names() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle();
+    let craft = fixture.root.path().join("craft.yml");
+    fs::write(&craft, format!("php-version: {PHP_VERSION}\n")).unwrap();
+    let store = fixture.root.path().join("cedar");
+    let report = |args: &[&str], ok: bool| {
+        fixture.json(
+            &[args, &["--build-store", store.to_str().unwrap()]].concat(),
+            ok,
+        )
+    };
+
+    let added = report(&["add", bundle.to_str().unwrap()], true);
+    let id = added["data"]["build_id"].as_str().unwrap();
+    fs::write(fixture.root.path().join("composer.json"), "{}").unwrap();
+    assert_eq!(report(&["use", PHP_VERSION], true)["data"]["build_id"], id);
+    assert_eq!(report(&["use"], true)["data"]["build_id"], id);
+    let global = report(&["use", PHP_VERSION, "--global"], false);
+    assert_eq!(global["error"]["code"], "global_build_store_conflict");
+    let custom = format!("custom-{PHP_VERSION}");
+    open_store(&store)
+        .unwrap()
+        .name_build(
+            &BuildName::parse(&custom).unwrap(),
+            &ripht::build::BuildId::parse(id).unwrap(),
+        )
+        .unwrap();
+    let craft = craft.to_str().unwrap();
+    for (arguments, code) in [
+        (&["build", craft][..], "build_name_taken"),
+        (&["build", craft, "--name", PHP_VERSION], "build_name_taken"),
+        (&["build", craft, "--name", "8.5"], "build_name_reserved"),
+    ] {
+        assert_eq!(report(arguments, false)["error"]["code"], code);
+    }
+    report(&["remove", &custom], true);
+    report(&["clean"], true);
+
+    assert!(!fixture.store().exists());
+}
+
+#[test]
 fn a_killed_project_switch_keeps_the_previous_cargo_pin() {
     let fixture = Fixture::new();
     let workspace = fixture.root.path().join("workspace");
