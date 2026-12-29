@@ -22,5 +22,5 @@ trigger_error('Sending a notice...', E_USER_NOTICE);
 echo json_encode([
     'status' => 'ok',
     'note' => 'check the output above for trigger_error messages',
-], JSON_PRETTY_PRINT);
+], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
 

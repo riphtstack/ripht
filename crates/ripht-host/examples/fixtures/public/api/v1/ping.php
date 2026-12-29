@@ -20,4 +20,4 @@ echo json_encode([
     'style' => 'one file, one endpoint -- no router involved',
     'SCRIPT_NAME' => $_SERVER['SCRIPT_NAME'] ?? '',
     'PATH_INFO' => $_SERVER['PATH_INFO'] ?? '(unset -- nothing followed the script name)',
-], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
+], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR), "\n";

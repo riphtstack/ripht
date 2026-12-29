@@ -1,4 +1,7 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * Raises a warning and then a compile fatal inside a fiber.
  *

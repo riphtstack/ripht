@@ -47,7 +47,7 @@ fn a_configured_error_reporting_applies_inside_fibers() {
     assert!(
         body.contains(&format!(
             "Class RiphtFiberChild cannot extend final class RiphtFiberFinal \
-             in {script}(15) : eval()'d code on line 1"
+             in {script}(18) : eval()'d code on line 1"
         )),
         "{body}"
     );

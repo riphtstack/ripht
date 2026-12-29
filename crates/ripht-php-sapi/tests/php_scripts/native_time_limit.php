@@ -12,4 +12,4 @@ echo json_encode([
     'before' => $before,
     'after_sleep' => $after_sleep,
     'after_raise' => $after_raise,
-]);
+], JSON_THROW_ON_ERROR);

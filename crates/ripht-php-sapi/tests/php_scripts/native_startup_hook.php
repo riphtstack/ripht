@@ -16,4 +16,4 @@ echo json_encode([
     'included' => $included,
     'class' => class_exists('Ripht\Hooked', false),
     'declared' => Ripht\Hooked::noop(),
-]), "\n";
+], JSON_THROW_ON_ERROR), "\n";

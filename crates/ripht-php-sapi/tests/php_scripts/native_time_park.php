@@ -10,4 +10,4 @@ echo json_encode([
     'before' => $before,
     'slept_ms' => $slept_ms,
     'after' => $after,
-]);
+], JSON_THROW_ON_ERROR);

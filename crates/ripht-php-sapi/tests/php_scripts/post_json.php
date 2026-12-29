@@ -11,7 +11,7 @@ declare(strict_types=1);
 header('Content-Type: application/json');
 
 $input = file_get_contents('php://input');
-$json_data = json_decode($input, true);
+$json_data = json_decode($input, true, flags: JSON_THROW_ON_ERROR);
 
 $response = [
     'method' => $_SERVER['REQUEST_METHOD'] ?? 'UNKNOWN',
@@ -21,5 +21,5 @@ $response = [
     'input_length' => strlen($input),
 ];
 
-echo json_encode($response, JSON_PRETTY_PRINT);
+echo json_encode($response, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
 

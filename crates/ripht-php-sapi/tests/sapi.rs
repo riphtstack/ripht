@@ -3233,13 +3233,13 @@ fn fiber_reports_warnings_and_fatals_at_the_outer_level() {
     assert_ne!(outside, "0", "{body}");
     assert_eq!(inside, outside, "{body}");
     assert!(
-        body.contains(&format!("fiber warning in {script} on line 14")),
+        body.contains(&format!("fiber warning in {script} on line 17")),
         "{body}"
     );
     assert!(
         body.contains(&format!(
             "Class RiphtFiberChild cannot extend final class RiphtFiberFinal \
-             in {script}(15) : eval()'d code on line 1"
+             in {script}(18) : eval()'d code on line 1"
         )),
         "{body}"
     );

@@ -31,19 +31,19 @@ final class TestObject
 $obj = new TestObject($record);
 
 if ($action === 'exit_code') {
-    echo json_encode(['will_exit' => true, 'code' => 42]);
+    echo json_encode(['will_exit' => true, 'code' => 42], JSON_THROW_ON_ERROR);
     exit(42);
 } elseif ($action === 'exit_zero') {
-    echo json_encode(['will_exit' => true, 'code' => 0]);
+    echo json_encode(['will_exit' => true, 'code' => 0], JSON_THROW_ON_ERROR);
     exit(0);
 } elseif ($action === 'die_message') {
-    echo json_encode(['will_die' => true]);
+    echo json_encode(['will_die' => true], JSON_THROW_ON_ERROR);
     die('Dying with message');
 } elseif ($action === 'return') {
-    echo json_encode(['will_return' => true]);
+    echo json_encode(['will_return' => true], JSON_THROW_ON_ERROR);
     return;
 } elseif ($action === 'fatal') {
-    echo json_encode(['will_fatal' => true]);
+    echo json_encode(['will_fatal' => true], JSON_THROW_ON_ERROR);
     nonexistent_function();
 } else {
     echo json_encode([
@@ -51,5 +51,5 @@ if ($action === 'exit_code') {
         'status' => 'completed normally',
         'shutdown_registered' => true,
         'object_created' => true,
-    ], JSON_PRETTY_PRINT);
+    ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
 }
