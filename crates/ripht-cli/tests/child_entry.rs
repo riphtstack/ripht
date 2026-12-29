@@ -168,6 +168,45 @@ fn a_missing_script_is_named_before_the_autoload_file() {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_script_reached_through_a_link_has_the_children_of_its_own_application() {
+    let root = applications();
+    let link = root.path().join("plain/start");
+    std::os::unix::fs::symlink("../store/public/index.php", &link).expect("link the script");
+
+    let output = run(&["--child-entry", ENTRY, "start"], root.path(), "plain");
+
+    assert_eq!(json_output(&output)["applications"], json!(["store"]));
+}
+
+/// The files of an application copied without its `composer.json`.
+#[test]
+fn a_missing_composer_json_is_named_before_the_autoload_file() {
+    let root = applications();
+    fs::remove_file(root.path().join("store/composer.json")).expect("remove composer.json");
+    let arguments = ["--child-entry", ENTRY, "public/index.php"];
+    let refusal = || {
+        let output = run(&arguments, root.path(), "store");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        String::from_utf8(output.stderr).expect("UTF-8")
+    };
+
+    assert_eq!(
+        refusal().trim_end(),
+        "No composer.json was found for --child-entry App\\Task::run. \
+         PHP children load the autoload file of a Composer project."
+    );
+
+    fs::write(root.path().join("store/composer.json"), "{}").expect("write composer.json");
+    fs::remove_file(root.path().join("store/vendor/autoload.php")).expect("remove autoload.php");
+    assert_eq!(
+        refusal().trim_end(),
+        "No vendor/autoload.php was found for --child-entry App\\Task::run. \
+         Run `composer install` first."
+    );
+}
+
+#[test]
 fn a_child_entry_that_cannot_run_is_refused_with_its_form() {
     let root = applications();
 

@@ -61,7 +61,7 @@ pub fn serve(application: ApplicationPlan, runtime: PhpBuild) -> PhpBuildServer 
 /// Starts configuring an HTTP server for a PHP application directory using a
 /// standalone [`PhpBuild`], without Composer discovery.
 ///
-/// Workers start in `root`, run each script in the script's own folder, and
+/// Workers start in `root`, run each script in the script's own directory, and
 /// receive no application environment variables. Requests resolve using
 /// [`ResolverConfig::default`] (relative to `root`) unless overridden with
 /// [`PhpBuildServer::resolver`]. Worker validation checks against `runtime`'s own
@@ -188,12 +188,15 @@ impl PhpBuildServer {
     ///
     /// Returns [`ServeErrorKind::PhpBuildPathNotUtf8`] if the bundle's
     /// `lib/php/extensions` path or `php_binary` is not valid UTF-8.
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(feature = "native")]
     pub fn fits_child_ini(&self, php_binary: Option<&Path>) -> Result<bool, ServeError> {
         let settings = WorkerSettings {
             function_tracing: false,
             app_server: false,
             drain_on_signal: false,
+            // Every worker's id has this length.
+            #[cfg(windows)]
+            opcache_cache_id: "0".repeat(16),
         };
         let config =
             bundled_worker_config(self.runtime.root(), &settings, php_binary, &self.php_ini)

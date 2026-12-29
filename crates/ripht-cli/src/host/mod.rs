@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use ripht::advanced::build::BuildStoreError;
 use ripht::advanced::runtime::RuntimeError;
-use ripht::advanced::serve::PhpBuildServer;
-use ripht::advanced::serve::{HostRouterConfig, PoolConfig, ResolverConfig, WorkerCount};
-use ripht::config::ConfigOverrides;
+use ripht::advanced::serve::{
+    HostRouterConfig, PhpBuildServer, PoolConfig, ResolverBuildError, ResolverConfig, WorkerCount,
+};
+use ripht::config::{ConfigKey, ConfigOverrides};
 use ripht::execution::PHP_VERSION;
 use ripht::extension::RegisteredExtensions;
 use ripht::runtime::RuntimeProfile;
@@ -27,7 +28,8 @@ use crate::composer;
 use crate::handoff::{LeasedBuild, refusal};
 use crate::locations::{config_builder, home_problem, served_store_path};
 use crate::made_by::php_branch;
-use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
+use crate::problem::{CliProblemCode, Problem, ProblemCode, Source, shell_text};
+use crate::run::{MissingAutoload, child_autoload};
 use crate::unusable_build::{UnusableBuild, use_by_default};
 use crate::{DoctorArgs, ServeArgs};
 
@@ -247,21 +249,18 @@ pub(super) fn application_server(
 
 /// Checks that the PHP children of `app` have a Composer autoload file to load.
 pub(super) fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<Problem>> {
-    if crate::run::child_autoload(app).is_some() {
+    let Err(missing) = child_autoload(app) else {
         return Ok(());
-    }
-    Err(Box::new(
-        Problem::reported(
-            CliProblemCode::ChildAutoloadMissing,
-            format!("No vendor/autoload.php was found for --child-entry {entry}."),
-        )
-        .next(["composer", "install"]),
-    ))
+    };
+    let problem = Problem::reported(CliProblemCode::ChildAutoloadMissing, missing.message(entry));
+    Err(Box::new(match missing {
+        MissingAutoload::ComposerJson => problem,
+        MissingAutoload::File => problem.next(["composer", "install"]),
+    }))
 }
 
 /// Checks that the `[php.ini]` entries fit in what a worker hands a PHP child:
 /// 2,048 bytes.
-#[cfg(unix)]
 pub(super) fn ensure_child_ini_fits(
     server: &PhpBuildServer,
     build: Option<&LeasedBuild>,
@@ -272,22 +271,10 @@ pub(super) fn ensure_child_ini_fits(
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(Problem::reported(
             CliProblemCode::ServePhpIniTooLong,
-            "The [php.ini] entries are too long: a PHP worker hands them to the PHP children it starts, and with its own settings they must fit in 2,048 bytes.",
+            "The [php.ini] entries are too long for PHP children: they must fit in 2,048 bytes with Ripht's own settings.",
         ))),
         Err(error) => Err(Box::new(serve_problem(&error, config, bundle))),
     }
-}
-
-/// The library checks this on Unix only. A Windows worker over the limit does not
-/// start.
-#[cfg(windows)]
-pub(super) fn ensure_child_ini_fits(
-    _server: &PhpBuildServer,
-    _build: Option<&LeasedBuild>,
-    _config: &Config,
-    _bundle: &PhpBuild,
-) -> Result<(), Box<Problem>> {
-    Ok(())
 }
 
 pub(super) fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
@@ -327,6 +314,51 @@ fn worker_problem(error: &RuntimeError) -> Option<String> {
     }
 }
 
+/// Names the setting behind an application path that cannot be served, where it
+/// comes from, and the path.
+pub(super) fn resolver_problem(error: &ResolverBuildError, config: &Config) -> Problem {
+    use ResolverBuildError as Refused;
+
+    let public = (ConfigKey::PublicRoot, config.public_root());
+    let front_controller = (ConfigKey::FrontController, config.front_controller());
+    let ((key, path), what) = match error {
+        Refused::PublicRootInvalid { .. }
+        | Refused::PublicRootUnresolvable { .. }
+        | Refused::PublicRootOpen { .. } => (public, "is not a directory Ripht can open"),
+        Refused::FrontControllerInvalid { .. } | Refused::FrontControllerNotAFile { .. } => {
+            (front_controller, "is not a file Ripht can open")
+        }
+        Refused::FrontControllerOutsidePublicRoot { .. }
+        | Refused::FrontControllerEscapesPublicRoot { .. } => {
+            (front_controller, "leads outside the public directory")
+        }
+        Refused::FrontControllerNotPhp { .. } => (front_controller, "is not a PHP file"),
+        _ => {
+            return Problem::reported(
+                CliProblemCode::ServeResolverInvalid,
+                "Ripht could not open the application.",
+            )
+            .debug(error);
+        }
+    };
+    let path = config.app_root().join(path);
+    let exists = path.exists();
+    let problem = Problem::reported(
+        CliProblemCode::ServeResolverInvalid,
+        format!(
+            "{key} from {} is '{}', which {}.",
+            config.origin(key).winner().described(),
+            path.display(),
+            if exists { what } else { "does not exist" }
+        ),
+    );
+    if exists {
+        problem.debug(error)
+    } else {
+        problem
+    }
+}
+
 pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBuild) -> Problem {
     if error.kind() == ServeErrorKind::PhpVersionMismatch {
         return Problem::reported(
@@ -346,13 +378,23 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
     if let Some(message) = message {
         return Problem::reported(CliProblemCode::ServeWorkerFailed, message);
     }
+    if let Some(refused) = std::iter::successors(error.source(), |error| (*error).source())
+        .find_map(|error| error.downcast_ref::<ResolverBuildError>())
+    {
+        return resolver_problem(refused, config);
+    }
     if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
         .find_map(|error| error.downcast_ref::<io::Error>())
     {
-        let message = if source.kind() == io::ErrorKind::AddrInUse {
-            "That address is already in use. Choose another port with --address."
-        } else {
-            "Ripht couldn't start or keep the web server running."
+        let address = config.address();
+        let message = match source.kind() {
+            io::ErrorKind::AddrInUse => {
+                format!("The address {address} is already in use. Choose another with --address.")
+            }
+            io::ErrorKind::AddrNotAvailable => format!(
+                "The address {address} does not belong to this computer. Choose another with --address."
+            ),
+            _ => "Ripht could not start or keep the web server running.".to_owned(),
         };
         return Problem::io(CliProblemCode::ServeStartFailed, message, source).debug(error);
     }
@@ -385,10 +427,6 @@ pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBui
         ServeErrorKind::RuntimeIdentityMismatch => (
             CliProblemCode::ServeBuildMismatch,
             "The application expects a different PHP build.",
-        ),
-        ServeErrorKind::Resolver => (
-            CliProblemCode::ServeResolverInvalid,
-            "Check the public directory and the front controller.",
         ),
         ServeErrorKind::PhpBuild | ServeErrorKind::PhpBuildPathNotUtf8 => (
             CliProblemCode::ServeWorkerUnavailable,
@@ -464,15 +502,18 @@ pub(super) fn composer_problem(
         InvalidJson => "Composer returned an unreadable requirements report.",
     };
     let mut problem = Problem::reported(ProblemCode::Library(code.as_str()), message);
-    if code == ExitNonzero {
-        if let Some(app) = app.to_str() {
-            problem = problem.next(["ripht", "ext", "check", app]);
-        }
-        if include_output
-            && let Some(text) = &report.error
-            && !text.is_empty()
-        {
+    let unmet = report.unmet_requirements();
+    if code == ExitNonzero && !unmet.is_empty() {
+        problem = problem.advice(format!("In composer.lock, {}.", unmet.join("; ")));
+    } else if code == ExitNonzero {
+        if include_output && let Some(text) = &report.error {
             problem = problem.external(Source::Composer, text);
+        } else {
+            let check = ["ripht", "ext", "check", &app.to_string_lossy()].map(str::to_owned);
+            problem = problem.advice(format!(
+                "Run `{}` to see what Composer reports.",
+                shell_text(&check)
+            ));
         }
     } else if include_output && let Some(error) = &report.error {
         problem = problem.debug(error);

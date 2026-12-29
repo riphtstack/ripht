@@ -857,6 +857,10 @@ fn serve_json_redacts_external_composer_diagnostics() {
             .unwrap()
             .contains("did not pass the Composer requirements check")
     );
+    assert!(event["error"].as_str().unwrap().ends_with(&format!(
+        "Run `ripht ext check {}` to see what Composer reports.",
+        app.canonicalize().unwrap().display()
+    )));
     let checked = support::ripht_command(temp.path())
         .args([
             "ext",
@@ -876,10 +880,196 @@ fn serve_json_redacts_external_composer_diagnostics() {
         report["error"]["detail"],
         "  password=secret-composer-value\nmissing ext-curl  \n"
     );
-    assert_eq!(
-        report["error"]["next"],
-        serde_json::json!(["ripht", "ext", "check", app.canonicalize().unwrap()])
-    );
+    assert!(report["error"]["next"].is_null());
+}
+
+/// Composer writes both entries for one application: a missing extension and
+/// a PHP too old for a package.
+#[cfg(unix)]
+#[test]
+fn a_failed_requirements_check_names_what_the_build_lacks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    install_current_build(&store, write_bundle);
+    let app = temp.path().join("app");
+    fs::create_dir_all(app.join("public")).unwrap();
+    fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(app.join("composer.lock"), "{}").unwrap();
+    let composer = temp.path().join("composer");
+    let entry = |name, version, status, source, constraint| {
+        serde_json::json!({
+            "name": name,
+            "version": version,
+            "status": status,
+            "failed_requirement": {
+                "source": source,
+                "type": "requires",
+                "target": name,
+                "constraint": constraint
+            },
+            "provider": null
+        })
+    };
+    let printed = serde_json::json!([
+        entry("ext-maple", "n/a", "missing", "__root__", "*"),
+        entry("php", PHP_VERSION, "failed", "cedar/cable", "^9.0"),
+        {"name": "ext-json", "version": PHP_VERSION, "status": "success", "failed_requirement": null, "provider": null}
+    ]);
+    fs::write(
+        &composer,
+        format!("#!/bin/sh\ncat <<'JSON'\n{printed}\nJSON\nexit 2\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&composer, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for command in [&["ext", "check"][..], &["doctor"], &["serve"]] {
+        let output = support::ripht_command(temp.path())
+            .args(command)
+            .arg("--build-store")
+            .arg(&store)
+            .arg("--composer")
+            .arg(&composer)
+            .arg(&app)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success(), "{command:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!(
+                "This PHP build did not pass the Composer requirements check. In composer.lock, \
+                 the application needs ext-maple, which is missing; \
+                 cedar/cable needs php ^9.0, and this build has {PHP_VERSION}."
+            )),
+            "{command:?}: {stderr}"
+        );
+        assert!(!stderr.contains("next:"), "{command:?}: {stderr}");
+    }
+}
+
+/// Neither the setting nor a path is part of what the file system reports.
+#[cfg(unix)]
+#[test]
+fn an_application_path_that_cannot_be_served_is_named_with_its_setting() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let store = root.join("runtime/default");
+    install_current_build(&store, write_bundle);
+    let app = root.join("app");
+    fs::create_dir_all(app.join("public")).unwrap();
+    fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
+    fs::write(app.join("public/notes.txt"), "ok").unwrap();
+    fs::write(app.join("other.php"), "<?php echo 'ok';").unwrap();
+    std::os::unix::fs::symlink("../other.php", app.join("public/link.php")).unwrap();
+    let settings = app.join("ripht.toml");
+
+    for (file, arguments, setting, path, reason) in [
+        (
+            "",
+            &["--public", "none", "--front-controller", "none/index.php"][..],
+            "[app] public from the command line",
+            "none",
+            "does not exist",
+        ),
+        (
+            "[app]\npublic = \"public\"\nfront_controller = \"public/main.php\"\n",
+            &[],
+            "[app] front_controller from FILE (line 3, column 20)",
+            "public/main.php",
+            "does not exist",
+        ),
+        (
+            "",
+            &["--front-controller", "public/notes.txt"],
+            "[app] front_controller from the command line",
+            "public/notes.txt",
+            "is not a PHP file",
+        ),
+        (
+            "",
+            &["--front-controller", "public/link.php"],
+            "[app] front_controller from the command line",
+            "public/link.php",
+            "leads outside the public directory",
+        ),
+    ] {
+        fs::write(&settings, file).unwrap();
+        for command in ["serve", "doctor"] {
+            let output = support::ripht_command(&root)
+                .arg(command)
+                .args(arguments)
+                .arg("--build-store")
+                .arg(&store)
+                .arg(&app)
+                .output()
+                .unwrap();
+
+            assert!(!output.status.success(), "{command} {arguments:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let expected = format!(
+                "{} is '{}', which {reason}.",
+                setting.replace("FILE", settings.to_str().unwrap()),
+                app.join(path).display()
+            );
+            assert!(stderr.contains(&expected), "{command}: {stderr}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_address_that_serve_cannot_listen_on_is_named() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    install_current_build(&store, write_bundle);
+    let app = temp.path().join("app");
+    fs::create_dir_all(app.join("public")).unwrap();
+    fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = taken.local_addr().unwrap().to_string();
+
+    for (address, reason) in [
+        (taken.as_str(), "is already in use"),
+        // An address reserved for documentation, which no computer has.
+        ("192.0.2.1:8747", "does not belong to this computer"),
+    ] {
+        let output = support::ripht_command(temp.path())
+            .args(["serve", "--address", address, "--build-store"])
+            .arg(&store)
+            .arg(&app)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let expected = format!("The address {address} {reason}. Choose another with --address.");
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+}
+
+/// The request line holds the path as it was written.
+#[cfg(unix)]
+#[test]
+fn doctor_names_the_option_of_a_path_it_cannot_request() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    install_current_build(&store, write_bundle);
+
+    for path in ["/a b", "/a\r\nHost: b", "/a?b", "/a#b", "/\u{e4}", "a"] {
+        let output = support::ripht_command(temp.path())
+            .args(["doctor", "--json", "--probe-path", path, "--build-store"])
+            .arg(&store)
+            .output()
+            .unwrap();
+
+        let report = json_report(&output, "doctor", false);
+        assert_eq!(report["error"]["code"], "probe_path_invalid", "{path}");
+        let message = report["error"]["message"].as_str().unwrap();
+        assert!(message.contains("--probe-path"), "{path}: {message}");
+    }
 }
 
 #[cfg(unix)]

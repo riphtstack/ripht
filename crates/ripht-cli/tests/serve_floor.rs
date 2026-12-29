@@ -1541,7 +1541,14 @@ fn serve_and_doctor_refuse_php_ini_too_long_for_a_php_child() {
 
         assert!(!output.status.success(), "{command}: {text}");
         assert!(
-            text.contains("[php.ini]") && text.contains("2,048 bytes"),
+            text.contains(
+                "The [php.ini] entries are too long for PHP children: \
+                 they must fit in 2,048 bytes with Ripht's own settings."
+            ),
+            "{command}: {text}"
+        );
+        assert!(
+            text.contains("\"serve_php_ini_too_long\""),
             "{command}: {text}"
         );
         assert!(

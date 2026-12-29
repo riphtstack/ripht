@@ -129,13 +129,14 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 }
 
 pub(crate) fn home_problem(error: &io::Error) -> Problem {
-    let message = if error.kind() == io::ErrorKind::InvalidInput {
-        error.to_string()
-    } else {
-        "Ripht couldn't find your PHP builds. Set RIPHT_HOME to an absolute directory you can use."
-            .to_owned()
-    };
-    Problem::reported(CliProblemCode::PhpHomeUnavailable, message).debug(error)
+    if error.kind() == io::ErrorKind::InvalidInput {
+        return Problem::reported(CliProblemCode::PhpHomeUnavailable, error.to_string());
+    }
+    Problem::reported(
+        CliProblemCode::PhpHomeUnavailable,
+        "Ripht couldn't find your PHP builds. Set RIPHT_HOME to an absolute directory you can use.",
+    )
+    .debug(error)
 }
 
 pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {

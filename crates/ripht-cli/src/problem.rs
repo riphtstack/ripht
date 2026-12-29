@@ -984,6 +984,15 @@ impl fmt::Display for Problem {
 impl Error for Problem {}
 
 fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
+    if let ConfigError::ReadFile {
+        file,
+        reason: io::ErrorKind::NotFound,
+    } = error
+    {
+        problem.what = format!("The settings file '{}' does not exist.", file.display()).into();
+        problem.debug_detail = None;
+        return problem;
+    }
     if let ConfigError::ReadFile { file, reason } = error {
         problem.what = format!("Ripht couldn't read '{}'.", file.display()).into();
         problem.source = Source::Os;

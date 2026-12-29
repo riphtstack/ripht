@@ -568,24 +568,24 @@ fn main() -> ExitCode {
     code
 }
 
-/// Reports a PHP build-selection failure before dispatch, formatting it as a
-/// `ripht.cli` JSON payload when the user ran `ripht doctor --json`.
+/// Reports a PHP build-selection failure before dispatch in the form the command
+/// reports its own: the JSON of `ripht doctor --json` and the log of `ripht serve`.
 fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitCode {
-    if let Ok(Cli {
-        command: CommandKind::Doctor(args),
-        ..
-    }) = Cli::try_parse_from(arguments)
-        && args.json
-    {
-        return exit_code(Err(render_problem(
+    match Cli::try_parse_from(arguments).map(|cli| cli.command) {
+        Ok(CommandKind::Doctor(args)) if args.json => exit_code(Err(render_problem(
             true,
             CommandName::Doctor,
             Some(ProblemPhase::Build),
             problem,
-        )));
+        ))),
+        Ok(CommandKind::Serve(args)) => {
+            exit_code(Err(host::serve::log_failed_start(&args, problem)))
+        }
+        _ => {
+            problem.print_stderr();
+            ExitCode::FAILURE
+        }
     }
-    problem.print_stderr();
-    ExitCode::FAILURE
 }
 
 /// Runs the worker half of `ripht serve`, `ripht doctor`, and `php -S`.
@@ -603,7 +603,7 @@ fn serve_as_worker(
     if let Some(entry) = ripht::advanced::serve::take_worker_child_entry()? {
         let autoload = match autoload {
             Some(file) => Some(file),
-            None => run::child_autoload(&std::env::current_dir()?),
+            None => run::child_autoload(&std::env::current_dir()?).ok(),
         };
         if let Some(autoload) = autoload {
             process.child_boot(ChildBoot::new(autoload, entry))?;

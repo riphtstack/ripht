@@ -393,12 +393,24 @@ pub(super) fn execute_arguments(
 
             if let Some(entry) = child_entry {
                 let mut directory = working_directory()?;
+                let mut own_directory = None;
                 if !named.is_empty() {
                     directory.push(named);
+                    own_directory = std::fs::canonicalize(&directory).ok();
                     directory.pop();
                 }
-                let Some(autoload) = child_autoload(&directory) else {
-                    return Ok(no_child_autoload(entry));
+                // A script reached through a link can belong to an application
+                // that only its own path is in.
+                let autoload = child_autoload(&directory).or_else(|missing| {
+                    own_directory
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .and_then(|directory| child_autoload(directory).ok())
+                        .ok_or(missing)
+                });
+                let autoload = match autoload {
+                    Ok(autoload) => autoload,
+                    Err(missing) => return Ok(no_child_autoload(missing, entry)),
                 };
                 process.child_boot(ChildBoot::new(autoload, entry).unlimited())?;
             }
@@ -518,8 +530,9 @@ fn serve_development(
         server = server.router_script(path);
     }
     if let Some(entry) = child_entry {
-        let Some(autoload) = child_autoload(&document_root) else {
-            return Ok(no_child_autoload(entry));
+        let autoload = match child_autoload(&document_root) {
+            Ok(autoload) => autoload,
+            Err(missing) => return Ok(no_child_autoload(missing, entry)),
         };
         server = server.child_entry(entry).child_autoload(autoload);
     }
@@ -649,21 +662,44 @@ fn working_directory() -> Result<PathBuf, Box<dyn Error>> {
 
 /// The Composer autoload file that the PHP children of a program in `directory`
 /// load.
-///
-/// `None` outside a Composer project or before `composer install` has generated
-/// the file.
-pub(super) fn child_autoload(directory: &Path) -> Option<PathBuf> {
-    let location = locate_composer_from(directory).ok()??;
-    let project = parse_composer(&location).ok()?;
-    let autoload = project.vendor_directory().join("autoload.php");
-
-    autoload.is_file().then_some(autoload)
+pub(super) fn child_autoload(directory: &Path) -> Result<PathBuf, MissingAutoload> {
+    let location = locate_composer_from(directory).ok().flatten();
+    let project = parse_composer(&location.ok_or(MissingAutoload::ComposerJson)?);
+    project
+        .map(|project| project.vendor_directory().join("autoload.php"))
+        .ok()
+        .filter(|autoload| autoload.is_file())
+        .ok_or(MissingAutoload::File)
 }
 
-fn no_child_autoload(entry: &str) -> ExitCode {
-    report(format_args!(
-        "No vendor/autoload.php was found for --child-entry {entry}. Run `composer install` first."
-    ));
+/// Why a program has no Composer autoload file for its PHP children.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MissingAutoload {
+    /// No `composer.json` says where the file is.
+    ComposerJson,
+    /// `composer install` has not written the file.
+    File,
+}
+
+impl MissingAutoload {
+    pub(super) fn message(self, entry: &str) -> String {
+        match self {
+            Self::ComposerJson => format!(
+                "No composer.json was found for --child-entry {entry}. PHP children load the autoload file of a Composer project."
+            ),
+            Self::File => format!("No vendor/autoload.php was found for --child-entry {entry}."),
+        }
+    }
+}
+
+fn no_child_autoload(missing: MissingAutoload, entry: &str) -> ExitCode {
+    let message = missing.message(entry);
+    match missing {
+        MissingAutoload::ComposerJson => report(format_args!("{message}")),
+        MissingAutoload::File => {
+            report(format_args!("{message} Run `composer install` first."));
+        }
+    }
     ExitCode::from(1)
 }
 

@@ -381,6 +381,32 @@ fn a_branch_in_the_environment_names_the_command_that_installs_it() {
     );
 }
 
+/// The build store holds only a `current` build, so nothing reads who made it
+/// before its worker starts.
+#[test]
+fn a_worker_of_an_older_ripht_that_does_not_start_is_named_as_one() {
+    let release = Release::new(true);
+    let store = release.home.join("other");
+    support::install_current_build(&store, |build| {
+        let worker = Path::new(env!("CARGO_BIN_EXE_ripht-cli-test-worker"));
+        write_bundle_with_worker_binary(build, worker, PHP_VERSION);
+    });
+    fs::create_dir(release.root.path().join("public")).unwrap();
+    fs::write(release.root.path().join("public/index.php"), "ok").unwrap();
+    let store = store.to_str().unwrap();
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    let hint = format!("env RIPHT_BUILD_STORE={store} ripht use {branch} --global");
+    let reason = format!("PHP {PHP_VERSION} was made by an older Ripht.");
+
+    let serve = release.run(&["serve", "--build-store", store, "--address", "127.0.0.1:0"]);
+    assert!(!serve.status.success());
+    let log = String::from_utf8(serve.stderr).unwrap();
+    assert!(log.contains(&reason) && log.contains(&hint), "{log}");
+
+    let refused = release.follow_the_hint(&["doctor", "--build-store", store], &[], &hint);
+    assert!(refused.contains(&reason), "{refused}");
+}
+
 #[test]
 fn use_replaces_a_damaged_build_of_this_release() {
     type Damage = fn(&Path);

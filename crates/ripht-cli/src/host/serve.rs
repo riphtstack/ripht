@@ -36,20 +36,27 @@ impl std::fmt::Display for ServeErrorRendered {
 
 impl Error for ServeErrorRendered {}
 
-fn init_logging(
-    log_format: LogFormat,
-    log_level: Option<&str>,
-) -> Result<StderrLog, Box<dyn Error>> {
+/// What to log: `--log-level`, else `RUST_LOG`, else `info`.
+fn log_filter(log_level: Option<&str>) -> Result<EnvFilter, Box<Problem>> {
+    let filter = match (log_level, std::env::var("RUST_LOG")) {
+        (Some(level), _) => EnvFilter::try_new(level).map_err(|error| error.to_string()),
+        (None, Ok(level)) => EnvFilter::try_new(level).map_err(|error| error.to_string()),
+        (None, Err(std::env::VarError::NotPresent)) => Ok(EnvFilter::new("info")),
+        (None, Err(error)) => Err(error.to_string()),
+    };
+    filter.map_err(|error| Box::new(logging_problem().debug(error)))
+}
+
+fn logging_problem() -> Problem {
+    Problem::reported(
+        CliProblemCode::LoggingInvalid,
+        "Check --log-level or RUST_LOG.",
+    )
+}
+
+fn init_logging(log_format: LogFormat, filter: EnvFilter) -> Result<StderrLog, Box<dyn Error>> {
     let stderr_is_terminal = std::io::stderr().is_terminal();
     let format = resolve_log_format(log_format, stderr_is_terminal);
-    let filter = match log_level {
-        Some(level) => parse_log_filter(level)?,
-        None => match std::env::var("RUST_LOG") {
-            Ok(level) => parse_log_filter(&level)?,
-            Err(std::env::VarError::NotPresent) => EnvFilter::new("info"),
-            Err(error) => return Err(std::io::Error::other(error.to_string()).into()),
-        },
-    };
 
     let log = StderrLog::start()?;
     // The subscriber reports its own errors with `eprintln!`, which waits for
@@ -79,11 +86,6 @@ fn init_logging(
     Ok(log)
 }
 
-fn parse_log_filter(value: &str) -> Result<EnvFilter, std::io::Error> {
-    EnvFilter::try_new(value)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
-}
-
 fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat {
     match format {
         LogFormat::Auto if stderr_is_terminal => LogFormat::Compact,
@@ -98,13 +100,12 @@ pub(crate) fn run(
     extensions: &RegisteredExtensions,
     build: Option<&LeasedBuild>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    let _log = init_logging(args.log_format, args.log_level.as_deref()).map_err(|error| {
-        Problem::reported(
-            CliProblemCode::LoggingInvalid,
-            "Check --log-level or RUST_LOG.",
-        )
-        .debug(error)
-    })?;
+    let filter = match log_filter(args.log_level.as_deref()) {
+        Ok(filter) => filter,
+        Err(problem) => return Err(log_failed_start(&args, *problem)),
+    };
+    let _log =
+        init_logging(args.log_format, filter).map_err(|error| logging_problem().debug(error))?;
 
     match run_serve(args, config_file, extensions, build) {
         Ok(None) => Ok(ExitCode::SUCCESS),
@@ -113,22 +114,34 @@ pub(crate) fn run(
         // Interrupted while its workers started: Windows has no signal to end by.
         #[cfg(windows)]
         Ok(Some(_)) => Ok(ExitCode::SUCCESS),
-        // The log level leaves this error out, so `main` prints it.
-        Err(error) if !tracing::enabled!(target: "ripht::server", tracing::Level::ERROR) => {
-            Err(error)
-        }
-        Err(error) => {
-            tracing::error!(
-                target: "ripht::server",
-                event = "server.error",
-                error_code = CliProblemCode::ServeFailed.as_str(),
-                reason_code = error.code(),
-                error = %error.log_message(),
-                "ripht serve failed"
-            );
-            Err(Box::new(ServeErrorRendered))
-        }
+        Err(error) => Err(log_failure(error)),
     }
+}
+
+/// Logs `problem`, which came up before the log of `ripht serve` started, in the
+/// format `args` asks for. Returns what is left for `main` to report.
+pub(crate) fn log_failed_start(args: &ServeArgs, problem: Problem) -> Box<dyn Error> {
+    let filter = log_filter(args.log_level.as_deref()).unwrap_or_else(|_| EnvFilter::new("info"));
+    let Ok(_log) = init_logging(args.log_format, filter) else {
+        return Box::new(problem);
+    };
+    log_failure(Box::new(problem))
+}
+
+fn log_failure(error: Box<Problem>) -> Box<dyn Error> {
+    // The log level leaves this error out, so `main` prints it.
+    if !tracing::enabled!(target: "ripht::server", tracing::Level::ERROR) {
+        return error;
+    }
+    tracing::error!(
+        target: "ripht::server",
+        event = "server.error",
+        error_code = CliProblemCode::ServeFailed.as_str(),
+        reason_code = error.code(),
+        error = %error.log_message(),
+        "ripht serve failed"
+    );
+    Box::new(ServeErrorRendered)
 }
 
 fn run_serve(
@@ -403,11 +416,5 @@ mod tests {
             resolve_log_format(LogFormat::Json, true),
             LogFormat::Json
         ));
-    }
-
-    #[test]
-    fn log_level_rejects_invalid_filter_directives() {
-        assert!(parse_log_filter("ripht::access=info").is_ok());
-        assert!(parse_log_filter("ripht::access=not-a-level").is_err());
     }
 }

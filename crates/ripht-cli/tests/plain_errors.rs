@@ -207,6 +207,67 @@ fn a_failed_start_is_reported_whatever_the_log_level() {
     assert_eq!(event["reason_code"], "application_unavailable");
 }
 
+/// These errors come before the log starts, or keep it from starting.
+#[test]
+fn a_failed_start_is_logged_in_the_format_that_was_asked_for() {
+    let temp = tempdir().unwrap();
+    for (variable, arguments, reason) in [
+        (("RIPHT_PHP_BUILD", "cedar"), &[][..], "build_not_found"),
+        (("RIPHT_BUILD_STORE", "file"), &[], "php_home_unavailable"),
+        (("RUST_LOG", "x=y=z"), &[], "logging_invalid"),
+        (
+            ("RUST_LOG", "info"),
+            &["--log-level", "x=y=z"],
+            "logging_invalid",
+        ),
+    ] {
+        let start = |format: &str| {
+            let output = ripht_command(temp.path())
+                .env(variable.0, variable.1)
+                .args(["serve", "--log-format", format])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{variable:?}");
+            assert!(output.stdout.is_empty(), "{variable:?}");
+            String::from_utf8(output.stderr).unwrap()
+        };
+
+        let line = start("json");
+        let event: serde_json::Value =
+            serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"));
+        assert_eq!(event["event"], "server.error", "{line}");
+        assert_eq!(event["reason_code"], reason, "{line}");
+
+        let text = start("compact");
+        assert!(text.contains("ripht serve failed"), "{text}");
+        assert!(text.contains(reason), "{text}");
+    }
+}
+
+#[test]
+fn a_settings_file_that_does_not_exist_is_named() {
+    let temp = tempdir().unwrap();
+    let missing = temp.path().canonicalize().unwrap().join("missing.toml");
+    for command in [&["run", "-r", "1;"][..], &["builds"]] {
+        let output = ripht_command(temp.path())
+            .args(["--config", "missing.toml"])
+            .args(command)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{command:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!(
+                "error: The settings file '{}' does not exist.\n",
+                missing.display()
+            ),
+            "{command:?}"
+        );
+    }
+}
+
 #[test]
 fn run_takes_a_project_file_before_or_after_its_name() {
     let temp = tempdir().unwrap();

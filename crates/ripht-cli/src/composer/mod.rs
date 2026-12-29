@@ -144,6 +144,32 @@ impl ComposerReport {
         )
     }
 
+    /// What the packages need and this PHP build does not have.
+    pub(crate) fn unmet_requirements(&self) -> Vec<String> {
+        let entries = self.details.as_ref().and_then(Value::as_array);
+        entries
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry["name"].as_str()?;
+                let needed = &entry["failed_requirement"];
+                let package = match needed["source"].as_str() {
+                    None | Some("__root__") => "the application",
+                    Some(package) => package,
+                };
+                match entry["status"].as_str()? {
+                    "missing" => Some(format!("{package} needs {name}, which is missing")),
+                    "failed" => Some(format!(
+                        "{package} needs {name} {}, and this build has {}",
+                        needed["constraint"].as_str()?,
+                        entry["version"].as_str()?
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn summary(&self) -> &'static str {
         match self.status {
             ComposerStatus::Passed => "passed",
