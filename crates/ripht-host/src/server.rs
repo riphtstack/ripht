@@ -887,11 +887,11 @@ impl fmt::Display for ServeError {
             Self::ListenerStopped => formatter.write_str("HTTP listener stopped unexpectedly"),
             Self::WriteTimeout(timeout) => write!(
                 formatter,
-                "write timeout {timeout:?} must be above zero and within the monotonic clock range"
+                "write timeout {timeout:?} must be greater than zero and short enough for the timer"
             ),
             Self::ConnectionIdleTimeout(timeout) => write!(
                 formatter,
-                "connection idle timeout {timeout:?} must be above zero and within the monotonic clock range"
+                "connection idle timeout {timeout:?} must be greater than zero and short enough for the timer"
             ),
         }
     }
