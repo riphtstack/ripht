@@ -12,7 +12,7 @@ Two kinds of settings meet in a Ripht app. `ripht.toml` is Ripht's own: where th
 | `[build] store` | `$RIPHT_HOME/builds` | where the project keeps PHP builds. On Windows, it holds the builds `ripht use` installs for Cargo; `ripht setup --from`, `ripht serve`, `ripht doctor` and `ripht ext` keep theirs in `<RIPHT_HOME>\runtimes`, which only `RIPHT_HOME` moves |
 | `[serve] address` | `127.0.0.1:8747` | the address `ripht serve` listens on (accepts an IP address or `localhost` with a port; other hostnames are refused) |
 | `[serve] workers` | 1 | the worker count when the program doesn't set one |
-| `[serve] request_timeout` | `30s` | how long a PHP request may take, its wait for a worker included. One that takes longer is ended and its worker replaced; the client gets `504` if PHP hasn't sent a response yet |
+| `[serve] request_timeout` | `30s` | how long a PHP request may take, including time waiting for a worker. One that takes longer is ended and its worker replaced; the client gets `504` if PHP has not sent a response yet |
 | `[serve] connection_idle_timeout` | `75s` | how long a client connection may stay open without an active request |
 | `[serve] write_timeout` | `60s` | how long a client may read no response bytes before its connection is closed |
 | `[serve] max_connections` | 1024, plus one for each held stream the server allows | the client connections open at once. A number set here is exact |

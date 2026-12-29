@@ -127,7 +127,7 @@ impl From<PhpBuild> for WorkerSource {
 /// | [`workers(n)`](Self::workers) | `1` | Fixed pool of `n` PHP worker processes; each runs one request at a time |
 /// | [`queue(n)`](Self::queue) | `64` | Requests wait here when all workers are busy; a full queue returns `503` |
 /// | [`max_requests(n)`](Self::max_requests) | `500` | Replaces each worker with a fresh process after `n` requests |
-/// | [`request_timeout(d)`](Self::request_timeout) | `30 s` | Stops a request that takes longer than `d`, its wait for a worker included, and replaces its worker (`504` if headers were not sent; cuts an open stream) |
+/// | [`request_timeout(d)`](Self::request_timeout) | `30 s` | Stops a request that takes longer than `d`, including time waiting for a worker, and replaces its worker (`504` if headers were not sent; cuts an open stream) |
 /// | [`process_model(m)`](Self::process_model) | `Fork` (`Exec` on Windows) | `Fork` forks workers from one template process with shared OPcache; `Exec` starts PHP separately per worker |
 /// | [`traced_workers(n)`](Self::traced_workers) | all workers when tracing | Enables the PHP call tracer on only `n` workers |
 /// | [`trace_sample(s)`](Self::trace_sample) | every request | Chooses which requests traced workers record |
@@ -402,8 +402,8 @@ impl AppServer {
         self
     }
 
-    /// Sets the maximum time a single PHP request may take, its wait for a worker
-    /// included (default: 30 seconds, or `[serve] request_timeout`).
+    /// Sets the maximum time a single PHP request may take, including time
+    /// waiting for a worker (default: 30 seconds, or `[serve] request_timeout`).
     ///
     /// A request still running past this deadline is stopped and its worker is
     /// replaced. Clients receive `504 Gateway Timeout` if no response headers
@@ -976,8 +976,8 @@ impl AppPool {
         self
     }
 
-    /// Sets the maximum time a single PHP request may take, its wait for a worker
-    /// included (default: 30 seconds, or `[serve] request_timeout`).
+    /// Sets the maximum time a single PHP request may take, including time
+    /// waiting for a worker (default: 30 seconds, or `[serve] request_timeout`).
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.settings.limits.request_timeout = Some(timeout);
         self
