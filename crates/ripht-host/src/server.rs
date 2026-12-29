@@ -52,6 +52,10 @@ use crate::{
 };
 use crate::{ListenerSource, TransportAcceptor};
 
+/// How long a stopped server waits for the access records of the requests it
+/// ended.
+const LAST_RECORDS: Duration = Duration::from_secs(1);
+
 type RouterTransform = Box<dyn FnOnce(Router) -> Router + Send + 'static>;
 
 #[derive(Clone, Default)]
@@ -473,7 +477,11 @@ where
                     finish_listener(listener, &task_control).await
                 }
             };
+            let recorded = task_control.drain().all_recorded();
+            let _ = tokio::time::timeout(LAST_RECORDS, recorded).await;
+
             drop(runtime);
+
             result
         });
 

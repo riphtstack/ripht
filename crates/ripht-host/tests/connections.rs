@@ -15,9 +15,9 @@ use axum::routing::get;
 use hyper_util::rt::TokioIo;
 use ripht_host::{
     Acceptor, DynamicRequest, FactSubscriber, HeldStreams, HostFact, HostRouterConfig,
-    PhpResponseEvent, PoolConfig, ProcessModel, ResolverConfig, RunningServer, RuntimeAdapter,
-    RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownRequest, StreamMessage,
-    WorkerCommand, WorkerCount,
+    PhpResponseEvent, PoolConfig, ProcessModel, RequestOutcome, ResolverConfig, RunningServer,
+    RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownRequest,
+    StreamMessage, WorkerCommand, WorkerCount,
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -975,6 +975,64 @@ async fn a_graceful_stop_reads_the_request_of_a_new_connection() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_once_every_request_is_recorded() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let facts = server.control().subscribe_facts();
+    let mut downloads = Vec::new();
+
+    for _ in 0..100 {
+        let mut download = connect(&server).await;
+
+        download
+            .write_all(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("request");
+        read_until(&mut download, "\r\n\r\n").await;
+        downloads.push(download);
+    }
+
+    server
+        .shutdown(ShutdownRequest::forced(None))
+        .await
+        .expect("shutdown");
+    assert_eq!(records(facts), vec!["/large.bin 200 canceled"; 100]);
+}
+
+/// The server closed them, so the records do not say that the clients left.
+#[tokio::test]
+async fn clients_that_take_no_bytes_are_recorded_as_canceled() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .write_timeout(WRITE_TIMEOUT)
+        .start()
+        .await
+        .expect("server");
+    let mut facts = server.control().subscribe_facts();
+    let mut http1 = connect(&server).await;
+
+    http1
+        .write_all(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+
+    let _http2 = http2_body(&server, "/large.bin").await;
+
+    for _ in 0..2 {
+        let fact = tokio::time::timeout(Duration::from_secs(10), facts.receive());
+        let Ok(Ok(HostFact::RequestCompleted(request))) = fact.await else {
+            panic!("a client that takes no bytes stayed connected");
+        };
+        assert_eq!(
+            (request.outcome, request.client_closed),
+            (RequestOutcome::Canceled, false)
+        );
+    }
+
+    stop(server).await;
+}
+
 /// A pool leaves its connections to another server, and drains the same way.
 #[tokio::test]
 async fn a_stopping_pool_takes_uploads_that_began_and_refuses_new_ones() {
@@ -1025,6 +1083,91 @@ async fn a_stopping_pool_takes_uploads_that_began_and_refuses_new_ones() {
         (StatusCode::OK, "generation-1:/upload".to_string())
     );
     pool.wait().await.expect("stopped");
+}
+
+#[tokio::test]
+async fn a_graceful_stop_ends_at_its_deadline() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let facts = server.control().subscribe_facts();
+    let mut upload = connect(&server).await;
+    let mut download = connect(&server).await;
+
+    begin_upload(&mut upload).await;
+    download
+        .write_all(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    read_until(&mut download, "\r\n\r\n").await;
+    tokio::time::sleep(IDLE / 4).await;
+
+    let started = Instant::now();
+    let stopping = tokio::spawn(
+        server.shutdown(
+            ShutdownRequest::graceful()
+                .drain(IDLE)
+                .deadline(IDLE * 2)
+                .build()
+                .expect("shutdown request"),
+        ),
+    );
+    let refused = answer(&mut upload).await;
+
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    stopping.await.expect("task").expect("shutdown");
+
+    let took = started.elapsed();
+
+    assert!((IDLE * 2..IDLE * 2 + LATE).contains(&took), "{took:?}");
+    assert_eq!(
+        records(facts),
+        ["/large.bin 200 canceled", "/upload 503 canceled",]
+    );
+}
+
+#[tokio::test]
+async fn a_second_stop_ends_everything_at_once() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let facts = server.control().subscribe_facts();
+    let control = server.control();
+    let mut stream = connect(&server).await;
+    let mut upload = connect(&server).await;
+    let mut download = connect(&server).await;
+
+    stream
+        .write_all(b"GET /sse-barrier HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    read_until(&mut stream, "data: first").await;
+    begin_upload(&mut upload).await;
+    download
+        .write_all(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    read_until(&mut download, "\r\n\r\n").await;
+
+    let stopping = tokio::spawn(server.shutdown(drain()));
+
+    tokio::time::sleep(IDLE).await;
+    assert!(!stopping.is_finished());
+
+    let started = Instant::now();
+
+    control
+        .request_shutdown(ShutdownRequest::forced(None))
+        .await
+        .expect("second stop");
+    stopping.await.expect("task").expect("shutdown");
+    assert!(started.elapsed() < LATE, "{:?}", started.elapsed());
+    assert_eq!(
+        records(facts),
+        [
+            "/large.bin 200 canceled",
+            "/sse-barrier 200 canceled",
+            "/upload 503 canceled",
+        ]
+    );
 }
 
 /// A transport handshake that waits for the client's first byte, and counts

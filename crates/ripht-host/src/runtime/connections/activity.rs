@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::ConnectionLimits;
+use crate::access::ClosedByServer;
 
 /// HTTP/2 control frames, such as the answer to a ping, fit in a write of this
 /// size. They go out whether or not the client takes its answers.
@@ -32,6 +33,7 @@ const RECENT: Duration = Duration::from_millis(100);
 pub(super) struct Activity {
     state: Mutex<State>,
     closing: Notify,
+    closed_by_server: ClosedByServer,
 }
 
 struct State {
@@ -73,6 +75,7 @@ impl Activity {
                 closing_at: None,
             }),
             closing: Notify::new(),
+            closed_by_server: ClosedByServer::default(),
         }
     }
 
@@ -80,6 +83,11 @@ impl Activity {
     pub(super) fn close(&self) {
         self.lock().closing_at.get_or_insert_with(Instant::now);
         self.closing.notify_one();
+    }
+
+    /// The server ends the connection whether or not requests are open on it.
+    pub(super) fn cut_off(&self) {
+        self.closed_by_server.set();
     }
 
     /// Completes when another task calls [`Self::close`].
@@ -96,7 +104,11 @@ impl Activity {
                 .then(|| state.active_at + limits.write_timeout);
 
             return match (stalls_at, state.closing_at) {
-                (Some(at), _) if at <= now => Next::Stalled,
+                (Some(at), _) if at <= now => {
+                    self.cut_off();
+
+                    Next::Stalled
+                }
                 (_, Some(_)) => Next::Finish(now + GOODBYE),
                 (Some(at), None) => Next::Wait(at),
                 (None, None) => Next::Wait(now + limits.idle_timeout.min(limits.write_timeout)),
@@ -174,6 +186,10 @@ impl OpenRequest {
             unread: false,
             tunnel: false,
         }
+    }
+
+    pub(super) fn closed_by_server(&self) -> ClosedByServer {
+        self.activity.closed_by_server.clone()
     }
 
     pub(super) fn becomes_tunnel(&mut self) {

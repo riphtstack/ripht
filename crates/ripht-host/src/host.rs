@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::http::request::Parts;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -934,10 +935,6 @@ where
         ))
     }
 
-    pub(crate) fn fact_publisher(&self) -> FactPublisher {
-        self.server_control.fact_publisher()
-    }
-
     /// Returns the [`HostControl`] that subscribes to facts, rolls workers and
     /// stops this host.
     #[must_use]
@@ -1014,8 +1011,18 @@ where
         self.trace_sample.samples(request)
     }
 
-    pub(crate) fn next_request_id(&self) -> Result<RequestId, RuntimeError> {
+    fn next_request_id(&self) -> Result<RequestId, RuntimeError> {
         next_request_id(&self.request_ids)
+    }
+
+    /// Begins the access record of an HTTP request.
+    pub(crate) fn observe(&self, request: &Parts) -> Result<AccessObserver, RuntimeError> {
+        Ok(AccessObserver::new(
+            self.next_request_id()?,
+            request,
+            self.server_control.fact_publisher(),
+            self.server_control.drain.expect_record(),
+        ))
     }
 
     /// Lets a request in at its head, unless the host stops.
@@ -1694,7 +1701,7 @@ mod request_port;
 mod slot;
 mod supervisor;
 
-pub(crate) use drain::{Arrival, Drain};
+pub(crate) use drain::{Arrival, Drain, PendingRecord};
 pub(crate) use request_port::HostRequestPort;
 use supervisor::{ControlCommand, ShutdownScope, Supervisor, run_supervisor};
 

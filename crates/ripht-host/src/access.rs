@@ -10,11 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use crate::host::PendingRecord;
 use crate::{
     FactPublisher, HostFact, PhpAbortReason, PhpExecutionReport, PhpResponseEvent, PhpTrace,
     RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace, RuntimeError,
 };
 use axum::body::Body;
+use axum::http::StatusCode;
+use axum::http::request::Parts;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 
 const MAX_LOG_PATH_BYTES: usize = 4096;
@@ -34,6 +37,20 @@ pub(crate) fn next_request_id(counter: &AtomicU64) -> Result<RequestId, RuntimeE
         .map_err(|_| RuntimeError::RequestIdExhausted)
 }
 
+/// Whether the server ended a client connection while requests were open on it.
+#[derive(Clone, Default)]
+pub(crate) struct ClosedByServer(Arc<AtomicBool>);
+
+impl ClosedByServer {
+    pub(crate) fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 struct AccessState {
     request_id: RequestId,
     method: String,
@@ -43,7 +60,11 @@ struct AccessState {
     status: AtomicU16,
     response_bytes: AtomicU64,
     body_terminal: AtomicBool,
+    /// Whether the body broke off, which counts as the failure when nothing says
+    /// why.
+    body_failed: AtomicBool,
     client_closed: AtomicBool,
+    closed_by_server: ClosedByServer,
     php_terminal: AtomicBool,
     dispatch_terminal: AtomicBool,
     response_finalized: AtomicBool,
@@ -55,13 +76,22 @@ struct AccessState {
     failure: Mutex<Option<RequestOutcome>>,
     facts: FactPublisher,
     emitted: AtomicBool,
+    _record: PendingRecord,
 }
 
 impl AccessState {
     fn record_failure(&self, failure: RequestOutcome) {
-        if failure == RequestOutcome::ClientClosed {
-            self.client_closed.store(true, Ordering::Release);
-        }
+        let failure = match failure {
+            RequestOutcome::ClientClosed if self.closed_by_server.is_set() => {
+                RequestOutcome::Canceled
+            }
+            RequestOutcome::ClientClosed => {
+                self.client_closed.store(true, Ordering::Release);
+
+                failure
+            }
+            _ => failure,
+        };
         let mut current = lock(&self.failure);
         if current.is_none_or(|existing| failure.rank() > existing.rank()) {
             *current = Some(failure);
@@ -71,7 +101,13 @@ impl AccessState {
     fn completion(&self) -> RequestCompletion {
         let php = lock(&self.php).clone();
         let client_closed = self.client_closed.load(Ordering::Acquire)
-            || php.as_ref().is_some_and(|report| report.client_closed);
+            || !self.closed_by_server.is_set()
+                && php.as_ref().is_some_and(|report| report.client_closed);
+        let unexplained = if self.body_failed.load(Ordering::Acquire) {
+            RequestOutcome::WorkerError
+        } else {
+            RequestOutcome::Completed
+        };
 
         RequestCompletion {
             request_id: self.request_id,
@@ -82,7 +118,7 @@ impl AccessState {
             duration_ns: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             response_bytes: self.response_bytes.load(Ordering::Relaxed),
             client_closed,
-            outcome: (*lock(&self.failure)).unwrap_or(RequestOutcome::Completed),
+            outcome: (*lock(&self.failure)).unwrap_or(unexplained),
             php,
         }
     }
@@ -111,7 +147,7 @@ impl AccessState {
 }
 
 /// Records a request that never reached its end. One without an answer lost its
-/// client while it waited.
+/// client while it waited, unless the server closed the connection.
 impl Drop for AccessState {
     fn drop(&mut self) {
         if *self.emitted.get_mut() {
@@ -120,7 +156,11 @@ impl Drop for AccessState {
         if *self.response_finalized.get_mut() {
             self.record_failure(RequestOutcome::Canceled);
         } else {
-            *self.status.get_mut() = CLIENT_CLOSED_REQUEST;
+            *self.status.get_mut() = if self.closed_by_server.is_set() {
+                StatusCode::SERVICE_UNAVAILABLE.as_u16()
+            } else {
+                CLIENT_CLOSED_REQUEST
+            };
             self.record_failure(RequestOutcome::ClientClosed);
         }
         self.emit();
@@ -134,20 +174,22 @@ pub(crate) struct AccessObserver(Arc<AccessState>);
 impl AccessObserver {
     pub(crate) fn new(
         request_id: RequestId,
-        method: &str,
-        path: &str,
+        request: &Parts,
         facts: FactPublisher,
+        record: PendingRecord,
     ) -> Self {
         Self(Arc::new(AccessState {
             request_id,
-            method: method.to_string(),
-            path: safe_path(path),
+            method: request.method.to_string(),
+            path: safe_path(request.uri.path()),
             started: Instant::now(),
             route: Mutex::new(RequestRoute::RequestError),
             status: AtomicU16::new(0),
             response_bytes: AtomicU64::new(0),
             body_terminal: AtomicBool::new(false),
+            body_failed: AtomicBool::new(false),
             client_closed: AtomicBool::new(false),
+            closed_by_server: request.extensions.get().cloned().unwrap_or_default(),
             php_terminal: AtomicBool::new(true),
             dispatch_terminal: AtomicBool::new(false),
             response_finalized: AtomicBool::new(false),
@@ -156,7 +198,12 @@ impl AccessObserver {
             failure: Mutex::new(None),
             facts,
             emitted: AtomicBool::new(false),
+            _record: record,
         }))
+    }
+
+    pub(crate) fn request_id(&self) -> RequestId {
+        self.0.request_id
     }
 
     pub(crate) fn set_route(&self, route: RequestRoute) {
@@ -276,7 +323,7 @@ impl AccessObserver {
     }
 
     pub(crate) fn mark_body_error(&self) {
-        self.record_failure(RequestOutcome::WorkerError);
+        self.0.body_failed.store(true, Ordering::Release);
         self.0.body_terminal.store(true, Ordering::Release);
         self.try_emit();
     }
@@ -423,8 +470,10 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::atomic::AtomicU64;
 
+    use axum::http::Request;
     use http_body_util::BodyExt;
 
+    use crate::host::{Drain, MaintenanceWake};
     use crate::{
         FactReceiveError, FactSubscriber, PhpExecutionMessage, PhpMessageLevel, PhpTraceNode,
         fact_channel,
@@ -437,10 +486,27 @@ mod tests {
         method: &str,
         path: &str,
     ) -> (AccessObserver, FactSubscriber) {
+        observer_on(ClosedByServer::default(), request_id, method, path)
+    }
+
+    fn observer_on(
+        connection: ClosedByServer,
+        request_id: RequestId,
+        method: &str,
+        path: &str,
+    ) -> (AccessObserver, FactSubscriber) {
+        let drain = Drain::new(MaintenanceWake::channel().0);
+        let (request, ()) = Request::builder()
+            .method(method)
+            .uri(path)
+            .extension(connection)
+            .body(())
+            .expect("request")
+            .into_parts();
         let (publisher, subscriber) =
             fact_channel(NonZeroUsize::new(16).expect("test capacity")).expect("test fact channel");
         (
-            AccessObserver::new(request_id, method, path, publisher),
+            AccessObserver::new(request_id, &request, publisher, drain.expect_record()),
             subscriber,
         )
     }
@@ -561,6 +627,79 @@ mod tests {
                     == (499, true, RequestOutcome::ClientClosed)
         ));
         assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Closed));
+    }
+
+    #[test]
+    fn the_server_closing_a_connection_is_not_the_client_leaving() {
+        let ends = [
+            // Before the answer, while it is sent, and after the client left.
+            (false, false, (503, false, RequestOutcome::Canceled)),
+            (true, false, (200, false, RequestOutcome::Canceled)),
+            (true, true, (200, true, RequestOutcome::ClientClosed)),
+        ];
+
+        for (answered, client_left_first, expected) in ends {
+            let connection = ClosedByServer::default();
+            let (observer, mut subscriber) =
+                observer_on(connection.clone(), request_id(17), "GET", "/page");
+
+            observer.set_route(RequestRoute::FrontController);
+            observer.set_status(200);
+            if answered {
+                observer.mark_response_finalized();
+            }
+            if client_left_first {
+                observer.mark_body_dropped();
+            }
+            connection.set();
+            if answered {
+                observer.mark_body_dropped();
+            }
+            observer.observe_php_event(&PhpResponseEvent::RequestDone {
+                report: PhpExecutionReport {
+                    status_code: 200,
+                    exit_status: 0,
+                    succeeded: false,
+                    finalized_early: false,
+                    aborted: true,
+                    client_closed: true,
+                    timed_out: false,
+                    post_finish_duration_ns: None,
+                    abort_reason: Some(PhpAbortReason::ClientClosed),
+                    messages: Vec::new(),
+                },
+            });
+            drop(observer);
+
+            let Ok(HostFact::RequestCompleted(completion)) = subscriber.try_receive() else {
+                panic!("no completion");
+            };
+
+            assert_eq!(
+                (
+                    completion.status_code,
+                    completion.client_closed,
+                    completion.outcome
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_body_counts_when_nothing_says_why() {
+        let (unexplained, _facts) = observer(request_id(18), "GET", "/stream");
+        let (canceled, _facts) = observer(request_id(19), "GET", "/stream");
+
+        unexplained.mark_body_error();
+        canceled.mark_body_error();
+        canceled.mark_dispatch_terminal(Some(&RuntimeError::RequestCanceled));
+
+        assert_eq!(
+            unexplained.0.completion().outcome,
+            RequestOutcome::WorkerError
+        );
+        assert_eq!(canceled.0.completion().outcome, RequestOutcome::Canceled);
     }
 
     #[test]

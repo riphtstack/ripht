@@ -15,6 +15,8 @@ pub(crate) struct Drain {
     /// Requests whose head has arrived and that the supervisor has not queued,
     /// and [`Self::STOPPING`].
     arrivals: AtomicUsize,
+    /// Requests without their access record.
+    unrecorded: watch::Sender<usize>,
     deadline: watch::Sender<Option<Instant>>,
     maintenance: MaintenanceWake,
 }
@@ -25,6 +27,7 @@ impl Drain {
     pub(crate) fn new(maintenance: MaintenanceWake) -> Arc<Self> {
         Arc::new(Self {
             arrivals: AtomicUsize::new(0),
+            unrecorded: watch::Sender::new(0),
             deadline: watch::Sender::new(None),
             maintenance,
         })
@@ -45,6 +48,18 @@ impl Drain {
 
     pub(super) fn arriving(&self) -> usize {
         self.arrivals.load(Ordering::SeqCst) & !Self::STOPPING
+    }
+
+    pub(crate) fn expect_record(self: &Arc<Self>) -> PendingRecord {
+        self.unrecorded.send_modify(|requests| *requests += 1);
+
+        PendingRecord(Arc::clone(self))
+    }
+
+    /// Completes once every request has its access record.
+    pub(crate) async fn all_recorded(&self) {
+        let mut unrecorded = self.unrecorded.subscribe();
+        let _ = unrecorded.wait_for(|requests| *requests == 0).await;
     }
 
     /// Refuses requests that arrive from now on.
@@ -82,5 +97,14 @@ impl Drop for Arrival {
         if before == Drain::STOPPING + 1 {
             self.0.maintenance.notify();
         }
+    }
+}
+
+/// Dropped once the access record of its request is written.
+pub(crate) struct PendingRecord(Arc<Drain>);
+
+impl Drop for PendingRecord {
+    fn drop(&mut self) {
+        self.0.unrecorded.send_modify(|requests| *requests -= 1);
     }
 }

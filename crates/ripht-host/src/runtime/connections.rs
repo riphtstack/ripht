@@ -259,7 +259,18 @@ impl Connections {
             activity.close();
         }
 
-        while self.tasks.join_next().await.is_some() {}
+        while let Some(ended) = self.tasks.join_next_with_id().await {
+            self.forget(ended);
+        }
+    }
+}
+
+/// Ends the connections that are still open.
+impl Drop for Connections {
+    fn drop(&mut self) {
+        for activity in self.open.values() {
+            activity.cut_off();
+        }
     }
 }
 
@@ -365,6 +376,7 @@ impl ConnectionService {
         let mut request = request;
 
         request.extensions_mut().insert(ConnectInfo(connection));
+        request.extensions_mut().insert(open.closed_by_server());
 
         let response = self.router.clone().call(request);
 

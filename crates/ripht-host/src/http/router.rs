@@ -87,16 +87,10 @@ where
 {
     let (parts, body) = request.into_parts();
     let is_head = parts.method == Method::HEAD;
-    let request_id = match state.runtime.next_request_id() {
-        Ok(request_id) => request_id,
+    let observer = match state.runtime.observe(&parts) {
+        Ok(observer) => observer,
         Err(error) => return runtime_error_response(error),
     };
-    let observer = AccessObserver::new(
-        request_id,
-        parts.method.as_str(),
-        parts.uri.path(),
-        state.runtime.fact_publisher(),
-    );
     discard_unread_body(body, &parts.headers).await;
     if !is_head && parts.method != Method::GET {
         observer.set_route(RequestRoute::MethodNotAllowed);
@@ -190,16 +184,10 @@ where
         .map_or("/", |path| path.as_str())
         .to_string();
     let path = parts.uri.path().to_string();
-    let request_id = match state.runtime.next_request_id() {
-        Ok(request_id) => request_id,
+    let observer = match state.runtime.observe(&parts) {
+        Ok(observer) => observer,
         Err(error) => return runtime_error_response(error),
     };
-    let observer = AccessObserver::new(
-        request_id,
-        method.as_str(),
-        &path,
-        state.runtime.fact_publisher(),
-    );
     let accept_encoding = parts
         .headers
         .get_all(ACCEPT_ENCODING)
@@ -345,7 +333,7 @@ where
             let dispatch = state
                 .runtime
                 .begin_dispatch_reserved(
-                    request_id,
+                    observer.request_id(),
                     reservation,
                     dynamic,
                     (state.adapter_factory)(),

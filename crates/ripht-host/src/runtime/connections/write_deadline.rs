@@ -116,6 +116,7 @@ impl<S: Unpin> WriteDeadline<S> {
         let sleep = self.sleep.as_mut().expect("an armed deadline has a timer");
         ready!(sleep.as_mut().poll(cx));
         self.deadline = Deadline::TimedOut;
+        self.activity.cut_off();
         log_write_timeout(self.peer);
         Poll::Ready(io::ErrorKind::TimedOut.into())
     }
