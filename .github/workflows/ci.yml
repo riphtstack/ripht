@@ -38,7 +38,7 @@ jobs:
   linux:
     name: ${{ matrix.platform }} PHP ${{ matrix.php }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -223,7 +223,7 @@ jobs:
   windows-test:
     name: windows-x86_64 PHP ${{ matrix.php }} tests
     runs-on: windows-2025
-    timeout-minutes: 150
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -330,7 +330,7 @@ jobs:
     if: ${{ !github.event.repository.private }}
     name: macos-arm64 PHP ${{ matrix.php }}
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
