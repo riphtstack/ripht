@@ -460,8 +460,8 @@ fn a_script_that_starts_this_program_again_and_again_is_refused() -> Outcome {
     let stderr = text(&output.stderr);
     assert!(
         stderr.contains(
-            "cannot start Composer: 10 runs of it are open inside each other; look in \
-             composer.json for a script that starts this program, which runs Composer again"
+            "cannot start Composer: 10 nested runs are already active; check composer.json for a \
+             script that runs this program and starts Composer again"
         ),
         "{stderr}"
     );

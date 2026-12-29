@@ -786,7 +786,7 @@ fn a_build_that_a_read_only_home_cannot_set_up_names_the_directory_and_the_reaso
     assert_eq!(
         String::from_utf8_lossy(&refused.stderr),
         format!(
-            "error: Ripht could not set up the php command of this build at '{}'.\n  [os] \
+            "error: Ripht could not set up the php command for this build at '{}'.\n  [os] \
              Permission denied (os error 13)\n",
             home.join("builds/php").display()
         )

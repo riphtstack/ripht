@@ -291,8 +291,8 @@ fn a_run_inside_ten_others_names_what_to_look_for() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         stderr(&output),
-        "error: Ripht cannot start Composer: 10 runs of it are open inside each other; look in \
-         composer.json for a script that starts this program, which runs Composer again\n"
+        "error: Ripht cannot start Composer: 10 nested runs are already active; check \
+         composer.json for a script that runs this program and starts Composer again\n"
     );
 }
 

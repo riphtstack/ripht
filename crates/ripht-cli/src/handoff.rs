@@ -426,7 +426,7 @@ pub(crate) fn php_entry(lease: &BuildLease) -> Result<PathBuf, Box<Problem>> {
             error => (lease.path().to_owned(), Source::Ripht, error.to_string()),
         };
         let message = format!(
-            "Ripht could not set up the php command of this build at '{}'.",
+            "Ripht could not set up the php command for this build at '{}'.",
             path.display()
         );
         Box::new(Problem::reported(CliProblemCode::PhpLinkFailed, message).external(source, reason))

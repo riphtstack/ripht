@@ -111,7 +111,7 @@ impl Composer {
         let depth = depth();
         if depth >= MAX_DEPTH {
             return Err(io::Error::other(format!(
-                "cannot start Composer: {depth} runs of it are open inside each other; look in composer.json for a script that starts this program, which runs Composer again"
+                "cannot start Composer: {depth} nested runs are already active; check composer.json for a script that runs this program and starts Composer again"
             )));
         }
         let dir = std::path::absolute(dir.into())?;
@@ -142,8 +142,8 @@ impl Composer {
     ///
     /// Composer and the scripts it runs find this `php` and this `composer` first on `PATH`.
     ///
-    /// Keep the command's program, `arg0`, arguments and environment, and only add to them. Without
-    /// them your program can start itself instead of PHP, again and again without end.
+    /// Keep the command's program, `arg0`, arguments, and environment, and only add to them.
+    /// Without them, your program can start itself instead of PHP in an endless loop.
     pub fn command(&self) -> Command {
         let mut command = self.php();
         command.arg(&self.entry);
