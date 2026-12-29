@@ -1,5 +1,7 @@
 //! The process's limit of open files, which connections count against.
 
+use crate::process::inheritance::keep_open_file_limit;
+
 /// Each connection has a socket and, for a static file, that file.
 const FILES_PER_CONNECTION: usize = 2;
 
@@ -47,6 +49,8 @@ fn raise_limit(needed: usize) -> usize {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
         return needed;
     }
+
+    keep_open_file_limit(limit);
 
     let wanted = libc::rlim_t::try_from(needed)
         .unwrap_or(libc::RLIM_INFINITY)

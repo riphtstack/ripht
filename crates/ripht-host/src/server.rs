@@ -412,7 +412,6 @@ where
             )
             .min(Semaphore::MAX_PERMITS);
 
-        // Workers keep the limit they start with, so it is raised before them.
         let limits = limits.fit_open_files();
         let grace = php.pool.shutdown_grace();
         let acceptor = listener.acceptor;
