@@ -21,6 +21,7 @@ use ripht_runtime_manifest::{ExtensionInputs, ExtensionResolutionError, RuntimeT
 use serde::Deserialize;
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "custom-build")]
 use thiserror::Error;
 
 #[cfg(feature = "custom-build")]
