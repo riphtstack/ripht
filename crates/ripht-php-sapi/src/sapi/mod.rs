@@ -855,8 +855,8 @@ impl Engine {
     /// [`set_trace_patterns`](Self::set_trace_patterns) before the first
     /// request.
     ///
-    /// On macOS and Linux, each fork of the process then holds signals back until
-    /// it is complete.
+    /// On macOS and Linux, signals that arrive while the process forks then wait
+    /// until the fork is complete.
     ///
     /// # Errors
     ///

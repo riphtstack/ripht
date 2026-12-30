@@ -5,14 +5,25 @@ use std::io;
 use std::mem;
 use std::ptr;
 
+/// The signals a crash raises. macOS repeats the faulting instruction forever while
+/// they are blocked.
+const FAULTS: [libc::c_int; 6] = [
+    libc::SIGBUS,
+    libc::SIGFPE,
+    libc::SIGILL,
+    libc::SIGSEGV,
+    libc::SIGSYS,
+    libc::SIGTRAP,
+];
+
 // The signals a thread blocked before its fork began. It mirrors the signal mask the
 // system keeps for each thread.
 thread_local! {
     static BLOCKED: Cell<Option<libc::sigset_t>> = const { Cell::new(None) };
 }
 
-/// From now on, each fork of this process holds signals back until it is complete.
-/// Parent and child get them then.
+/// From now on, each fork of this process holds signals back until it is complete,
+/// except [`FAULTS`]. Parent and child get them then.
 ///
 /// A child on macOS runs before `getpid` and `raise` work in it. A handler that a
 /// signal reaches there takes the child for its parent, or cannot end it. PHP's own
@@ -43,12 +54,15 @@ extern "C" fn hold_signals() {
     // SAFETY: zeroes are valid storage for a signal set, `sigfillset` fills in the
     // first one, and `pthread_sigmask` writes the second before it is read.
     unsafe {
-        let mut every: libc::sigset_t = mem::zeroed();
-        libc::sigfillset(&raw mut every);
+        let mut held: libc::sigset_t = mem::zeroed();
+        libc::sigfillset(&raw mut held);
+        for fault in FAULTS {
+            libc::sigdelset(&raw mut held, fault);
+        }
         let mut blocked: libc::sigset_t = mem::zeroed();
         if libc::pthread_sigmask(
             libc::SIG_BLOCK,
-            &raw const every,
+            &raw const held,
             &raw mut blocked,
         ) == 0
         {
