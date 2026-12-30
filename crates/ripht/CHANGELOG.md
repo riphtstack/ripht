@@ -265,6 +265,8 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   with status 0.
 - All output of a PHP child arrives, and programs a child starts do not inherit
   its socket.
+- On Windows, `ripht_process_reap` returns the exit code 1 of a PHP child that
+  ended by itself before its `timeout_ms`. It could report `timed_out: true`.
 - On Linux and Windows, PHP children start from the running program after an
   update replaced its file. On macOS, `ripht_process_run` refuses them until the
   program restarts.

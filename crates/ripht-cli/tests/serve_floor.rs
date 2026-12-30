@@ -1034,6 +1034,32 @@ fn serve_reloads_after_a_start_that_sighup_interrupted() {
 }
 
 /// The warning about the unknown variable comes before the check of the PHP build.
+/// A start that finished its check before the signal arrived is repeated.
+#[test]
+fn a_signal_ends_a_start_during_its_build_check() {
+    const STARTS: usize = 5;
+    let fixture = Fixture::new();
+
+    let stopped_during_check = (0..STARTS).any(|_| {
+        let mut serve = Server::command(&fixture, &["--workers", "1"]);
+        serve.env("RIPHT_SERVE_WORKER", "4");
+        let mut server = Server::spawn(serve);
+        server.logged("server.variable_unknown");
+
+        assert_eq!(server.signal(false, libc::SIGTERM), 0);
+
+        let status = exit_within(&mut server.child, EXIT_BOUND);
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+        !server
+            .stderr
+            .iter()
+            .any(|line| line.contains("server.build_checked"))
+    });
+
+    assert!(stopped_during_check, "every start finished its check first");
+}
+
+/// The warning about the unknown variable comes before the check of the PHP build.
 #[test]
 fn serve_reloads_after_a_sighup_during_its_build_check() {
     let fixture = Fixture::new();
