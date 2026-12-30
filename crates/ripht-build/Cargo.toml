@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Reproducible PHP runtime construction for Ripht"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/ripht-build"
 keywords = ["php", "runtime", "build", "ripht"]
 categories = ["development-tools::build-utils"]
@@ -16,6 +15,7 @@ name = "ripht-prefix"
 required-features = ["cli"]
 
 [features]
+test-support = []
 cli = ["dep:clap", "tokio/rt"]
 custom-build = ["dep:serde-saphyr", "tokio/fs"]
 
@@ -24,7 +24,7 @@ ar_archive_writer.workspace = true
 cap-fs-ext.workspace = true
 clap = { workspace = true, optional = true }
 cap-std.workspace = true
-flate2.workspace = true
+displaydoc.workspace = true
 libc.workspace = true
 object.workspace = true
 processkit.workspace = true

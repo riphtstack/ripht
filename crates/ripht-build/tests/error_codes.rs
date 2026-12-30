@@ -12,6 +12,25 @@ fn io_error() -> io::Error {
     io::Error::other("refused")
 }
 
+#[test]
+fn a_formatted_error_chain_names_the_reason_once() {
+    let error = BuildPublicationStoreError::Io {
+        operation: "read",
+        path: path(),
+        source: io::Error::other("access refused\ntry another folder"),
+    };
+    assert!(std::error::Error::source(&error).is_none());
+    let diagnostic = ripht_build::build_diagnostic(&error);
+    assert!(diagnostic.contains("read store"), "{diagnostic}");
+    assert_eq!(
+        diagnostic
+            .matches("access refused try another folder")
+            .count(),
+        1
+    );
+    assert_eq!(diagnostic.matches("refused").count(), 1);
+}
+
 fn path() -> PathBuf {
     PathBuf::from("store")
 }

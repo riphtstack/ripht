@@ -55,7 +55,7 @@ pub enum CargoPhpSource {
 
 /// Managed PHP installation prefix resolved for Cargo to link against.
 pub struct ManagedPhpPrefix {
-    /// Path to the build's `prefix` directory (`.../generations/<id>/prefix`).
+    /// Path to the build's `prefix` directory (`.../by-id/<id>/prefix`).
     pub prefix: PathBuf,
     /// Content-addressed [`BuildId`] of the selected build generation.
     pub build_id: BuildId,
@@ -246,7 +246,7 @@ pub fn managed_php_prefix(
             Ok(None)
         } else {
             Err(invalid(
-                "Cannot find your PHP builds. Set RIPHT_HOME to an absolute directory.",
+                "Ripht cannot find your home directory. Set RIPHT_HOME to an absolute directory.",
             ))
         };
     };
@@ -276,7 +276,7 @@ pub fn managed_php_prefix(
         (selection.build_id, CargoPhpSource::Default)
     };
     let prefix = store
-        .join("generations")
+        .join(crate::builds_by_id(&store))
         .join(generation.as_str())
         .join("prefix");
     if let CargoPhpSource::Project(path) = &source {
@@ -334,14 +334,7 @@ fn store_path(
     if let Some(value) = env(STORE_ENV) {
         let store = absolute_path(STORE_ENV, value.into())?;
 
-        return match store.metadata() {
-            Ok(entry) if entry.is_dir() => Ok(Some(store)),
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(at_path(&store, error)),
-            _ => Err(invalid(format!(
-                "{STORE_ENV} must name an existing directory: {}",
-                store.display()
-            ))),
-        };
+        return existing_store(STORE_ENV, store).map(Some);
     }
     if let Some(config) = config {
         let path = project.expect("project configuration has a path");
@@ -349,15 +342,28 @@ fn store_path(
             project_setting(config, "build", "store").map_err(|error| at_path(path, error))?
         {
             let parent = path.parent().expect("project configuration has a parent");
-            return Ok(Some(parent.join(value)));
+            return existing_store("[build] store", parent.join(value))
+                .map(Some)
+                .map_err(|error| at_path(path, error));
         }
     }
     let root = env(HOME_ENV)
         .filter(|value| !value.is_empty())
         .map(|value| absolute_path(HOME_ENV, value.into()))
-        .transpose()?
-        .or_else(|| home.map(|path| path.join(".ripht")));
+        .or_else(|| home.map(|path| absolute_path("HOME", path.join(".ripht"))))
+        .transpose()?;
     Ok(root.map(|root| root.join("builds")))
+}
+
+fn existing_store(setting: &str, store: PathBuf) -> io::Result<PathBuf> {
+    match store.metadata() {
+        Ok(entry) if entry.is_dir() => Ok(store),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(at_path(&store, error)),
+        _ => Err(invalid(format!(
+            "{setting} must name an existing directory: {}",
+            store.display()
+        ))),
+    }
 }
 
 /// Validates that `path`, supplied via environment variable `variable`, is an

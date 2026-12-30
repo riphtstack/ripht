@@ -1,4 +1,4 @@
-//! Lock-free read operations (`list` and `show`) for [`BuildStore`](super::store::BuildStore).
+//! Lock-free read operations (`list`) for [`BuildStore`](super::store::BuildStore).
 //!
 //! Read operations never acquire the publisher lock, recover transactions, or
 //! create directories, so they succeed while another process is installing a
@@ -20,8 +20,8 @@ use super::store::{
     BuildVerificationMode, CurrentBuild, IDENTITY_LIMITS,
 };
 use super::{
-    BuildId, BuildPublicationStoreError, CurrentPointer, GENERATIONS_DIRECTORY, ManagedEntries,
-    STAGE_PREFIX, STAGING_DIRECTORY, TRANSACTION_PREFIX, TRANSACTIONS_DIRECTORY, io_error,
+    BuildId, BuildPublicationStoreError, CurrentPointer, ManagedEntries, STAGE_PREFIX,
+    STAGING_DIRECTORY, TRANSACTION_PREFIX, TRANSACTIONS_DIRECTORY, builds_by_id, io_error,
     managed_entries, open_ambient_directory, open_child_directory, read_current_pointer,
     read_directory_names, validate_tree_frozen, validate_tree_shape,
 };
@@ -51,14 +51,13 @@ pub(super) fn open_optional_child(
     }
 }
 
-/// The name of every `generations/` entry that is a generation id.
+/// The name of every `by-id/` entry that is a generation id.
 pub(super) fn generation_ids(
     root_dir: &Dir,
     root: &Path,
 ) -> Result<Vec<BuildId>, BuildPublicationStoreError> {
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
-    let Some(generations) =
-        open_optional_child(root_dir, GENERATIONS_DIRECTORY, &generations_path)?
+    let generations_path = root.join(builds_by_id(root));
+    let Some(generations) = open_optional_child(root_dir, builds_by_id(root), &generations_path)?
     else {
         return Ok(Vec::new());
     };
@@ -70,7 +69,7 @@ pub(super) fn generation_ids(
         .collect())
 }
 
-/// Classifies one `generations/` entry from its metadata, without hashing.
+/// Classifies one `by-id/` entry from its metadata, without hashing.
 ///
 /// Returns `None` when the entry no longer exists.
 pub(super) fn classify_generation(
@@ -112,10 +111,10 @@ pub(super) fn read_pointer_view(
     root: &Path,
 ) -> Result<(CurrentPointer, CurrentBuild), BuildPublicationStoreError> {
     let pointer = read_current_pointer(root_dir, root)?;
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let generations_path = root.join(builds_by_id(root));
     let state = match &pointer {
         CurrentPointer::Names(generation) => {
-            match open_optional_child(root_dir, GENERATIONS_DIRECTORY, &generations_path)? {
+            match open_optional_child(root_dir, builds_by_id(root), &generations_path)? {
                 Some(generations) => classify_generation(
                     &generations,
                     generation.as_str().as_ref(),
@@ -206,8 +205,8 @@ where
             pending_transactions: 0,
         });
     };
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
-    let generations = open_optional_child(&root_dir, GENERATIONS_DIRECTORY, &generations_path)?;
+    let generations_path = root.join(builds_by_id(root));
+    let generations = open_optional_child(&root_dir, builds_by_id(root), &generations_path)?;
     let pointer = read_current_pointer(&root_dir, root)?;
     let mut entries = Vec::new();
     let mut unrecognized = Vec::new();
@@ -218,7 +217,7 @@ where
 
         for name in names.others {
             let Some(id) = parse_generation_name(&name) else {
-                unrecognized.push(store_relative(GENERATIONS_DIRECTORY, &name));
+                unrecognized.push(store_relative(builds_by_id(root), &name));
 
                 continue;
             };

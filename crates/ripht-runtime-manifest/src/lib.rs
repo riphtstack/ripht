@@ -83,7 +83,7 @@ pub use build_contract::{
 };
 pub use build_selection::{
     BuildId, BuildIdError, BuildName, BuildNameError, BuildNames, BuildSelection, NAMES_FILE,
-    RECORD_BYTE_LIMIT, SELECTION_FILE, format_build_names, format_build_selection,
+    RECORD_BYTE_LIMIT, SELECTION_FILE, builds_by_id, format_build_names, format_build_selection,
     parse_build_names, parse_build_selection, resolve_build_name,
 };
 pub use digest::{directives_sha256, is_sha256};

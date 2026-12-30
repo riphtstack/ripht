@@ -272,7 +272,7 @@ fn a_prefer_binary_windows_lock_takes_only_the_hosted_icu_as_a_binary() {
 }
 
 #[test]
-fn a_windows_build_tool_stays_out_of_the_build_lock() {
+fn a_windows_build_tool_is_pinned_by_digest() {
     let workspace = tempdir().unwrap();
     windows_fixture_with_hosted_icu(workspace.path());
     let manifest_path = workspace.path().join("buildroot/build-manifest.json");
@@ -312,10 +312,15 @@ fn a_windows_build_tool_stays_out_of_the_build_lock() {
     let lock = static_php_cli::source_build_lock(&recipe, output, windows_source_pin()).unwrap();
 
     lock.ensure_recipe(&recipe).unwrap();
-    assert!(
-        lock.artifacts()
-            .iter()
-            .all(|artifact| artifact.name() != "meson")
+    let wheel = lock
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name() == "meson")
+        .unwrap();
+    assert_eq!(serde_json::to_value(wheel).unwrap()["kind"], "tool");
+    assert_eq!(
+        wheel.sha256(),
+        "1dff2efd7a7166b90c37a9fce53b0b37404e9ad68b5a2a7266710f6cdb608fda"
     );
 }
 
@@ -465,6 +470,35 @@ fn source_only_policy_ignores_a_cached_binary() {
     assert_eq!(
         output.artifacts()[1].location(),
         "https://github.com/madler/zlib"
+    );
+}
+
+#[test]
+fn git_sources_record_the_commit_and_omit_checkout_metadata() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    use_directory_backed_zlib_source(workspace.path());
+    let downloads = workspace.path().join("downloads");
+    let path = downloads.join(".cache.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cache["zlib"]["source"]["cache_type"] = json!("git");
+    cache["zlib"]["source"]["hash"] = json!("f2a55b34e5def35c377ef4cb858e43a189c05b2a");
+    fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    let recipe = recipe(PackageSourcePolicy::SourceOnly);
+    let read = || static_php_cli::read_output(&recipe, workspace.path()).unwrap();
+    let first = read();
+    fs::create_dir(downloads.join("zlib-src/.git")).unwrap();
+    fs::write(downloads.join("zlib-src/.git/index"), "timestamp").unwrap();
+    let second = read();
+    assert_eq!(first.artifacts(), second.artifacts());
+    let zlib = second
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name() == "zlib")
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(zlib).unwrap()["source_commit"],
+        "f2a55b34e5def35c377ef4cb858e43a189c05b2a"
     );
 }
 

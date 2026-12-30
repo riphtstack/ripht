@@ -1,6 +1,6 @@
 //! Windows generation leases using directory share modes (`FILE_SHARE_READ | FILE_SHARE_WRITE`).
 //!
-//! A lease opens `generations/<id>` for reading without `FILE_SHARE_DELETE`.
+//! A lease opens `by-id/<id>` for reading without `FILE_SHARE_DELETE`.
 //! Garbage collection and name removal open the directory with `DELETE` access,
 //! which Windows refuses with `ERROR_SHARING_VIOLATION` while any lease (or
 //! another program such as Explorer) holds the directory open. A handle opened only
@@ -10,10 +10,10 @@
 //! # Acquisition sequence
 //!
 //! 1. resolves the target generation ID,
-//! 2. opens `generations/<id>` without following reparse points (retrying on
+//! 2. opens `by-id/<id>` without following reparse points (retrying on
 //!    sharing violations),
 //! 3. re-resolves the target ID and requires a match,
-//! 4. confirms `generations/<id>` still refers to the open handle,
+//! 4. confirms `by-id/<id>` still refers to the open handle,
 //! 5. checks that the tree (or `worker.exe`) is frozen read-only.
 
 use std::ffi::OsStr;
@@ -37,8 +37,7 @@ use super::filesystem::{self, FilesystemKind};
 use super::reader::{self, classify_generation};
 use super::store::{BuildLease, BuildState, BuildStoreError};
 use super::{
-    BuildId, BuildPublicationStoreError, GENERATIONS_DIRECTORY, io_error, open_child_directory,
-    unsafe_path,
+    BuildId, BuildPublicationStoreError, builds_by_id, io_error, open_child_directory, unsafe_path,
 };
 
 const LEASE_ATTEMPTS: usize = 64;
@@ -76,15 +75,14 @@ pub(super) fn acquire_from<E>(
     check: LeaseCheck,
     _observe: &mut dyn FnMut(()),
 ) -> Result<BuildLease, BuildStoreError<E>> {
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let generations_path = root.join(builds_by_id(root));
 
     for _ in 0..LEASE_ATTEMPTS {
         let generation = read_generation(root_dir, root)?;
         let name = generation.as_str();
         let path = generations_path.join(name);
         let generations =
-            match open_child_directory(root_dir, GENERATIONS_DIRECTORY.as_ref(), &generations_path)
-            {
+            match open_child_directory(root_dir, builds_by_id(root).as_ref(), &generations_path) {
                 Ok(generations) => generations,
                 Err(error) if is_not_found(&error) => {
                     return Err(BuildStoreError::BuildMissing {
@@ -165,7 +163,7 @@ fn validate_worker(
     Ok(())
 }
 
-/// Whether `generations/<name>` is still the plain directory `hold` is open on.
+/// Whether `by-id/<name>` is still the plain directory `hold` is open on.
 fn holds_entry(
     generations: &Dir,
     name: &OsStr,
@@ -199,7 +197,7 @@ pub(super) enum SharedLock {
     Vanished,
 }
 
-/// Holds `generations/<name>` for a lease, or for a read that must not race
+/// Holds `by-id/<name>` for a lease, or for a read that must not race
 /// its removal.
 pub(super) fn lock_shared(
     generations: &Dir,
@@ -233,7 +231,7 @@ pub(super) enum ExclusiveLock {
     Vanished,
 }
 
-/// Opens `generations/<name>` for deletion, which Windows refuses while any
+/// Opens `by-id/<name>` for deletion, which Windows refuses while any
 /// handle that does not share delete is open on it.
 pub(super) fn lock_exclusive(
     generations: &Dir,

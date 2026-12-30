@@ -45,7 +45,6 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use thiserror::Error;
 
 use crate::spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};
 #[cfg(unix)]
@@ -253,37 +252,36 @@ impl BuildTree {
 /// Errors returned when a PHP build tree cannot be assembled.
 ///
 /// Any failure cleans up scratch storage and leaves the build store untouched.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum BuildTreeError {
     /// The recipe could not be read as JSON or serialized.
-    #[error(transparent)]
-    RecipeJson(#[from] RuntimeRecipeJsonError),
+    #[displaydoc("{0}")]
+    RecipeJson(RuntimeRecipeJsonError),
 
     /// The build lock could not be serialized.
-    #[error(transparent)]
-    BuildLockJson(#[from] RuntimeBuildLockJsonError),
+    #[displaydoc("{0}")]
+    BuildLockJson(RuntimeBuildLockJsonError),
 
     /// The staging tool's metadata is not a prefix identity and build lock.
     #[cfg(unix)]
-    #[error("invalid staging metadata {}: {source}", path.display())]
+    #[displaydoc("invalid staging metadata {path}: {source}")]
     StageMetadata {
         /// The metadata file.
         path: PathBuf,
         /// The JSON decoding failure.
-        #[source]
         source: serde_json::Error,
     },
 
     /// The staged prefix could not be copied, differs from its recorded identity,
     /// or its PHP failed the probe.
     #[cfg(unix)]
-    #[error(transparent)]
-    Prefix(#[from] StaticPhpCliPrefixError),
+    #[displaydoc("{0}")]
+    Prefix(StaticPhpCliPrefixError),
 
     /// A recipe or build lock the Windows prefix artifact must carry is missing.
     #[cfg(windows)]
-    #[error("PHP prefix file {} does not exist", path.display())]
+    #[displaydoc("PHP prefix file {path} does not exist")]
     PrefixFileMissing {
         /// The missing file.
         path: PathBuf,
@@ -292,7 +290,9 @@ pub enum BuildTreeError {
     /// A Windows prefix artifact's recipe or build lock is not a regular file
     /// with one link, or is larger than a build lock can be.
     #[cfg(windows)]
-    #[error("PHP prefix file {} is not a regular file of at most {MAX_PROVENANCE_BYTES} bytes", path.display())]
+    #[displaydoc(
+        "PHP prefix file {path} is not a regular file of at most {MAX_PROVENANCE_BYTES} bytes"
+    )]
     PrefixFileUnsafe {
         /// The refused file.
         path: PathBuf,
@@ -300,19 +300,19 @@ pub enum BuildTreeError {
 
     /// The Windows prefix artifact's build lock was resolved for another recipe.
     #[cfg(windows)]
-    #[error(transparent)]
-    PrefixBuildLock(#[from] RuntimeBuildLockRecipeError),
+    #[displaydoc("{0}")]
+    PrefixBuildLock(RuntimeBuildLockRecipeError),
 
     /// The Windows prefix's `include\` or `lib\` could not be copied: it holds
     /// a link, an unsupported name, or more than a generation may.
     #[cfg(windows)]
-    #[error("failed to copy the PHP prefix: {0}")]
-    PrefixCopy(#[source] TreeIdentityError),
+    #[displaydoc("failed to copy the PHP prefix: {0}")]
+    PrefixCopy(TreeIdentityError),
 
     /// The copied Windows prefix fails the static-prefix contract: its embed
     /// library, a header, its PHP release, or its link plan.
     #[cfg(windows)]
-    #[error("invalid PHP prefix {}: {detail}", path.display())]
+    #[displaydoc("invalid PHP prefix {path}: {detail}")]
     PrefixContract {
         /// The copied prefix.
         path: PathBuf,
@@ -323,7 +323,7 @@ pub enum BuildTreeError {
     /// The link plan's source identity does not name this prefix's recipe,
     /// build lock, or provider.
     #[cfg(windows)]
-    #[error("the PHP prefix link plan's {field} does not match its recipe and build lock")]
+    #[displaydoc("the PHP prefix link plan's {field} does not match its recipe and build lock")]
     PrefixSourceMismatch {
         /// The `source_inputs` field that differs, or `source_inputs` when the plan
         /// records none.
@@ -331,88 +331,84 @@ pub enum BuildTreeError {
     },
 
     /// The worker path does not exist.
-    #[error("worker {} does not exist", path.display())]
+    #[displaydoc("worker {path} does not exist")]
     WorkerMissing {
         /// The path that was supplied.
         path: PathBuf,
     },
 
     /// The worker path is not a regular file.
-    #[error("worker {} is not a regular file", path.display())]
+    #[displaydoc("worker {path} is not a regular file")]
     WorkerNotRegular {
         /// The path that was supplied.
         path: PathBuf,
     },
 
     /// The worker file has no execute permission, or on Windows no `.exe` name.
-    #[error("worker {} is not executable", path.display())]
+    #[displaydoc("worker {path} is not executable")]
     WorkerNotExecutable {
         /// The path that was supplied.
         path: PathBuf,
     },
 
     /// The worker file is empty.
-    #[error("worker {} is empty", path.display())]
+    #[displaydoc("worker {path} is empty")]
     WorkerEmpty {
         /// The path that was supplied.
         path: PathBuf,
     },
 
     /// The staged Ripht worker did not report the required version and extensions.
-    #[error(
-        "worker {} failed the staged PHP check: {source}. Build ripht against the artifact's PHP prefix and pass that binary",
-        path.display()
+    #[displaydoc(
+        "worker {path} failed the staged PHP check: {source}. Build ripht against the artifact's PHP prefix and pass that binary"
     )]
     #[cfg(unix)]
     WorkerProbe {
         /// The worker path that was supplied.
         path: PathBuf,
         /// The executable or runtime probe failure.
-        #[source]
         source: StaticPhpCliPrefixError,
     },
 
     /// The staged Ripht worker did not report the required version and extensions.
     #[cfg(windows)]
-    #[error(
-        "worker {} failed the staged PHP check: {source}. Build ripht against the artifact's PHP prefix and pass that binary",
-        path.display()
+    #[displaydoc(
+        "worker {path} failed the staged PHP check: {source}. Build ripht against the artifact's PHP prefix and pass that binary"
     )]
     WorkerProbe {
         /// The worker path that was supplied.
         path: PathBuf,
         /// The runtime probe failure.
-        #[source]
         source: RuntimeProbeError,
     },
 
     /// A generation-relative artifact reference is invalid.
-    #[error(transparent)]
-    ArtifactReference(#[from] ArtifactReferenceError),
+    #[displaydoc("{0}")]
+    ArtifactReference(ArtifactReferenceError),
 
     /// The runtime profile is invalid.
-    #[error(transparent)]
-    Profile(#[from] RuntimeProfileError),
+    #[displaydoc("{0}")]
+    Profile(RuntimeProfileError),
 
     /// The runtime profile could not be serialized.
-    #[error(transparent)]
-    ProfileJson(#[from] RuntimeProfileJsonError),
+    #[displaydoc("{0}")]
+    ProfileJson(RuntimeProfileJsonError),
 
     /// The runtime profile does not describe the resolved build lock.
-    #[error(transparent)]
-    BuildLockProfile(#[from] RuntimeBuildLockProfileError),
+    #[displaydoc("{0}")]
+    BuildLockProfile(RuntimeBuildLockProfileError),
 
     /// The provider license export is missing, incomplete, or does not match the
     /// build lock.
-    #[error(transparent)]
-    Licenses(#[from] StaticPhpCliLicenseError),
+    #[displaydoc("{0}")]
+    Licenses(StaticPhpCliLicenseError),
 
     /// The license manifest could not be serialized.
-    #[error(transparent)]
-    LicenseJson(#[from] LicenseManifestJsonError),
+    #[displaydoc("{0}")]
+    LicenseJson(LicenseManifestJsonError),
 
     /// A filesystem operation failed.
-    #[error("failed to {operation} {}: {source}", path.display())]
+    #[displaydoc("failed to {operation} {path}: {source}")]
     Io {
         /// The operation that failed.
         operation: &'static str,
@@ -421,9 +417,72 @@ pub enum BuildTreeError {
         path: PathBuf,
 
         /// The operating-system failure.
-        #[source]
         source: io::Error,
     },
+}
+
+impl std::error::Error for BuildTreeError {}
+
+impl From<RuntimeRecipeJsonError> for BuildTreeError {
+    fn from(error: RuntimeRecipeJsonError) -> Self {
+        Self::RecipeJson(error)
+    }
+}
+
+impl From<RuntimeBuildLockJsonError> for BuildTreeError {
+    fn from(error: RuntimeBuildLockJsonError) -> Self {
+        Self::BuildLockJson(error)
+    }
+}
+
+#[cfg(unix)]
+impl From<StaticPhpCliPrefixError> for BuildTreeError {
+    fn from(error: StaticPhpCliPrefixError) -> Self {
+        Self::Prefix(error)
+    }
+}
+
+#[cfg(windows)]
+impl From<RuntimeBuildLockRecipeError> for BuildTreeError {
+    fn from(error: RuntimeBuildLockRecipeError) -> Self {
+        Self::PrefixBuildLock(error)
+    }
+}
+
+impl From<ArtifactReferenceError> for BuildTreeError {
+    fn from(error: ArtifactReferenceError) -> Self {
+        Self::ArtifactReference(error)
+    }
+}
+
+impl From<RuntimeProfileError> for BuildTreeError {
+    fn from(error: RuntimeProfileError) -> Self {
+        Self::Profile(error)
+    }
+}
+
+impl From<RuntimeProfileJsonError> for BuildTreeError {
+    fn from(error: RuntimeProfileJsonError) -> Self {
+        Self::ProfileJson(error)
+    }
+}
+
+impl From<RuntimeBuildLockProfileError> for BuildTreeError {
+    fn from(error: RuntimeBuildLockProfileError) -> Self {
+        Self::BuildLockProfile(error)
+    }
+}
+
+impl From<StaticPhpCliLicenseError> for BuildTreeError {
+    fn from(error: StaticPhpCliLicenseError) -> Self {
+        Self::Licenses(error)
+    }
+}
+
+impl From<LicenseManifestJsonError> for BuildTreeError {
+    fn from(error: LicenseManifestJsonError) -> Self {
+        Self::LicenseJson(error)
+    }
 }
 
 impl BuildTreeError {

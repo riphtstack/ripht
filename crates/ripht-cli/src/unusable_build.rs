@@ -40,7 +40,8 @@ pub(crate) enum UnusableBuild {
 impl UnusableBuild {
     /// Why the build store at `store` did not hand out a build.
     pub(crate) fn from_store<E: Error + 'static>(store: &Path, error: &BuildStoreError<E>) -> Self {
-        let is_build_file = |path: &Path| path.starts_with(store.join("generations"));
+        let is_build_file =
+            |path: &Path| path.starts_with(store.join(ripht_runtime_manifest::builds_by_id(store)));
         let problem = Problem::store(error);
         match error {
             BuildStoreError::BuildNotFound { .. } => Self::NotInstalled {

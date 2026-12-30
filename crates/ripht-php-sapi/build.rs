@@ -420,8 +420,13 @@ fn emit_link_plan(
     for directive in link_owner.directives(prefix.plan()) {
         println!("cargo:{directive}");
     }
-    // PHP 8.6 calls `TransmitFile`, whose library its link plan leaves out.
+    // PHP 8.6 calls TransmitFile even when a schema-6 plan omits mswsock.
     if target_os == "windows"
+        && !prefix
+            .plan()
+            .directives
+            .iter()
+            .any(|directive| directive == "rustc-link-lib=dylib=mswsock")
         && php_version_id(prefix.path())
             .is_some_and(|version| version >= PHP_8_6_VERSION_ID)
     {

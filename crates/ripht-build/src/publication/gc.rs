@@ -1,7 +1,7 @@
 //! Cleanup of unused PHP builds: retire, thaw, delete.
 //!
 //! Because frozen generations are read-only, collection takes an exclusive lock
-//! on each unused generation, renames it to `generations/.retired-<id>-<n>`,
+//! on each unused generation, renames it to `by-id/.retired-<id>-<n>`,
 //! makes its tree writable top-down, and deletes its entries bottom-up.
 //!
 //! Holding the exclusive lock until deletion completes prevents any worker from
@@ -10,10 +10,10 @@
 //!
 //! | Crash point | Leftover state |
 //! |---|---|
-//! | Before rename | `generations/<id>` with a writable root |
-//! | After rename | `generations/.retired-<id>-<n>` with a writable root |
-//! | After thaw | writable `generations/.retired-<id>-<n>` |
-//! | During delete | partially emptied `generations/.retired-<id>-<n>` |
+//! | Before rename | `by-id/<id>` with a writable root |
+//! | After rename | `by-id/.retired-<id>-<n>` with a writable root |
+//! | After thaw | writable `by-id/.retired-<id>-<n>` |
+//! | During delete | partially emptied `by-id/.retired-<id>-<n>` |
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -32,7 +32,7 @@ use crate::directory_sync;
 use super::lease::{ExclusiveLock, is_in_use, lock_exclusive};
 use super::lease::{ensure_local_filesystem, is_not_found};
 use super::named::{read_names, read_selection};
-use super::publishing::{identity_validator, publication_error};
+use super::publishing::{identity_validator, recovery_error};
 use super::reader::{
     RETIRED_PREFIX, classify_generation, managed_directory, open_optional_child, open_root,
     parse_generation_name, read_pointer_view,
@@ -43,8 +43,8 @@ use super::store::{
 };
 use super::{
     Acquisition, BuildId, BuildPublicationStore, BuildPublicationStoreError, CurrentPointer,
-    GENERATIONS_DIRECTORY, LockWait, TRANSACTION_PREFIX, TRANSACTIONS_DIRECTORY, io_error,
-    managed_entries, open_child_directory, read_directory_names, sync_cap_directory, unsafe_path,
+    LockWait, TRANSACTION_PREFIX, TRANSACTIONS_DIRECTORY, builds_by_id, io_error, managed_entries,
+    open_child_directory, read_directory_names, sync_cap_directory, unsafe_path,
     verify_opened_directory,
 };
 #[cfg(unix)]
@@ -79,6 +79,7 @@ pub(super) fn collect<V, E>(
 ) -> Result<BuildCleanReport, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
+    E: std::fmt::Display,
 {
     collect_with(root, validator, options, &mut |_| Ok(()))
 }
@@ -93,6 +94,7 @@ pub(super) fn collect_with<V, E>(
 ) -> Result<BuildCleanReport, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
+    E: std::fmt::Display,
 {
     let dry_run = options.is_dry_run();
     let Some(root_dir) = open_root(root)? else {
@@ -105,7 +107,7 @@ where
             pending_transactions: 0,
         });
     };
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let generations_path = root.join(builds_by_id(root));
     let publisher = if dry_run {
         None
     } else {
@@ -118,7 +120,7 @@ where
                     Acquisition::Lenient,
                     LockWait::Refuse,
                 )
-                .map_err(publication_error)?,
+                .map_err(recovery_error)?,
         )
     };
     let pending_transactions = if dry_run {
@@ -149,15 +151,14 @@ where
         leftovers: Vec::new(),
         pending_transactions,
     };
-    let Some(generations) =
-        open_optional_child(&root_dir, GENERATIONS_DIRECTORY, &generations_path)?
+    let Some(generations) = open_optional_child(&root_dir, builds_by_id(root), &generations_path)?
     else {
         return Ok(report);
     };
 
     ensure_local_filesystem(
         &directory_sync::readable_directory(&generations)
-            .map_err(|source| io_error("open generations directory", &generations_path, source))?,
+            .map_err(|source| io_error("open by-id directory", &generations_path, source))?,
         &generations_path,
     )?;
 
@@ -491,7 +492,7 @@ fn remove_contents(
     Ok(())
 }
 
-/// Retires `generations/<id>` under a delete-access handle, which Windows
+/// Retires `by-id/<id>` under a delete-access handle, which Windows
 /// refuses while a lease or another program holds the directory.
 ///
 /// A rename refused because a file inside is open keeps the generation in use,
@@ -654,7 +655,39 @@ fn step(
     interrupt(step).map_err(|source| io_error("continue collection", path, source))
 }
 
-/// The first `.retired-<id>-<n>` name that is free in `generations/`.
+/// Leaves a damaged copy for collection once its last lease ends. The
+/// publisher holds the store lock until its replacement is installed.
+pub(super) fn retire_damaged_build(
+    root: &Path,
+    directory: &Dir,
+    id: &BuildId,
+) -> Result<(), BuildPublicationStoreError> {
+    let folder = builds_by_id(root);
+    let path = root.join(folder);
+    let builds = open_child_directory(directory, folder.as_ref(), &path)?;
+    let retired = next_retired_name(&builds, &path, id)?;
+    let build = path.join(id.as_str());
+    let name = OsStr::new(id.as_str());
+    let entry = open_child_directory(&builds, name, &build)?;
+    // macOS requires write access to rename a directory.
+    #[cfg(unix)]
+    {
+        let file = directory_sync::readable_directory(&entry)
+            .map_err(|error| io_error("open damaged build", &build, error))?;
+        let permissions = file
+            .metadata()
+            .map_err(|error| io_error("inspect damaged build", &build, error))?
+            .permissions();
+        let _ = file.set_permissions(fs::Permissions::from_mode(permissions.mode() | 0o200));
+    }
+    verify_opened_directory(&builds, name, &build, &entry, "damaged build")?;
+    builds
+        .rename(name, &builds, &retired)
+        .map_err(|error| io_error("set aside damaged build", &build, error))?;
+    sync_cap_directory(&builds, &path)
+}
+
+/// The first `.retired-<id>-<n>` name that is free in `by-id/`.
 fn next_retired_name(
     generations: &Dir,
     generations_path: &Path,

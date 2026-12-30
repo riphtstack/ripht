@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Backend-neutral terminal capabilities and restoration for Ripht"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/ripht-terminal"
 keywords = ["terminal", "tty", "events", "ripht"]
 categories = ["command-line-interface"]

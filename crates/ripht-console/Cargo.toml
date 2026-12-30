@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Themed terminal rendering, content model, and prompts for Ripht-built tools"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/ripht-console"
 keywords = ["terminal", "cli", "theme", "console", "ripht"]
 categories = ["command-line-interface"]

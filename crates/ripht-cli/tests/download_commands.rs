@@ -293,6 +293,194 @@ fn a_verified_archive_for_a_different_php_version_refuses_to_switch() {
     assert_eq!(project.command(&["use"], true)["data"]["default"], EXISTING);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn builds_and_selects_a_named_php_with_the_downloaded_source() {
+    build_custom_php(&["--name", "catalog", "--use"], "catalog", true);
+    build_custom_php(&[], &format!("custom-{DOWNLOAD}"), false);
+}
+
+#[cfg(debug_assertions)]
+fn build_custom_php(options: &[&str], expected: &str, selected: bool) {
+    let root = tempdir().unwrap();
+    let project = Project { root };
+    let root = project.root.path().canonicalize().unwrap();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("Cargo.toml"), "[workspace]").unwrap();
+    let package = format!("ripht-{}", env!("CARGO_PKG_VERSION"));
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    tar.append_dir_all(&package, source).unwrap();
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    let server = Server::new(&format!("{package}-source.tar.gz"), digest(&bytes), bytes);
+    fs::create_dir(project.home()).unwrap();
+    project.registry(&server);
+    fs::write(
+        root.join("craft.yml"),
+        "php-version: 8.5.14\nextensions: [igbinary]\n",
+    )
+    .unwrap();
+    fs::write(root.join("ripht.toml"), "").unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = |path: PathBuf, body: &str| {
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script(
+        bin.join("cargo"),
+        r#"
+if [ "$1" = --version ]; then echo 'cargo 1.96.0'; exit 0; fi
+test "$1" = build
+test -f "$3"
+mkdir -p "$CARGO_TARGET_DIR/release"
+cp "$RIPHT_TEST_WORKER" "$CARGO_TARGET_DIR/release/ripht""#,
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let sdk = root.join("sdk");
+        for path in [
+            "SDKSettings.json",
+            "SDKSettings.plist",
+            "usr/lib/libSystem.tbd",
+            "System/Library/CoreServices/SystemVersion.plist",
+        ] {
+            let file = sdk.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "{}").unwrap();
+        }
+        let compiler = bin.join("clang");
+        let library = root.join("lib/clang/1/lib/darwin/libclang_rt.osx.a");
+        fs::create_dir_all(library.parent().unwrap()).unwrap();
+        fs::write(&library, support::static_php_archive()).unwrap();
+        script(compiler.clone(), &format!("echo '{}'", library.display()));
+        script(
+            bin.join("xcrun"),
+            &format!(
+                r#"if [ "$1" = -f ]; then echo '{}'; else echo '{}'; fi"#,
+                compiler.display(),
+                sdk.display()
+            ),
+        );
+    }
+    let mut probe = serde_json::json!({
+        "php_version": DOWNLOAD, "sapi": "cli", "zts": false,
+        "extensions": ["Core", "date", "hash", "json", "lexbor", "pcre", "random", "Reflection",
+                       "SPL", "standard", "uri", "Zend OPcache", "igbinary"]
+    });
+    let checkout = root.join("ripht-test-spc");
+    let build = checkout.join("buildroot");
+    for path in [
+        "buildroot/bin",
+        "buildroot/lib",
+        "buildroot/include/php/main",
+        "source/php-src/main",
+        "downloads",
+        "provider-licenses",
+    ] {
+        fs::create_dir_all(checkout.join(path)).unwrap();
+    }
+    for header in ripht_runtime_manifest::REQUIRED_PHP_HEADERS {
+        let path = build.join("include/php").join(header);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "// header").unwrap();
+    }
+    fs::write(
+        build.join("include/php/main/php_config.h"),
+        "#define HAVE_JIT 1\n",
+    )
+    .unwrap();
+    fs::write(
+        build.join("include/php/main/php_version.h"),
+        format!(
+            "#define PHP_VERSION \"{DOWNLOAD}\"\n#define PHP_VERSION_ID {}\n",
+            ripht_runtime_manifest::PhpRelease::parse(DOWNLOAD)
+                .unwrap()
+                .version_id()
+        ),
+    )
+    .unwrap();
+    fs::write(build.join("lib/libphp.a"), support::static_php_archive()).unwrap();
+    script(build.join("bin/php"), &format!("echo '{probe}'"));
+    script(
+        build.join("bin/php-config"),
+        r#"prefix="@prefix@"
+exec_prefix="${prefix}"
+libs="-L@prefix@/lib -lphp -lstdc++"
+configure_options=""
+if [ "$1" = --libs ]; then echo "$libs"; fi"#,
+    );
+    probe["extensions"]
+        .as_array_mut()
+        .unwrap()
+        .push("ripht".into());
+    script(
+        bin.join("worker"),
+        &format!(
+            r#"if [ "$4" = "echo PHP_VERSION;" ]; then printf "{DOWNLOAD}"; else echo '{probe}'; fi"#
+        ),
+    );
+    fs::write(checkout.join("downloads/php.tar.xz"), "php").unwrap();
+    fs::write(checkout.join("source/php-src/main/main.c"), "int main() {}").unwrap();
+    let json =
+        |path: &str, value: Value| fs::write(checkout.join(path), value.to_string()).unwrap();
+    json(
+        "downloads/.cache.json",
+        serde_json::json!({"php-src":{"source":{
+        "cache_type":"archive", "filename":"php.tar.xz","version": DOWNLOAD,
+        "config":{"domain":"https://www.php.net"}, "downloader":"StaticPHP\\Artifact\\Downloader\\Type\\PhpRelease"
+    }, "binary":[]}}),
+    );
+    json(
+        "buildroot/build-manifest.json",
+        serde_json::json!({
+            "schema-version":1,"spc-version":"3.0.0",
+            "target":{"platform":format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH),"libc":"glibc"},
+            "packages":[{"name":"php","type":"target","artifact":"php-src"},
+                        {"name":"ext-igbinary","type":"php-extension","artifact":null}],
+            "targets":{"php":{"version":DOWNLOAD,"thread-safety":"nts","sapis":["cli","embed"],
+                        "extensions":{"all":["igbinary"],"static":["igbinary"],"shared":[]}}}
+        }),
+    );
+    json(
+        "provider-licenses/SUMMARY.json",
+        serde_json::json!({
+            "artifacts":{"php-src":{"license":"PHP-3.01","dumped-at":null}}, "summary":{}
+        }),
+    );
+    fs::write(
+        checkout.join("provider-licenses/php-src_LICENSE.txt"),
+        "PHP License",
+    )
+    .unwrap();
+    let output = ripht_command(&root)
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(bin.clone())
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap(),
+        )
+        .env("RIPHT_HOME", project.home())
+        .env("RIPHT_TEST_WORKER", bin.join("worker"))
+        .env("RIPHT_TEST_SPC", &checkout)
+        .args(["build", "craft.yml"])
+        .args(options)
+        .args(["--no-iconv-overlay", "--json", "--spc"])
+        .arg(&checkout)
+        .output()
+        .unwrap();
+    json_report(&output, "build", true);
+    let config = fs::read_to_string(root.join("ripht.toml")).unwrap();
+    assert_eq!(config.contains(expected), selected, "{config}");
+    let names = fs::read_to_string(project.home().join("builds/names.toml")).unwrap();
+    assert!(names.contains(expected), "{names}");
+}
+
 fn filename(php: &str) -> String {
     format!(
         "ripht-{}-php{php}-{PLATFORM}.tar.gz",

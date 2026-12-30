@@ -161,11 +161,12 @@ pub const WINDOWS_REQUIRED_LINK_DIRECTIVES: [&str; 10] = [
 /// `spc spc-config --libs` omits them while the extension archives reference
 /// them. They are completed at generation time and not required by validation,
 /// because a prefix built without those extensions does not need them.
-const WINDOWS_GENERATED_LINK_DIRECTIVES: [&str; 4] = [
+const WINDOWS_GENERATED_LINK_DIRECTIVES: [&str; 5] = [
     "rustc-link-lib=dylib=secur32",
     "rustc-link-lib=dylib=crypt32",
     "rustc-link-lib=dylib=gdi32",
     "rustc-link-lib=dylib=userenv",
+    "rustc-link-lib=dylib=mswsock",
 ];
 
 /// Prefix-relative path to the static Windows embed SAPI library

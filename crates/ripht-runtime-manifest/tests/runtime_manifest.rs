@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use ripht_runtime_manifest::cargo_selection::{
-    CargoPrefixOrigin, STORE_ENV, managed_php_prefix, prefix_diagnostic,
+    CargoPrefixOrigin, PROJECT_ENV, STORE_ENV, managed_php_prefix, prefix_diagnostic,
 };
 use ripht_runtime_manifest::{
     LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
@@ -1684,6 +1684,26 @@ fn a_selected_build_of_another_php_version_names_the_settings_that_disagree() {
 }
 
 #[test]
+fn a_missing_project_store_is_refused_even_without_a_project_build() {
+    let home = TempDir::new().unwrap();
+    let project = home.path().join("ripht.toml");
+    fs::write(&project, "[build]\nstore = 'local-store'\n").unwrap();
+    let error = managed_php_prefix(
+        Some(home.path()),
+        |name| (name == PROJECT_ENV).then(|| project.clone().into_os_string()),
+        |_| {},
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("local-store"), "{error}");
+}
+
+#[test]
+fn a_relative_home_cannot_select_a_build() {
+    assert!(managed_php_prefix(Some(Path::new("relative")), |_| None, |_| {}).is_err());
+}
+
+#[test]
 fn a_build_store_setting_that_names_no_directory_is_refused() {
     let home = TempDir::new().unwrap();
     let missing = home.path().join("missing");
@@ -2251,6 +2271,7 @@ fn generated_windows_platform_floor_is_exactly_once() {
         "rustc-link-lib=dylib=crypt32",
         "rustc-link-lib=dylib=gdi32",
         "rustc-link-lib=dylib=userenv",
+        "rustc-link-lib=dylib=mswsock",
     ]) {
         assert_eq!(
             directives

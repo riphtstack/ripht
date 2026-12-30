@@ -272,7 +272,7 @@ fn current_must_be_a_relative_in_store_link() {
 
     assert_eq!(
         fs::read_link(temp.path().join("current")).unwrap(),
-        Path::new("generations").join(generation.as_str())
+        Path::new("by-id").join(generation.as_str())
     );
 
     let bundle = PhpBuild::current(temp.path()).unwrap();
@@ -280,7 +280,7 @@ fn current_must_be_a_relative_in_store_link() {
     assert_eq!(
         bundle.root(),
         temp.path()
-            .join("generations")
+            .join("by-id")
             .join(generation.as_str())
             .canonicalize()
             .unwrap()
@@ -291,9 +291,9 @@ fn current_must_be_a_relative_in_store_link() {
 #[test]
 fn current_refuses_a_build_id_that_is_not_a_digest() {
     let temp = tempdir().unwrap();
-    let generation = temp.path().join("generations/abc");
+    let generation = temp.path().join("by-id/abc");
     write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/abc", temp.path().join("current")).unwrap();
+    std::os::unix::fs::symlink("by-id/abc", temp.path().join("current")).unwrap();
 
     assert!(matches!(
         PhpBuild::current(temp.path()),
@@ -308,9 +308,9 @@ fn current_refuses_a_build_id_that_is_not_a_digest() {
 fn current_refuses_a_build_that_is_not_frozen() {
     let temp = tempdir().unwrap();
     let name = "a".repeat(64);
-    let generation = temp.path().join("generations").join(&name);
+    let generation = temp.path().join("by-id").join(&name);
     write_bundle(&generation);
-    std::os::unix::fs::symlink(format!("generations/{name}"), temp.path().join("current")).unwrap();
+    std::os::unix::fs::symlink(format!("by-id/{name}"), temp.path().join("current")).unwrap();
 
     assert!(matches!(
         PhpBuild::current(temp.path()),

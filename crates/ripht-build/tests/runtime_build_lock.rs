@@ -167,7 +167,7 @@ fn lock_records_exact_source_decisions_in_canonical_order() {
     let expected = format!(
         concat!(
             "{{\n",
-            "  \"schema_version\": 4,\n",
+            "  \"schema_version\": 5,\n",
             "  \"recipe_sha256\": \"{}\",\n",
             "  \"provider\": {{\n",
             "    \"provider\": \"static-php-cli\",\n",
@@ -177,7 +177,7 @@ fn lock_records_exact_source_decisions_in_canonical_order() {
             "    }},\n",
             "    \"executable_sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"\n",
             "  }},\n",
-            "  \"resolved_extensions\": [\n",
+            "  \"built_extensions\": [\n",
             "    {{\n",
             "      \"name\": \"curl\",\n",
             "      \"sources\": [\n",
@@ -634,12 +634,13 @@ fn lock_json_rejects_prior_schema_and_duplicate_keys() {
         r#"{"schema_version":1}"#,
         r#"{"schema_version":2}"#,
         r#"{"schema_version":3}"#,
+        r#"{"schema_version":4}"#,
     ] {
         assert!(matches!(
             RuntimeBuildLock::from_json(json).unwrap_err(),
             RuntimeBuildLockJsonError::Invalid(RuntimeBuildLockError::UnsupportedSchemaVersion {
-                found: 0..=3,
-                expected: 4,
+                found: 0..=4,
+                expected: 5,
             })
         ));
     }
@@ -708,4 +709,24 @@ fn staged_unix_locks_reserialize_to_their_recorded_digest() {
             "{php_version}"
         );
     }
+}
+
+#[test]
+fn an_installed_schema_four_lock_retains_its_canonical_digest() {
+    let staged: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/staged-locks/php-8.5.14.json")).unwrap();
+    let mut lock = staged["build_lock"].clone();
+    lock["schema_version"] = 4.into();
+    lock["resolved_extensions"] = lock
+        .as_object_mut()
+        .unwrap()
+        .remove("built_extensions")
+        .unwrap();
+    let json = lock.to_string();
+    assert!(RuntimeBuildLock::from_json(&json).is_err());
+    let installed = RuntimeBuildLock::from_installed_json(&json).unwrap();
+    assert_eq!(
+        installed.sha256().unwrap(),
+        "f20198af7ec721ec271299ba1f99901a730a59e349b9c0257db8fc7b1e5e95b0"
+    );
 }

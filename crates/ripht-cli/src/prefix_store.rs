@@ -1,7 +1,7 @@
 //! Local PHP prefix store used by `ripht use` on Windows for Cargo builds.
 //!
 //! Unpacks each Windows release prefix zip into
-//! `generations/<zip SHA-256>/prefix` with strict zip safety checks (path
+//! `by-id/<zip SHA-256>/prefix` with strict zip safety checks (path
 //! traversal, duplicate case-insensitive paths, Windows reserved device names,
 //! symlinks, and the 259-character Windows tool path limit), and maintains
 //! `names.toml` and `selection.toml` for Cargo's PHP prefix discovery.
@@ -23,7 +23,7 @@ use toml_edit::DocumentMut;
 use crate::problem::damaged_record;
 use crate::waiting::STORE_LOCK;
 
-const GENERATIONS: &str = "generations";
+use ripht_runtime_manifest::builds_by_id;
 /// Names the zip a generation was unpacked from, with its SHA-256.
 const ORIGIN: &str = "ripht-prefix.sha256";
 const STAGE_PREFIX: &str = ".stage-";
@@ -46,7 +46,7 @@ impl PrefixStore {
     /// macOS or Linux is refused: their generation ids are the digest of their
     /// files, which a zip's digest is not.
     pub(crate) fn open(root: &Path, validate: Validator) -> io::Result<Self> {
-        let generations = root.join(GENERATIONS);
+        let generations = root.join(builds_by_id(root));
         fs::create_dir_all(&generations)?;
         let unix_build = fs::read_dir(&generations)?
             .filter_map(Result::ok)
@@ -69,7 +69,10 @@ impl PrefixStore {
 
     /// The unpacked PHP prefix of the build `id`.
     pub(crate) fn prefix(&self, id: &BuildId) -> PathBuf {
-        self.root.join(GENERATIONS).join(id.as_str()).join("prefix")
+        self.root
+            .join(builds_by_id(&self.root))
+            .join(id.as_str())
+            .join("prefix")
     }
 
     /// Whether the build `id` is unpacked and passes Cargo's checks.
@@ -96,7 +99,7 @@ impl PrefixStore {
     /// again when it does not.
     pub(crate) fn install(&self, archive: File, id: &BuildId, origin: &str) -> io::Result<()> {
         let _lock = self.lock()?;
-        let generations = self.root.join(GENERATIONS);
+        let generations = self.root.join(builds_by_id(&self.root));
         self.clear_stages()?;
         let generation = generations.join(id.as_str());
         if generation.exists() {
@@ -166,7 +169,8 @@ impl PrefixStore {
     /// Removes what an interrupted install left behind, as far as nothing holds it
     /// open. Runs under the store lock.
     fn clear_stages(&self) -> io::Result<()> {
-        for entry in fs::read_dir(self.root.join(GENERATIONS))?.filter_map(Result::ok) {
+        for entry in fs::read_dir(self.root.join(builds_by_id(&self.root)))?.filter_map(Result::ok)
+        {
             if entry
                 .file_name()
                 .to_string_lossy()
@@ -417,13 +421,8 @@ mod tests {
         );
         assert!(prefix.join("include/php/main/php_version.h").is_file());
         assert_eq!(
-            fs::read_to_string(
-                root.path()
-                    .join("generations")
-                    .join("a".repeat(64))
-                    .join(ORIGIN)
-            )
-            .unwrap(),
+            fs::read_to_string(root.path().join("by-id").join("a".repeat(64)).join(ORIGIN))
+                .unwrap(),
             format!("{}  {ORIGIN_ZIP}\n", "a".repeat(64))
         );
         assert!(store.is_ready(&id('a')));
@@ -453,19 +452,8 @@ mod tests {
             error.to_string().contains("no lib/php8embed.lib"),
             "{error}"
         );
-        assert!(
-            !root
-                .path()
-                .join("generations")
-                .join("a".repeat(64))
-                .exists()
-        );
-        assert_eq!(
-            fs::read_dir(root.path().join("generations"))
-                .unwrap()
-                .count(),
-            0
-        );
+        assert!(!root.path().join("by-id").join("a".repeat(64)).exists());
+        assert_eq!(fs::read_dir(root.path().join("by-id")).unwrap().count(), 0);
     }
 
     #[test]
@@ -489,7 +477,7 @@ mod tests {
     #[test]
     fn a_store_with_macos_or_linux_builds_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let generation = root.path().join("generations").join("a".repeat(64));
+        let generation = root.path().join("by-id").join("a".repeat(64));
         fs::create_dir_all(&generation).unwrap();
         fs::write(generation.join("ripht-runtime.json"), "{}").unwrap();
 

@@ -19,7 +19,7 @@ use super::lease::{self, LeaseStep};
 use super::reader;
 use super::{
     BuildActivationMode, BuildCleanMode, BuildId, BuildSelector, BuildStore, BuildStoreError,
-    BuildVerification, BuildVerificationMode, GENERATIONS_DIRECTORY, open_child_directory,
+    BuildVerification, BuildVerificationMode, builds_by_id, open_child_directory,
     read_directory_names,
 };
 
@@ -172,7 +172,7 @@ fn a_crash_at_each_retirement_step_leaves_a_state_the_next_collection_finishes()
     for (step, occurrence) in cases {
         let (scratch, store, stale, current) = store_with_stale_generation("crash");
         let root = scratch.root();
-        let generations = root.join("generations");
+        let generations = root.join("by-id");
         let retired = generations.join(format!(".retired-{stale}-0"));
         let error = gc::collect_with(
             &root,
@@ -290,7 +290,7 @@ fn an_interrupted_collection_releases_its_lock() {
     )
     .unwrap_err();
 
-    let retired = File::open(root.join(format!("generations/.retired-{stale}-0"))).unwrap();
+    let retired = File::open(root.join(format!("by-id/.retired-{stale}-0"))).unwrap();
 
     retired.try_lock().unwrap();
     drop(retired);
@@ -300,10 +300,10 @@ fn an_interrupted_collection_releases_its_lock() {
 /// Opens the `generations` directory the way `list`/`show` do, for a test
 /// that calls [`reader::verify`] directly.
 fn open_generations(root: &Path) -> (Dir, PathBuf) {
-    let generations_path = root.join("generations");
+    let generations_path = root.join("by-id");
     let root_dir = reader::open_root(root).unwrap().unwrap();
     let generations =
-        open_child_directory(&root_dir, GENERATIONS_DIRECTORY.as_ref(), &generations_path).unwrap();
+        open_child_directory(&root_dir, builds_by_id(root).as_ref(), &generations_path).unwrap();
 
     (generations, generations_path)
 }
@@ -420,7 +420,7 @@ fn a_lease_rejects_a_directory_that_was_renamed_after_it_was_locked() {
     let scratch = Scratch::new("lease-inode");
     let store = open(&scratch.root());
     let only = install(&store, &scratch.source("only"), true);
-    let generations = scratch.root().join("generations");
+    let generations = scratch.root().join("by-id");
     let error = lease::acquire::<io::Error>(&scratch.root(), &mut |step| {
         if step == LeaseStep::Locked {
             rename_build(
@@ -467,7 +467,7 @@ fn a_lease_locks_the_inode_of_the_directory_current_names_now() {
         }
     })
     .unwrap();
-    let published = scratch.root().join("generations").join(x.as_str());
+    let published = scratch.root().join("by-id").join(x.as_str());
 
     assert_eq!(lease.build_id(), &x);
     assert_eq!(
@@ -515,9 +515,9 @@ fn the_descriptors_that_carry_locks_are_close_on_exec() {
 
     let root = scratch.root();
     let root_dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
-    let generations_path = root.join("generations");
+    let generations_path = root.join("by-id");
     let generations =
-        super::open_child_directory(&root_dir, "generations".as_ref(), &generations_path).unwrap();
+        super::open_child_directory(&root_dir, "by-id".as_ref(), &generations_path).unwrap();
 
     match lease::lock_shared(
         &generations,
@@ -540,7 +540,7 @@ fn a_lease_retries_while_a_collector_holds_the_directory() {
     let scratch = Scratch::new("lease-retry");
     let store = open(&scratch.root());
     let only = install(&store, &scratch.source("only"), true);
-    let held = File::open(scratch.root().join("generations").join(only.as_str())).unwrap();
+    let held = File::open(scratch.root().join("by-id").join(only.as_str())).unwrap();
 
     held.try_lock().unwrap();
 
@@ -561,7 +561,7 @@ fn a_lease_gives_up_when_the_directory_stays_locked() {
     let scratch = Scratch::new("lease-contended");
     let store = open(&scratch.root());
     let only = install(&store, &scratch.source("only"), true);
-    let held = File::open(scratch.root().join("generations").join(only.as_str())).unwrap();
+    let held = File::open(scratch.root().join("by-id").join(only.as_str())).unwrap();
 
     held.try_lock().unwrap();
 
@@ -576,7 +576,7 @@ fn a_lease_refuses_an_unfrozen_current_generation() {
     let scratch = Scratch::new("lease-unfrozen");
     let store = open(&scratch.root());
     let only = install(&store, &scratch.source("only"), true);
-    let path = scratch.root().join("generations").join(only.as_str());
+    let path = scratch.root().join("by-id").join(only.as_str());
 
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -595,7 +595,7 @@ fn a_lease_refuses_an_unfrozen_current_generation() {
 fn reading_current_while_it_is_switched_never_fails() {
     let scratch = Scratch::new("readlink-race");
     let root = scratch.root();
-    let generations = root.join("generations");
+    let generations = root.join("by-id");
 
     fs::create_dir_all(&generations).unwrap();
 
@@ -606,7 +606,7 @@ fn reading_current_while_it_is_switched_never_fails() {
         fs::create_dir(generations.join(name)).unwrap();
     }
 
-    std::os::unix::fs::symlink(format!("generations/{first}"), root.join("current")).unwrap();
+    std::os::unix::fs::symlink(format!("by-id/{first}"), root.join("current")).unwrap();
 
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let switcher = {
@@ -621,7 +621,7 @@ fn reading_current_while_it_is_switched_never_fails() {
                 turn += 1;
                 let temporary = root.join("current.next");
                 let _ = fs::remove_file(&temporary);
-                std::os::unix::fs::symlink(format!("generations/{}", names[turn % 2]), &temporary)
+                std::os::unix::fs::symlink(format!("by-id/{}", names[turn % 2]), &temporary)
                     .unwrap();
                 fs::rename(&temporary, root.join("current")).unwrap();
             }

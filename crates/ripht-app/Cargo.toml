@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "PHP application discovery and immutable project metadata for Ripht"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/ripht-app"
 keywords = ["php", "composer", "discovery", "application"]
 categories = ["development-tools"]

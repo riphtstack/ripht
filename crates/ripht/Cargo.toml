@@ -7,7 +7,6 @@ description = "Public facade for embedded PHP execution and serving"
 # PHP-derived code is under the PHP License 3.01, whose text is LICENSE-PHP.
 license = "MIT AND PHP-3.01"
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/ripht"
 readme = "../../README.md"
 keywords = ["php", "embed", "server", "runtime"]

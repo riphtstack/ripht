@@ -27,26 +27,26 @@ use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::{Dir, OpenOptions};
 #[cfg(unix)]
 use cap_std::fs::{DirBuilder, DirBuilderExt};
-use thiserror::Error;
 
 use crate::file_snapshot::{FileSnapshot, cap_snapshot, std_snapshot};
 
 const MAX_TREE_DEPTH: usize = 256;
 const MAX_TREE_ENTRIES: usize = 250_000;
 
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 pub(crate) enum DirectorySyncError {
-    #[error("unsafe directory tree entry {path}: {reason}")]
+    #[displaydoc("unsafe directory tree entry {path}: {reason}")]
     Unsafe { path: PathBuf, reason: &'static str },
 
-    #[error("failed to {operation} {path}: {source}")]
+    #[displaydoc("failed to {operation} {path}: {source}")]
     Io {
         operation: &'static str,
         path: PathBuf,
-        #[source]
         source: io::Error,
     },
 }
+
+impl std::error::Error for DirectorySyncError {}
 
 /// A read-only descriptor of `directory` itself. Linux opens a cap-std
 /// directory `O_PATH`, which `fsync`, `fchmod` and `flock` refuse.

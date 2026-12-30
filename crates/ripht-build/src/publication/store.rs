@@ -1,7 +1,7 @@
 //! Local store of immutable PHP build generations ([`BuildStore`]).
 //!
 //! Each installed PHP build lives in its own frozen, read-only directory under
-//! `<root>/generations/<sha256>/`, named by the SHA-256 of its files. Human-
+//! `<root>/by-id/<sha256>/`, named by the SHA-256 of its files. Human-
 //! readable names (`"8.5.14"`, `"custom-gd"`) live in `names.toml`, and the
 //! default build lives in `selection.toml`.
 //!
@@ -9,11 +9,11 @@
 //!
 //! ```text
 //! <root>/
-//!   current                          symlink to generations/<id> (Unix)
+//!   current                          symlink to by-id/<id> (Unix)
 //!   names.toml                       registered PHP build names -> generation ids
 //!   selection.toml                   default build name and generation id
-//!   generations/<id>/                frozen, read-only PHP runtime tree
-//!   generations/.retired-<id>-<n>/   generation being deleted by gc
+//!   by-id/<id>/                      frozen, read-only PHP runtime tree
+//!   by-id/.retired-<id>-<n>/         generation being deleted by gc
 //!   php/<id>/php                     link to the generation's `worker` (Unix)
 //!   staging/  transactions/  .publication.lock
 //! ```
@@ -157,7 +157,7 @@ pub enum BuildVerificationMode {
     Full,
 }
 
-/// The condition of one `generations/<id>` directory.
+/// The condition of one `by-id/<id>` directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum BuildState {
@@ -274,7 +274,7 @@ pub struct BuildStoreListing {
     /// The generations, ordered by id. `.retired-*` entries are not listed.
     pub builds: Vec<BuildEntry>,
 
-    /// Entries of `generations/`, `staging/` and `transactions/` that the store
+    /// Entries of `by-id/`, `staging/` and `transactions/` that the store
     /// did not create, such as a `.DS_Store`, relative to its root. The store
     /// leaves them alone.
     pub unrecognized: Vec<String>,
@@ -437,7 +437,7 @@ impl CleanLeftoverOutcome {
 /// interrupted collection, or a PHP link that could not be removed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CleanLeftover {
-    /// The directory name inside `generations/`, or `php/<id>` for a PHP link.
+    /// The directory name inside `by-id/`, or `php/<id>` for a PHP link.
     pub name: String,
 
     /// What the collection did with it.
@@ -560,18 +560,16 @@ impl BuildLease {
 }
 
 /// A build store failure, preserving the caller's validation error type.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum BuildStoreError<E> {
     /// Storage, transaction recovery, or the publisher lock failed.
     ///
     /// On a platform without Unix symbolic links and locks this is
     /// [`BuildPublicationStoreError::UnsupportedPlatform`].
-    #[error(transparent)]
-    Storage(#[from] BuildPublicationStoreError),
+    Storage(BuildPublicationStoreError),
 
     /// The caller-supplied validator rejected a runtime tree.
-    #[error("PHP build validation failed for {path}: {source}")]
     Validation {
         /// The tree supplied to the validator.
         path: PathBuf,
@@ -582,33 +580,24 @@ pub enum BuildStoreError<E> {
 
     /// A tree could not be scanned or hashed.
     #[cfg(any(unix, windows))]
-    #[error("runtime tree identity failed for {path}: {source}")]
     Identity {
         /// The tree that was being hashed.
         path: PathBuf,
 
         /// Why the scan or digest failed.
-        #[source]
         source: TreeIdentityError,
     },
 
     /// A digest was not a valid generation id.
-    #[error(transparent)]
-    Digest(#[from] BuildIdError),
+    Digest(BuildIdError),
 
     /// No generation matches the selector.
-    #[error("no PHP build matches `{selector}`")]
     NotFound {
         /// The selector that matched nothing.
         selector: String,
     },
 
     /// More than one generation matches the selector.
-    #[error(
-        "`{selector}` matches {} PHP builds: {}",
-        .candidates.len(),
-        .candidates.iter().map(BuildId::as_str).collect::<Vec<_>>().join(", ")
-    )]
     Ambiguous {
         /// The ambiguous selector.
         selector: String,
@@ -618,21 +607,18 @@ pub enum BuildStoreError<E> {
     },
 
     /// No registered build matches the name or PHP branch.
-    #[error("PHP build `{name}` is not installed")]
     BuildNotFound {
         /// The requested name or branch.
         name: BuildName,
     },
 
     /// PHP branch shorthand is reserved for selecting the newest installed patch.
-    #[error("PHP branch `{name}` is reserved. Register a full PHP version or a custom name.")]
     BuildNameReserved {
         /// The reserved branch name.
         name: BuildName,
     },
 
     /// A version-shaped build name differs from the PHP version it would select.
-    #[error("PHP build name `{name}` does not match the installed PHP version")]
     BuildNameVersionMismatch {
         /// The requested build name.
         name: BuildName,
@@ -641,35 +627,30 @@ pub enum BuildStoreError<E> {
     },
 
     /// Another generation already has the requested name.
-    #[error("PHP build name `{name}` is already in use")]
     BuildNameTaken {
         /// The name that is in use.
         name: BuildName,
     },
 
     /// A build selector changed after the caller validated its generation.
-    #[error("PHP build `{name}` changed while it was being selected")]
     BuildChanged {
         /// The selector whose result changed.
         name: BuildName,
     },
 
     /// The selected default cannot be removed.
-    #[error("PHP build `{name}` is the default")]
     BuildIsDefault {
         /// The selected name.
         name: BuildName,
     },
 
     /// The generation directory does not exist.
-    #[error("PHP build {build_id} does not exist")]
     BuildMissing {
         /// The missing generation.
         build_id: BuildId,
     },
 
     /// The generation is not a ready, frozen tree.
-    #[error("PHP build {build_id} is not ready: {state}")]
     BuildNotReady {
         /// The generation that cannot be used.
         build_id: BuildId,
@@ -679,7 +660,6 @@ pub enum BuildStoreError<E> {
     },
 
     /// A generation's tree does not hash to its directory name.
-    #[error("PHP build {build_id} has the content digest {actual}")]
     IdentityMismatch {
         /// The generation name.
         build_id: BuildId,
@@ -689,11 +669,9 @@ pub enum BuildStoreError<E> {
     },
 
     /// The store has no current generation to lease.
-    #[error("the build store has no current generation")]
     NoCurrentBuild,
 
     /// `current` cannot be read as a pointer to a generation.
-    #[error("the current pointer is unusable: {reason}")]
     CurrentUnusable {
         /// Why the pointer is unusable.
         reason: String,
@@ -704,12 +682,9 @@ pub enum BuildStoreError<E> {
     ///
     /// On Windows, [`BuildStore::remove_name`] also returns it while another
     /// program holds the build's directory open.
-    #[cfg_attr(unix, error("the PHP build is busy"))]
-    #[cfg_attr(not(unix), error("the PHP build is in use"))]
     LeaseContended,
 
     /// Leases and collection need a local filesystem.
-    #[error("{path} is on the network filesystem `{filesystem}`")]
     NetworkFilesystem {
         /// The directory that was checked.
         path: PathBuf,
@@ -717,6 +692,88 @@ pub enum BuildStoreError<E> {
         /// The filesystem type name.
         filesystem: String,
     },
+}
+
+impl<E> From<BuildPublicationStoreError> for BuildStoreError<E> {
+    fn from(error: BuildPublicationStoreError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl<E> From<BuildIdError> for BuildStoreError<E> {
+    fn from(error: BuildIdError) -> Self {
+        Self::Digest(error)
+    }
+}
+
+impl<E: std::error::Error> std::error::Error for BuildStoreError<E> {}
+
+impl<E: fmt::Display> fmt::Display for BuildStoreError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(error) => error.fmt(f),
+            Self::Digest(error) => error.fmt(f),
+            Self::Validation { path, source } => write!(
+                f,
+                "PHP build validation failed for {}: {source}",
+                path.display()
+            ),
+            #[cfg(any(unix, windows))]
+            Self::Identity { path, source } => write!(
+                f,
+                "runtime tree identity failed for {}: {source}",
+                path.display()
+            ),
+            Self::NotFound { selector } => write!(f, "no PHP build matches `{selector}`"),
+            Self::Ambiguous {
+                selector,
+                candidates,
+            } => write!(
+                f,
+                "`{selector}` matches {} PHP builds: {}",
+                candidates.len(),
+                candidates
+                    .iter()
+                    .map(BuildId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::BuildNotFound { name } => write!(f, "PHP build `{name}` is not installed"),
+            Self::BuildNameReserved { name } => write!(
+                f,
+                "PHP branch `{name}` is reserved. Register a full PHP version or a custom name."
+            ),
+            Self::BuildNameVersionMismatch { name, .. } => write!(
+                f,
+                "PHP build name `{name}` does not match the installed PHP version"
+            ),
+            Self::BuildNameTaken { name } => write!(f, "PHP build name `{name}` is already in use"),
+            Self::BuildChanged { name } => {
+                write!(f, "PHP build `{name}` changed while it was being selected")
+            }
+            Self::BuildIsDefault { name } => write!(f, "PHP build `{name}` is the default"),
+            Self::BuildMissing { build_id } => write!(f, "PHP build {build_id} does not exist"),
+            Self::BuildNotReady { build_id, state } => {
+                write!(f, "PHP build {build_id} is not ready: {state}")
+            }
+            Self::IdentityMismatch { build_id, actual } => {
+                write!(f, "PHP build {build_id} has the content digest {actual}")
+            }
+            Self::NoCurrentBuild => f.write_str("the build store has no current generation"),
+            Self::CurrentUnusable { reason } => {
+                write!(f, "the current pointer is unusable: {reason}")
+            }
+            #[cfg(unix)]
+            Self::LeaseContended => f.write_str("the PHP build is busy"),
+            #[cfg(not(unix))]
+            Self::LeaseContended => f.write_str("the PHP build is in use"),
+            Self::NetworkFilesystem { path, filesystem } => write!(
+                f,
+                "{} is on the network filesystem `{filesystem}`",
+                path.display()
+            ),
+        }
+    }
 }
 
 impl<E> BuildStoreError<E> {
@@ -769,7 +826,7 @@ impl<E> BuildStoreError<E> {
 ///
 /// `BuildStore` manages the PHP builds installed by `ripht setup`, `ripht use`,
 /// `ripht add`, and `ripht builds`. Each generation is frozen read-only under
-/// `<root>/generations/<sha256>/`, can be given a friendly [`BuildName`] (such
+/// `<root>/by-id/<sha256>/`, can be given a friendly [`BuildName`] (such
 /// as `"8.5.14"`), can be leased by running workers so [`Self::clean`] never
 /// deletes an in-use build, and can be swapped atomically during PHP security
 /// updates.
@@ -814,11 +871,11 @@ impl<E> BuildStoreError<E> {
 ///
 /// ```text
 /// <root>/
-///   current                          symbolic link to generations/<id> (Unix)
+///   current                          symbolic link to by-id/<id> (Unix)
 ///   names.toml                       registered PHP build names and generation ids
 ///   selection.toml                   default build name and generation id
-///   generations/<id>/                frozen, read-only runtime tree
-///   generations/.retired-<id>-<n>/   generation being deleted by gc
+///   by-id/<id>/                      frozen, read-only runtime tree
+///   by-id/.retired-<id>-<n>/         generation being deleted by gc
 ///   php/<id>/php                     link to the generation's `worker` (Unix)
 ///   staging/  transactions/  .publication.lock
 /// ```
@@ -908,7 +965,7 @@ where
     /// Returns the directory that holds generation `id`, whether or not it exists.
     pub fn build_path(&self, id: &BuildId) -> PathBuf {
         self.root
-            .join(super::GENERATIONS_DIRECTORY)
+            .join(super::builds_by_id(&self.root))
             .join(id.as_str())
     }
 
@@ -933,7 +990,7 @@ where
     /// Publishes the runtime tree at `source` as a generation named by its digest.
     ///
     /// The tree is copied into a store-owned stage under the publisher lock,
-    /// hashed, validated, frozen, and moved into `generations/`. `current` stays
+    /// hashed, validated, frozen, and moved into `by-id/`. `current` stays
     /// as it is until [`BuildStore::select`] changes it. Publishing content that
     /// already exists reuses the generation, and makes it read-only again if it
     /// is writable. The source must be a complete tree of regular files and
@@ -975,7 +1032,18 @@ where
         source: &Path,
         name: &BuildName,
     ) -> Result<BuildPublicationOutcome, BuildStoreError<E>> {
-        publishing::install_with_name(&self.root, &self.validator, source, None, Some(name))
+        publishing::install_with_name(&self.root, &self.validator, source, None, Some(name), false)
+    }
+
+    /// Installs a release and sets aside a damaged copy of that exact build.
+    /// A different build keeps its files and any name it already holds.
+    #[cfg(any(unix, windows))]
+    pub fn install_release(
+        &self,
+        source: &Path,
+        name: Option<&BuildName>,
+    ) -> Result<BuildPublicationOutcome, BuildStoreError<E>> {
+        publishing::install_with_name(&self.root, &self.validator, source, None, name, true)
     }
 
     /// Points `current` at the generation `selector` names.
@@ -1200,7 +1268,7 @@ where
     ///
     /// A real collection takes the publisher lock, finishes pending transactions,
     /// then retires each candidate by renaming it to
-    /// `generations/.retired-<id>-<n>`, thaws it, and deletes it. It also
+    /// `by-id/.retired-<id>-<n>`, thaws it, and deletes it. It also
     /// finishes any `.retired-*` entry an interrupted collection left, and
     /// removes the `php/<id>` link of every generation that is gone. It never
     /// touches the generation `current` names, even when that generation is

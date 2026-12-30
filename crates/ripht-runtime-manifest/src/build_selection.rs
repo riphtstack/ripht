@@ -12,12 +12,25 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::path::Path;
 
 use thiserror::Error;
 use toml_edit::{DocumentMut, Item, value};
 
 use crate::PhpRelease;
 use crate::digest::is_sha256;
+
+/// The directory holding the store's builds by ID. An existing store keeps
+/// its directory so worker leases, selections and relative links stay valid.
+pub fn builds_by_id(store: &Path) -> &'static str {
+    if store.join("generations").try_exists().unwrap_or(false)
+        && !store.join("by-id").try_exists().unwrap_or(false)
+    {
+        "generations"
+    } else {
+        "by-id"
+    }
+}
 
 /// File inside a build store mapping [`BuildName`] labels to [`BuildId`]
 /// hashes (`names.toml`).
@@ -34,7 +47,7 @@ pub const RECORD_BYTE_LIMIT: u64 = 256 * 1024;
 pub type BuildNames = BTreeMap<BuildName, BuildId>;
 
 /// Validated lowercase 64-character SHA-256 hex digest identifying one
-/// installed PHP build generation in the build store.
+/// installed PHP build in the build store.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct BuildId(String);
 
@@ -153,7 +166,7 @@ pub struct BuildSelection {
     /// selector like `"8.5"`).
     pub name: BuildName,
 
-    /// Content-addressed [`BuildId`] of the selected build generation.
+    /// Content-addressed [`BuildId`] of the selected build.
     pub build_id: BuildId,
 }
 
@@ -180,20 +193,21 @@ pub fn parse_build_names(doc: &DocumentMut) -> io::Result<BuildNames> {
 ///
 /// # Errors
 ///
-/// Returns an `io::Error` (`InvalidData`) if `name` or `generation` is missing
+/// Returns an `io::Error` (`InvalidData`) if `name` or `build_id` is missing
 /// or fails [`BuildName::parse`] / [`BuildId::parse`].
 pub fn parse_build_selection(doc: &DocumentMut) -> io::Result<BuildSelection> {
     let name = doc
         .get("name")
         .and_then(Item::as_str)
         .ok_or_else(|| invalid_record("expected a build name"))?;
-    let generation = doc
-        .get("generation")
+    let build_id = doc
+        .get("build_id")
+        .or_else(|| doc.get("generation"))
         .and_then(Item::as_str)
         .ok_or_else(|| invalid_record("expected a build ID"))?;
     Ok(BuildSelection {
         name: BuildName::parse(name).map_err(invalid_record)?,
-        build_id: BuildId::parse(generation).map_err(invalid_record)?,
+        build_id: BuildId::parse(build_id).map_err(invalid_record)?,
     })
 }
 
@@ -212,7 +226,7 @@ pub fn format_build_names(names: &BuildNames) -> String {
 pub fn format_build_selection(selection: &BuildSelection) -> String {
     let mut doc = DocumentMut::new();
     doc["name"] = value(selection.name.as_str());
-    doc["generation"] = value(selection.build_id.as_str());
+    doc["build_id"] = value(selection.build_id.as_str());
     doc.to_string()
 }
 

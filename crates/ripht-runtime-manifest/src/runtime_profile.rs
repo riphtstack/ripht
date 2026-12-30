@@ -634,7 +634,7 @@ fn is_windows_drive_path(reference: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// Error returned when a runtime-bundle path is unsafe or non-canonical.
+/// Error returned when a PHP build path is unsafe or non-canonical.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ArtifactReferenceError {

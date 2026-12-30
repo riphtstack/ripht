@@ -47,7 +47,7 @@ fn handoff_keeps_an_unregistered_build_leased_and_hides_the_descriptor() {
             $exitCode($holdsTheBuild), $exitCode('exec 7< "$1"; ' . $holdsTheBuild),
         ]);
     "#;
-    let generation = builds.join("generations").join(id.as_str());
+    let generation = builds.join("by-id").join(id.as_str());
     let mut child = ripht_command(root.path())
         .args(["run", "-n", "-r", code, "--"])
         .arg(&generation)
@@ -115,7 +115,7 @@ fn a_worker_ignores_a_lease_descriptor_for_another_directory_or_file() {
             PHP_VERSION,
         );
     });
-    let worker = builds.join("generations").join(id.as_str()).join("worker");
+    let worker = builds.join("by-id").join(id.as_str()).join("worker");
     let other_file = root.path().join("unrelated");
     fs::write(&other_file, "").unwrap();
 

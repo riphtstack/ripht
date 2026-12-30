@@ -2,6 +2,7 @@ name: ripht-system-iconv
 package:
   config:
     - pkg/system-iconv.yml
+    - pkg/libaom.yml
   classes:
     Ripht\SpcOverlay\libxml2: src/libxml2.php
     Ripht\SpcOverlay\sqlite: src/sqlite.php

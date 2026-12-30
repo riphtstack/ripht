@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Provider-neutral PHP runtime identity and static-link manifest validation"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/ripht-runtime-manifest"
 keywords = ["php", "runtime", "manifest", "ripht"]
 categories = ["config"]

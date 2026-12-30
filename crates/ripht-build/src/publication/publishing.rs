@@ -19,8 +19,8 @@ use super::store::{
 };
 use super::{
     Acquisition, BuildActivationMode, BuildId, BuildIdError, BuildPublicationError,
-    BuildPublicationOutcome, BuildPublicationStore, GENERATIONS_DIRECTORY, LockWait,
-    SelectionFailure, open_child_directory, unsafe_path,
+    BuildPublicationOutcome, BuildPublicationStore, LockWait, SelectionFailure, builds_by_id,
+    open_child_directory, unsafe_path,
 };
 use super::{named, reader};
 
@@ -66,6 +66,18 @@ pub(super) fn publication_error<E>(
     }
 }
 
+pub(super) fn recovery_error<E: fmt::Display>(
+    error: BuildPublicationError<StoreValidation<E>>,
+) -> BuildStoreError<E> {
+    match error {
+        BuildPublicationError::Validation {
+            path,
+            source: StoreValidation::Structure(reason),
+        } => unsafe_path(&path, reason.to_string()).into(),
+        error => publication_error(error),
+    }
+}
+
 /// Publishes the tree at `source`, activating it according to `activation`.
 pub(super) fn install<V, E>(
     root: &Path,
@@ -77,7 +89,7 @@ where
     V: Fn(&Path) -> Result<(), E>,
     E: fmt::Display,
 {
-    install_with_name(root, validator, source, activation, None)
+    install_with_name(root, validator, source, activation, None, false)
 }
 
 pub(super) fn install_with_name<V, E>(
@@ -86,6 +98,7 @@ pub(super) fn install_with_name<V, E>(
     source: &Path,
     activation: Option<BuildActivationMode>,
     name: Option<&BuildName>,
+    repair: bool,
 ) -> Result<BuildPublicationOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
@@ -105,7 +118,7 @@ where
             acquisition,
             LockWait::UntilFree,
         )
-        .map_err(publication_error)?;
+        .map_err(recovery_error)?;
     let mut names = if let Some(name) = name {
         let names = named::read_names(&publisher.root, &publisher.directory)?;
         if names.contains_key(name) {
@@ -130,7 +143,7 @@ where
 
     let outcome = match activation {
         Some(mode) => publisher.publish(stage, mode),
-        None => publisher.publish_without_activation(stage),
+        None => publisher.publish_without_activation(stage, repair),
     }
     .map_err(|error| match error {
         // The build being installed is fine; one already in the store is damaged.
@@ -172,9 +185,9 @@ where
             LockWait::UntilFree,
         )
         .map_err(publication_error)?;
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let generations_path = root.join(builds_by_id(root));
     let generations =
-        open_child_directory(&root_dir, GENERATIONS_DIRECTORY.as_ref(), &generations_path)?;
+        open_child_directory(&root_dir, builds_by_id(root).as_ref(), &generations_path)?;
 
     match reader::classify_generation(
         &generations,

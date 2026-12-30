@@ -288,7 +288,7 @@ fn exited_now(child: &mut Child) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `waitid` filled `info`; with `WNOHANG` and no exit, `si_pid` is 0.
-    Ok(unsafe { info.si_pid() } != 0)
+    Ok(unsafe { info.si_pid() } != 0 && info.si_code != libc::CLD_STOPPED)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -418,6 +418,32 @@ mod tests {
         let error = query_libs(&temp.path().join("absent")).expect_err("absent");
         let source = std::error::Error::source(&error).expect("source");
         assert!(source.downcast_ref::<io::Error>().is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_stopped_query_has_not_exited() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$"])
+            .spawn()
+            .unwrap();
+        // SAFETY: waitid fills the status for this child without consuming its stop.
+        let mut status = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        // SAFETY: status is a valid out-parameter.
+        let event = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut status,
+                libc::WSTOPPED | libc::WNOWAIT,
+            )
+        };
+        let exited = exited_now(&mut child);
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert_eq!(event, 0);
+        assert_eq!(status.si_code, libc::CLD_STOPPED);
+        assert!(!exited.unwrap());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

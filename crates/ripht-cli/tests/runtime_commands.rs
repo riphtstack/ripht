@@ -383,7 +383,7 @@ fn clean_keeps_named_builds_and_previews_collection() {
     store
         .name_build(&BuildName::parse("maple").unwrap(), &named)
         .unwrap();
-    let path = store_path.join("generations").join(unused.as_str());
+    let path = store_path.join("by-id").join(unused.as_str());
     let preview = fixture.json(&["clean", "--dry-run"], true);
     assert_eq!(
         preview["data"]["removed"],
@@ -602,7 +602,7 @@ fn builds_verify_reports_that_php_build_files_have_changed() {
     });
     let marker = fixture
         .store()
-        .join("generations")
+        .join("by-id")
         .join(id.as_str())
         .join("variant");
     let mode = fs::metadata(&marker).unwrap().permissions();

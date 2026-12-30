@@ -30,7 +30,7 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::bundled::{
-    StoreError, Validator, ensure_php_build, executable_digest, repairing, store_failure, verify,
+    StoreError, Validator, ensure_php_build, executable_digest, store_failure, verify,
 };
 use crate::locations::{SERVED_STORE_DIR, home_problem, is_executable, ripht_home};
 use crate::made_by::MadeBy;
@@ -217,7 +217,7 @@ impl Release<'_> {
             }
             Err(StoreError::BuildMissing { build_id }) => self.replace(&store, name, &build_id)?,
             Err(StoreError::BuildNotFound { .. }) => {
-                match store.install_named(self.runtime, name) {
+                match store.install_release(self.runtime, Some(name)) {
                     Ok(_) | Err(StoreError::BuildNameTaken { .. }) => {}
                     Err(error) => return Err(store_error(error)),
                 }
@@ -241,8 +241,9 @@ impl Release<'_> {
         named: &BuildId,
     ) -> Result<Published, Box<dyn Error>> {
         let store_error = |error: StoreError| store_failure(self.json, CommandName::Setup, &error);
-        let outcome = repairing(store, || store.install(self.runtime).map_err(Box::new))
-            .map_err(|error| store_error(*error))?;
+        let outcome = store
+            .install_release(self.runtime, None)
+            .map_err(store_error)?;
         store
             .replace_name(name, named, &outcome.build_id)
             .map_err(store_error)?;

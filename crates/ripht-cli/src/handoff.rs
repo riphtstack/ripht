@@ -379,7 +379,7 @@ fn stored_build_from_executable(executable: &Path) -> Option<(&Path, BuildId)> {
     }
     let generation = executable.parent()?;
     let generations = generation.parent()?;
-    if generations.file_name()? != "generations" {
+    if generations.file_name()? != ripht_runtime_manifest::builds_by_id(generations.parent()?) {
         return None;
     }
     let id = BuildId::parse(generation.file_name()?.to_str()?).ok()?;

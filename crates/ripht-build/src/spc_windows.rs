@@ -16,7 +16,6 @@ use ripht_runtime_manifest::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use crate::provider_output::{ProviderOutputError, patched_files_sha256, source_build_lock};
 use crate::runtime_build::{RECIPE_FILE, WINDOWS_BUILD_LOCK_FILE, WINDOWS_PROVENANCE_DIRECTORY};
@@ -114,56 +113,81 @@ pub fn record_static_php_cli_windows_provenance(
 /// Errors returned when recording Windows prefix provenance and link-plan files.
 ///
 /// A failed call removes the files it wrote, so it can be repeated.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum StaticPhpCliWindowsProvenanceError {
     /// The recipe targets something other than 64-bit Windows MSVC.
-    #[error("a Windows PHP prefix targets {WINDOWS_TARGET}, not {triple}")]
+    #[displaydoc("a Windows PHP prefix targets {WINDOWS_TARGET}, not {triple}")]
     UnsupportedTarget {
         /// The recipe's target.
         triple: String,
     },
     /// A provenance file already exists in the prefix.
-    #[error("{} already exists", path.display())]
+    #[displaydoc("{path} already exists")]
     Exists {
         /// The existing file.
         path: PathBuf,
     },
     /// static-php-cli did not produce the expected files and build metadata.
-    #[error(transparent)]
-    Output(#[from] StaticPhpCliOutputReadError),
+    #[displaydoc("{0}")]
+    Output(StaticPhpCliOutputReadError),
     /// The run's output disagrees with its recipe or provider.
-    #[error(transparent)]
-    Lock(#[from] ProviderOutputError),
+    #[displaydoc("{0}")]
+    Lock(ProviderOutputError),
     /// A patched php-src file is a link or not a regular file.
-    #[error("unsafe patched PHP source {}", path.display())]
+    #[displaydoc("unsafe patched PHP source {path}")]
     UnsafeSource {
         /// The refused file.
         path: PathBuf,
     },
     /// The link plan could not be generated from the prefix and `spc_libs`.
-    #[error("cannot generate the Windows link plan: {0}")]
+    #[displaydoc("cannot generate the Windows link plan: {0}")]
     Generate(LinkPlanGenerateError),
     /// The generated link plan fails the static-prefix contract.
-    #[error("generated Windows link plan is invalid: {0}")]
+    #[displaydoc("generated Windows link plan is invalid: {0}")]
     LinkPlan(String),
     /// The build lock could not be serialized.
-    #[error(transparent)]
-    BuildLockJson(#[from] RuntimeBuildLockJsonError),
+    #[displaydoc("{0}")]
+    BuildLockJson(RuntimeBuildLockJsonError),
     /// The recipe could not be serialized.
-    #[error(transparent)]
-    RecipeJson(#[from] RuntimeRecipeJsonError),
+    #[displaydoc("{0}")]
+    RecipeJson(RuntimeRecipeJsonError),
     /// A filesystem operation failed.
-    #[error("failed to {operation} {}: {source}", path.display())]
+    #[displaydoc("failed to {operation} {path}: {source}")]
     Io {
         /// The operation that failed.
         operation: &'static str,
         /// The path involved.
         path: PathBuf,
         /// The operating-system failure.
-        #[source]
         source: io::Error,
     },
+}
+
+impl std::error::Error for StaticPhpCliWindowsProvenanceError {}
+
+impl From<StaticPhpCliOutputReadError> for StaticPhpCliWindowsProvenanceError {
+    fn from(error: StaticPhpCliOutputReadError) -> Self {
+        Self::Output(error)
+    }
+}
+
+impl From<ProviderOutputError> for StaticPhpCliWindowsProvenanceError {
+    fn from(error: ProviderOutputError) -> Self {
+        Self::Lock(error)
+    }
+}
+
+impl From<RuntimeBuildLockJsonError> for StaticPhpCliWindowsProvenanceError {
+    fn from(error: RuntimeBuildLockJsonError) -> Self {
+        Self::BuildLockJson(error)
+    }
+}
+
+impl From<RuntimeRecipeJsonError> for StaticPhpCliWindowsProvenanceError {
+    fn from(error: RuntimeRecipeJsonError) -> Self {
+        Self::RecipeJson(error)
+    }
 }
 
 /// The digest of one patched php-src file, read through the handle whose

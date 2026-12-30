@@ -193,3 +193,15 @@ pub mod static_php_cli {
         record_static_php_cli_windows_provenance as record_windows_provenance,
     };
 }
+
+/// Formats a build failure and its causes as one line for a command or build log.
+pub fn build_diagnostic(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(reason) = cause {
+        message.push_str(": ");
+        message.push_str(&reason.to_string());
+        cause = reason.source();
+    }
+    message.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+}

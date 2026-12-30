@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Typed PHP source intelligence for Ripht"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords = ["php", "ast", "parser", "source", "ripht"]
 categories = ["parser-implementations"]
 documentation = "https://docs.rs/ripht-php-ast"

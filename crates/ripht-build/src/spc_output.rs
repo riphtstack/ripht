@@ -28,7 +28,6 @@ use ripht_runtime_manifest::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use crate::file_snapshot::FileSnapshot;
 #[cfg(unix)]
@@ -104,6 +103,7 @@ pub fn read_static_php_cli_output(
     let mut package_names = BTreeSet::new();
     let mut package_extensions = BTreeMap::<String, Option<String>>::new();
     let mut artifact_names = BTreeSet::new();
+    let mut tools = BTreeSet::new();
     for package in packages {
         let name = package
             .get("name")
@@ -118,11 +118,6 @@ pub fn read_static_php_cli_output(
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| missing(&manifest_path, "packages[].type"))?;
-        // A build tool isn't part of the prefix, so it carries no license notice and stays
-        // out of the build lock.
-        if package_type == "tool" {
-            continue;
-        }
         let extension = if package_type == "php-extension" {
             let extension = name.strip_prefix("ext-").ok_or_else(|| {
                 invalid(
@@ -157,6 +152,9 @@ pub fn read_static_php_cli_output(
         })?;
         if let Some(extension) = extension {
             package_extensions.insert(extension.to_string(), Some(artifact.to_string()));
+        }
+        if package_type == "tool" {
+            tools.insert(artifact.to_owned());
         }
         if !artifact_names.insert(artifact.to_string()) {
             return Err(StaticPhpCliOutputReadError::DuplicateArtifact {
@@ -200,8 +198,13 @@ pub fn read_static_php_cli_output(
                 artifact: name.clone(),
             }
         })?;
-        let selected = select_record(record, recipe.package_source_policy(), platform, &name)?;
-        let (entry, kind) = selected;
+        let (entry, kind) = if tools.contains(&name) {
+            let (entry, _) =
+                select_record(record, PackageSourcePolicy::PreferBinary, platform, &name)?;
+            (entry, ResolvedArtifactKind::Tool)
+        } else {
+            select_record(record, recipe.package_source_policy(), platform, &name)?
+        };
         let cache_type = entry
             .get("cache_type")
             .and_then(Value::as_str)
@@ -210,7 +213,7 @@ pub fn read_static_php_cli_output(
             artifact_versions.insert(name.clone(), version.to_string());
         }
         let (relative, digest, replay_digest) = match cache_type {
-            "archive" => {
+            "archive" | "file" if cache_type == "archive" || kind == ResolvedArtifactKind::Tool => {
                 let filename = entry
                     .get("filename")
                     .and_then(Value::as_str)
@@ -230,6 +233,7 @@ pub fn read_static_php_cli_output(
                     .ok_or_else(|| missing(&cache_path, "dirname"))?;
                 let relative = safe_child(dirname)?;
                 let identity = hash_directory(
+                    cache_type == "git",
                     &downloads,
                     relative.as_os_str(),
                     &downloads_path.join(&relative),
@@ -272,6 +276,17 @@ pub fn read_static_php_cli_output(
             None => ResolvedArtifact::new(name, kind, location, digest),
         }
         .map_err(StaticPhpCliOutputReadError::Artifact)?;
+        let artifact = if cache_type == "git" {
+            let commit = entry
+                .get("hash")
+                .and_then(Value::as_str)
+                .ok_or_else(|| missing(&cache_path, "hash"))?;
+            artifact
+                .with_source_commit(commit)
+                .map_err(StaticPhpCliOutputReadError::Artifact)?
+        } else {
+            artifact
+        };
         artifacts.push(artifact);
     }
 
@@ -293,7 +308,7 @@ pub fn read_static_php_cli_output(
     )?;
     verify_ambient_directory(workspace, &workspace_directory, &workspace_snapshot)?;
 
-    let resolved_extensions = build_extension_closure(
+    let built_extensions = build_extension_closure(
         selected_extensions,
         &package_extensions,
         &artifacts,
@@ -309,7 +324,7 @@ pub fn read_static_php_cli_output(
         provider_version,
         php_version,
         recipe.target().clone(),
-        resolved_extensions,
+        built_extensions,
         artifacts,
     ))
 }
@@ -644,12 +659,13 @@ fn verify_unchanged(
 }
 
 fn hash_directory(
+    git_checkout: bool,
     parent: &Dir,
     name: &OsStr,
     path: &Path,
 ) -> Result<DirectoryArtifactIdentity, StaticPhpCliOutputReadError> {
     let (directory, snapshot) = open_verified_directory(parent, name, path, cap_snapshot)?;
-    let identity = archive_directory(&directory, path)?;
+    let identity = archive_directory(&directory, path, git_checkout)?;
     verify_opened_directory(parent, name, path, &directory, &snapshot, cap_snapshot)?;
     Ok(identity)
 }
@@ -657,11 +673,13 @@ fn hash_directory(
 fn archive_directory(
     directory: &Dir,
     path: &Path,
+    git_checkout: bool,
 ) -> Result<DirectoryArtifactIdentity, StaticPhpCliOutputReadError> {
     let mut digest = Sha256::new();
     let mut archive = tar::Builder::new(Sha256::new());
     archive.mode(tar::HeaderMode::Deterministic);
     let files = hash_directory_files(
+        git_checkout,
         directory,
         directory,
         path,
@@ -684,6 +702,7 @@ fn archive_directory(
 }
 
 fn hash_directory_files(
+    git_checkout: bool,
     root_directory: &Dir,
     directory: &Dir,
     root: &Path,
@@ -703,6 +722,9 @@ fn hash_directory_files(
     names.sort();
     let mut files = 0_u64;
     for name in names {
+        if git_checkout && name == ".git" {
+            continue;
+        }
         let child_relative = relative.join(&name);
         let child = root.join(&child_relative);
         let metadata = directory
@@ -731,6 +753,7 @@ fn hash_directory_files(
                 open_verified_directory(directory, &name, &child, cap_snapshot)?;
             files = files
                 .checked_add(hash_directory_files(
+                    git_checkout,
                     root_directory,
                     &child_directory,
                     root,
@@ -1150,34 +1173,32 @@ fn io_error(
 }
 
 /// Errors returned when reading or hashing a finished `static-php-cli` workspace.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum StaticPhpCliOutputReadError {
     /// The canonical recipe identity could not be computed.
-    #[error("could not compute runtime recipe identity: {0}")]
-    Recipe(#[source] crate::RuntimeRecipeJsonError),
+    #[displaydoc("could not compute runtime recipe identity: {0}")]
+    Recipe(crate::RuntimeRecipeJsonError),
     /// A filesystem operation failed.
-    #[error("failed to {operation} static-php-cli output {path}: {source}")]
+    #[displaydoc("failed to {operation} static-php-cli output {path}: {source}")]
     Io {
         /// Operation that failed.
         operation: &'static str,
         /// Path involved.
         path: PathBuf,
         /// Filesystem error.
-        #[source]
         source: io::Error,
     },
     /// A provider JSON file is malformed.
-    #[error("invalid static-php-cli JSON {path}: {source}")]
+    #[displaydoc("invalid static-php-cli JSON {path}: {source}")]
     Json {
         /// JSON file.
         path: PathBuf,
         /// Parse error.
-        #[source]
         source: serde_json::Error,
     },
     /// A provider JSON file omits or mis-types a required value.
-    #[error("invalid static-php-cli manifest {path}: {reason}")]
+    #[displaydoc("invalid static-php-cli manifest {path}: {reason}")]
     InvalidManifest {
         /// Manifest path.
         path: PathBuf,
@@ -1185,7 +1206,7 @@ pub enum StaticPhpCliOutputReadError {
         reason: String,
     },
     /// The build manifest uses another schema.
-    #[error("unsupported static-php-cli build-manifest schema {found}; expected {expected}")]
+    #[displaydoc("unsupported static-php-cli build-manifest schema {found}; expected {expected}")]
     UnsupportedManifestSchema {
         /// Supported schema.
         expected: u64,
@@ -1193,13 +1214,13 @@ pub enum StaticPhpCliOutputReadError {
         found: u64,
     },
     /// The runtime recipe target has no static-php-cli platform spelling.
-    #[error("unsupported static-php-cli target {triple:?}")]
+    #[displaydoc("unsupported static-php-cli target {triple:?}")]
     UnsupportedTarget {
         /// Rejected target triple.
         triple: String,
     },
     /// The provider output target differs from the recipe.
-    #[error("static-php-cli output target mismatch: expected {expected:?}, found {found:?}")]
+    #[displaydoc("static-php-cli output target mismatch: expected {expected:?}, found {found:?}")]
     TargetMismatch {
         /// Recipe-derived provider platform.
         expected: String,
@@ -1207,7 +1228,7 @@ pub enum StaticPhpCliOutputReadError {
         found: String,
     },
     /// A Linux run linked another C library than the recipe's target names.
-    #[error("static-php-cli output libc mismatch: expected {expected:?}, found {found:?}")]
+    #[displaydoc("static-php-cli output libc mismatch: expected {expected:?}, found {found:?}")]
     LibcMismatch {
         /// The libc the recipe's target requires.
         expected: &'static str,
@@ -1215,19 +1236,19 @@ pub enum StaticPhpCliOutputReadError {
         found: Option<String>,
     },
     /// The build manifest repeats one artifact identity.
-    #[error("static-php-cli build manifest repeats artifact {artifact:?}")]
+    #[displaydoc("static-php-cli build manifest repeats artifact {artifact:?}")]
     DuplicateArtifact {
         /// Repeated artifact.
         artifact: String,
     },
     /// The build manifest repeats one resolved package.
-    #[error("static-php-cli build manifest repeats package {package:?}")]
+    #[displaydoc("static-php-cli build manifest repeats package {package:?}")]
     DuplicatePackage {
         /// Repeated package.
         package: String,
     },
     /// The provider output omitted one selection requested by the recipe.
-    #[error("static-php-cli output omitted recipe {kind} package {package:?}")]
+    #[displaydoc("static-php-cli output omitted recipe {kind} package {package:?}")]
     MissingRecipeSelection {
         /// Selection category.
         kind: &'static str,
@@ -1235,19 +1256,19 @@ pub enum StaticPhpCliOutputReadError {
         package: String,
     },
     /// The resolved static closure omitted one extension requested by the recipe.
-    #[error("static-php-cli output omitted recipe extension {extension:?}")]
+    #[displaydoc("static-php-cli output omitted recipe extension {extension:?}")]
     MissingRecipeExtension {
         /// Missing canonical extension name.
         extension: String,
     },
     /// A built artifact has no download-cache entry.
-    #[error("static-php-cli download cache has no entry for artifact {artifact:?}")]
+    #[displaydoc("static-php-cli download cache has no entry for artifact {artifact:?}")]
     MissingCacheEntry {
         /// Missing artifact.
         artifact: String,
     },
     /// The recipe's resolution policy has no matching cached input.
-    #[error("static-php-cli resolved no usable input for {artifact:?} on {platform:?}")]
+    #[displaydoc("static-php-cli resolved no usable input for {artifact:?} on {platform:?}")]
     MissingResolvedInput {
         /// Unresolved artifact.
         artifact: String,
@@ -1255,7 +1276,7 @@ pub enum StaticPhpCliOutputReadError {
         platform: String,
     },
     /// The cache selected an input representation Ripht cannot identify safely.
-    #[error("unsupported static-php-cli cache type {cache_type:?} for {artifact:?}")]
+    #[displaydoc("unsupported static-php-cli cache type {cache_type:?} for {artifact:?}")]
     UnsupportedCacheType {
         /// Artifact name.
         artifact: String,
@@ -1263,43 +1284,43 @@ pub enum StaticPhpCliOutputReadError {
         cache_type: String,
     },
     /// A provider path escapes its fixed download directory.
-    #[error("unsafe static-php-cli relative path {path}")]
+    #[displaydoc("unsafe static-php-cli relative path {path}")]
     UnsafeRelativePath {
         /// Rejected relative path.
         path: PathBuf,
     },
     /// Provider output contains an unsafe link or unsupported file shape.
-    #[error("unsafe static-php-cli output path {path}")]
+    #[displaydoc("unsafe static-php-cli output path {path}")]
     UnsafePath {
         /// Rejected path.
         path: PathBuf,
     },
     /// A directory-backed source contains no files.
-    #[error("static-php-cli source directory is empty: {path}")]
+    #[displaydoc("static-php-cli source directory is empty: {path}")]
     EmptyDirectory {
         /// Empty source directory.
         path: PathBuf,
     },
     /// A source tree contains a path that cannot enter deterministic JSON identity.
-    #[error("static-php-cli source path is not UTF-8: {path:?}")]
+    #[displaydoc("static-php-cli source path is not UTF-8: {path:?}")]
     NonUtf8Path {
         /// Rejected path.
         path: PathBuf,
     },
     /// A digest-pinned source override resolved as a binary artifact.
-    #[error("static-php-cli resolved source override {artifact:?} as a binary artifact")]
+    #[displaydoc("static-php-cli resolved source override {artifact:?} as a binary artifact")]
     SourceOverrideKind {
         /// Mismatched artifact.
         artifact: String,
     },
     /// A digest-pinned source override resolved as a directory tree.
-    #[error("static-php-cli resolved source override {artifact:?} as a directory")]
+    #[displaydoc("static-php-cli resolved source override {artifact:?} as a directory")]
     SourceOverrideRepresentation {
         /// Mismatched artifact.
         artifact: String,
     },
     /// Provider output differs from the source bytes validated before execution.
-    #[error(
+    #[displaydoc(
         "static-php-cli source override {artifact:?} digest mismatch: expected {expected}, found {found}"
     )]
     SourceOverrideDigestMismatch {
@@ -1311,11 +1332,19 @@ pub enum StaticPhpCliOutputReadError {
         found: String,
     },
     /// One resolved artifact violates the build-lock contract.
-    #[error(transparent)]
-    Artifact(#[from] RuntimeBuildLockError),
+    #[displaydoc("{0}")]
+    Artifact(RuntimeBuildLockError),
     /// One built extension record violates the runtime-profile contract.
-    #[error("invalid built extension record: {0}")]
-    Extension(#[source] RuntimeProfileError),
+    #[displaydoc("invalid built extension record: {0}")]
+    Extension(RuntimeProfileError),
+}
+
+impl std::error::Error for StaticPhpCliOutputReadError {}
+
+impl From<RuntimeBuildLockError> for StaticPhpCliOutputReadError {
+    fn from(error: RuntimeBuildLockError) -> Self {
+        Self::Artifact(error)
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -24,7 +24,7 @@ pub struct StaticPhpCliOutput {
     provider_version: String,
     php_version: String,
     target: RuntimeTargetTriple,
-    resolved_extensions: BuiltExtensions,
+    built_extensions: BuiltExtensions,
     artifacts: Vec<ResolvedArtifact>,
 }
 
@@ -34,7 +34,7 @@ impl StaticPhpCliOutput {
         provider_version: impl Into<String>,
         php_version: impl Into<String>,
         target: RuntimeTargetTriple,
-        resolved_extensions: BuiltExtensions,
+        built_extensions: BuiltExtensions,
         artifacts: Vec<ResolvedArtifact>,
     ) -> Self {
         Self {
@@ -42,7 +42,7 @@ impl StaticPhpCliOutput {
             provider_version: provider_version.into(),
             php_version: php_version.into(),
             target,
-            resolved_extensions,
+            built_extensions,
             artifacts,
         }
     }
@@ -65,7 +65,7 @@ impl StaticPhpCliOutput {
     /// Returns all static PHP extensions compiled into the build along with
     /// each extension's origin, version, and artifact reference.
     pub fn built_extensions(&self) -> &BuiltExtensions {
-        &self.resolved_extensions
+        &self.built_extensions
     }
 
     /// Returns every downloaded source or binary artifact with its SHA-256 digest.
@@ -80,7 +80,7 @@ impl StaticPhpCliOutput {
 pub enum ProviderOutputError {
     /// The supplied recipe identity could not be computed.
     #[error("could not compute runtime recipe identity: {0}")]
-    RecipeIdentity(#[source] crate::RuntimeRecipeJsonError),
+    RecipeIdentity(crate::RuntimeRecipeJsonError),
     /// Provider output was validated against another recipe.
     #[error("provider output belongs to another runtime recipe")]
     RecipeMismatch,
@@ -165,13 +165,8 @@ pub fn source_build_lock(
         return Err(ProviderOutputError::PhpSourceNotSource);
     }
 
-    RuntimeBuildLock::new(
-        recipe,
-        provider,
-        output.resolved_extensions,
-        output.artifacts,
-    )
-    .map_err(ProviderOutputError::BuildLock)
+    RuntimeBuildLock::new(recipe, provider, output.built_extensions, output.artifacts)
+        .map_err(ProviderOutputError::BuildLock)
 }
 
 /// The php-src files the build pipeline patches, relative to the source root.

@@ -32,7 +32,6 @@ use ripht_runtime_manifest::{
 use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use crate::file_snapshot::FileSnapshot;
 #[cfg(unix)]
@@ -141,8 +140,7 @@ fn validate_summary(
     artifacts: SummaryArtifacts,
 ) -> Result<BTreeMap<String, String>, StaticPhpCliLicenseError> {
     let expected = build_lock
-        .artifacts()
-        .iter()
+        .runtime_artifacts()
         .map(|artifact| artifact.name())
         .collect::<BTreeSet<_>>();
     let mut licenses = BTreeMap::new();
@@ -689,20 +687,20 @@ struct SummaryArtifact {
 }
 
 /// Errors returned when validating or importing a `static-php-cli` license export.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum StaticPhpCliLicenseError {
     /// The resolved build lock is invalid.
-    #[error("invalid runtime build lock: {0}")]
-    BuildLock(#[from] RuntimeBuildLockError),
+    #[displaydoc("invalid runtime build lock: {0}")]
+    BuildLock(RuntimeBuildLockError),
     /// The runtime profile is invalid.
-    #[error("invalid runtime profile: {0}")]
-    RuntimeProfile(#[source] RuntimeProfileError),
+    #[displaydoc("invalid runtime profile: {0}")]
+    RuntimeProfile(RuntimeProfileError),
     /// The canonical build-lock identity could not be produced.
-    #[error("could not compute runtime build-lock identity: {0}")]
-    BuildLockIdentity(#[from] RuntimeBuildLockJsonError),
+    #[displaydoc("could not compute runtime build-lock identity: {0}")]
+    BuildLockIdentity(RuntimeBuildLockJsonError),
     /// The runtime profile records another build lock.
-    #[error("runtime profile records build lock {found}; expected {expected}")]
+    #[displaydoc("runtime profile records build lock {found}; expected {expected}")]
     BuildLockMismatch {
         /// Digest of the supplied build lock.
         expected: String,
@@ -710,19 +708,18 @@ pub enum StaticPhpCliLicenseError {
         found: String,
     },
     /// Runtime profile provenance does not name the pinned provider and version.
-    #[error("runtime profile provider does not match the runtime build lock")]
+    #[displaydoc("runtime profile provider does not match the runtime build lock")]
     ProviderMismatch,
     /// The provider summary is malformed or has unsupported fields.
-    #[error("invalid static-php-cli license summary {path}: {source}")]
+    #[displaydoc("invalid static-php-cli license summary {path}: {source}")]
     InvalidSummary {
         /// Rejected summary path.
         path: PathBuf,
         /// JSON decoding failure.
-        #[source]
         source: serde_json::Error,
     },
     /// The provider summary or a notice exceeds the supported input bound.
-    #[error("static-php-cli license file exceeds {limit} bytes: {path}")]
+    #[displaydoc("static-php-cli license file exceeds {limit} bytes: {path}")]
     FileTooLarge {
         /// Oversized file path.
         path: PathBuf,
@@ -730,85 +727,104 @@ pub enum StaticPhpCliLicenseError {
         limit: u64,
     },
     /// An artifact occurs more than once in the provider summary.
-    #[error("duplicate static-php-cli license artifact {artifact:?}")]
+    #[displaydoc("duplicate static-php-cli license artifact {artifact:?}")]
     DuplicateArtifact {
         /// Duplicated artifact name.
         artifact: String,
     },
     /// A resolved artifact is absent from the provider summary.
-    #[error("resolved artifact {artifact:?} has no static-php-cli license entry")]
+    #[displaydoc("resolved artifact {artifact:?} has no static-php-cli license entry")]
     MissingArtifact {
         /// Missing artifact name.
         artifact: String,
     },
     /// The provider summary names an artifact absent from the build lock.
-    #[error("static-php-cli license artifact {artifact:?} is absent from the build lock")]
+    #[displaydoc("static-php-cli license artifact {artifact:?} is absent from the build lock")]
     UnexpectedArtifact {
         /// Unexpected artifact name.
         artifact: String,
     },
     /// An expected provider notice file is absent.
-    #[error("missing static-php-cli notice {path}")]
+    #[displaydoc("missing static-php-cli notice {path}")]
     MissingNotice {
         /// Missing notice path.
         path: PathBuf,
     },
     /// A provider license directory contains a stale or unrecognized file.
-    #[error("unexpected static-php-cli license file {path}")]
+    #[displaydoc("unexpected static-php-cli license file {path}")]
     UnexpectedProviderFile {
         /// Unexpected file path.
         path: PathBuf,
     },
     /// A provider path is a symlink, special file, or changed while opening.
-    #[error("unsafe static-php-cli license path {path}")]
+    #[displaydoc("unsafe static-php-cli license path {path}")]
     UnsafeProviderPath {
         /// Rejected path.
         path: PathBuf,
     },
     /// A provider path is not valid UTF-8.
-    #[error("static-php-cli license path is not UTF-8: {path:?}")]
+    #[displaydoc("static-php-cli license path is not UTF-8: {path:?}")]
     NonUtf8Path {
         /// Rejected path.
         path: PathBuf,
     },
     /// A notice contains no bytes.
-    #[error("static-php-cli notice is empty: {path}")]
+    #[displaydoc("static-php-cli notice is empty: {path}")]
     EmptyNotice {
         /// Empty notice path.
         path: PathBuf,
     },
     /// All notices together exceed the supported input bound.
-    #[error("static-php-cli notices exceed {limit} bytes in total")]
+    #[displaydoc("static-php-cli notices exceed {limit} bytes in total")]
     NoticeSetTooLarge {
         /// Maximum accepted total byte length.
         limit: u64,
     },
     /// The clean destination already exists.
-    #[error("runtime notice destination already exists: {path}")]
+    #[displaydoc("runtime notice destination already exists: {path}")]
     DestinationExists {
         /// Existing destination path.
         path: PathBuf,
     },
     /// Manifest construction rejected imported data.
-    #[error("invalid imported runtime license manifest: {0}")]
-    Manifest(#[source] LicenseManifestCreateError),
+    #[displaydoc("invalid imported runtime license manifest: {0}")]
+    Manifest(LicenseManifestCreateError),
     /// The imported manifest does not match the resolved build lock.
-    #[error("imported runtime licenses do not match the build lock: {0}")]
-    PublicationInputs(#[from] BuildPublicationInputsError),
+    #[displaydoc("imported runtime licenses do not match the build lock: {0}")]
+    PublicationInputs(BuildPublicationInputsError),
     /// The clean notices directory failed final validation.
-    #[error("invalid imported runtime notices: {0}")]
-    Notices(#[source] LicenseNoticesError),
+    #[displaydoc("invalid imported runtime notices: {0}")]
+    Notices(LicenseNoticesError),
     /// A filesystem operation failed.
-    #[error("failed to {operation} {path}: {source}")]
+    #[displaydoc("failed to {operation} {path}: {source}")]
     Io {
         /// Operation attempted.
         operation: &'static str,
         /// Affected filesystem path.
         path: PathBuf,
         /// Operating-system failure.
-        #[source]
         source: io::Error,
     },
+}
+
+impl std::error::Error for StaticPhpCliLicenseError {}
+
+impl From<RuntimeBuildLockError> for StaticPhpCliLicenseError {
+    fn from(error: RuntimeBuildLockError) -> Self {
+        Self::BuildLock(error)
+    }
+}
+
+impl From<RuntimeBuildLockJsonError> for StaticPhpCliLicenseError {
+    fn from(error: RuntimeBuildLockJsonError) -> Self {
+        Self::BuildLockIdentity(error)
+    }
+}
+
+impl From<BuildPublicationInputsError> for StaticPhpCliLicenseError {
+    fn from(error: BuildPublicationInputsError) -> Self {
+        Self::PublicationInputs(error)
+    }
 }
 
 #[cfg(test)]

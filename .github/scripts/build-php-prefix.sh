@@ -115,7 +115,7 @@ if [ "$os" = Linux ]; then
 fi
 php "$overlay/check.php" "$spc"
 # A registry static-php-cli cannot read is only a warning, so each overlaid package is read back.
-for package in ext-iconv libxml2 xz postgresql; do
+for package in libaom ext-iconv libxml2 xz postgresql; do
   (cd "$spc" && php bin/spc dev:info "$package" --json --no-interaction) |
     jq -e '.registry == "ripht-system-iconv" and ([.package | to_entries[] | select(.key | test("^depends(@(unix|linux|macos))?$")) | .value[]] | index("libiconv") == null)' > /dev/null ||
     fail "static-php-cli does not take $package from the overlay"
@@ -156,7 +156,7 @@ staging_deps > "$out/ripht-prefix.deps"
 cat "$out/stage.json"
 jq -e .recipe "$out/stage.json" > "$out/ripht-recipe.json"
 
-artifacts=$(jq -r '[.build_lock.artifacts[].name] | join(",")' "$out/stage.json")
+artifacts=$(jq -r '[.build_lock.artifacts[] | select(.kind != "tool") | .name] | join(",")' "$out/stage.json")
 (cd "$spc" && php bin/spc dump-license "$artifacts" --no-interaction --dump-dir "$out/provider-licenses")
 cp -R "$out/provider-licenses" "$out/licenses"
 # php-src bundles code under its own licenses; each file keeps its path, with + for /.

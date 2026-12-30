@@ -36,7 +36,6 @@ use ripht_runtime_manifest::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use crate::file_snapshot::{FileSnapshot, cap_snapshot, std_snapshot};
 use crate::provider_output::patched_files_sha256;
@@ -2601,110 +2600,110 @@ fn io_error(path: &Path, source: io::Error) -> StaticPhpCliPrefixError {
 }
 
 /// A prefix directory that couldn't be opened, read, or synced as one unchanged tree.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 enum PrefixTreeError {
-    #[error("unsafe static PHP prefix path {}: {reason}", path.display())]
+    #[displaydoc("unsafe static PHP prefix path {path}: {reason}")]
     Unsafe { path: PathBuf, reason: &'static str },
-    #[error("failed to {operation} {}: {source}", path.display())]
+    #[displaydoc("failed to {operation} {path}: {source}")]
     Io {
         operation: &'static str,
         path: PathBuf,
-        #[source]
         source: io::Error,
     },
 }
 
+impl std::error::Error for PrefixTreeError {}
+
 /// Errors returned when materializing or reopening a static PHP prefix from a
 /// `static-php-cli` buildroot.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum StaticPhpCliPrefixError {
     /// The runtime recipe is invalid.
-    #[error(transparent)]
-    Recipe(#[from] crate::RuntimeRecipeError),
+    #[displaydoc("{0}")]
+    Recipe(crate::RuntimeRecipeError),
     /// The build lock does not belong to the recipe.
-    #[error(transparent)]
-    BuildLockRecipe(#[from] RuntimeBuildLockRecipeError),
+    #[displaydoc("{0}")]
+    BuildLockRecipe(RuntimeBuildLockRecipeError),
     /// The build-lock identity cannot be serialized.
-    #[error(transparent)]
-    BuildLockJson(#[from] RuntimeBuildLockJsonError),
+    #[displaydoc("{0}")]
+    BuildLockJson(RuntimeBuildLockJsonError),
     /// The runtime-recipe identity cannot be serialized.
-    #[error(transparent)]
-    RecipeJson(#[from] crate::RuntimeRecipeJsonError),
+    #[displaydoc("{0}")]
+    RecipeJson(crate::RuntimeRecipeJsonError),
     /// JSON serialization failed.
-    #[error("serialize static PHP link plan: {0}")]
-    Json(#[from] serde_json::Error),
+    #[displaydoc("serialize static PHP link plan: {0}")]
+    Json(serde_json::Error),
     /// Filesystem access failed.
-    #[error("access {}: {source}", path.display())]
+    #[displaydoc("access {path}: {source}")]
     Io {
         /// Affected path.
         path: PathBuf,
         /// Operating-system error.
-        #[source]
         source: io::Error,
     },
     /// The destination path already exists.
-    #[error("static PHP prefix destination already exists: {}", path.display())]
+    #[displaydoc("static PHP prefix destination already exists: {path}")]
     DestinationExists {
         /// Existing destination.
         path: PathBuf,
     },
     /// Another process is materializing the same destination.
-    #[error("another static PHP prefix materializer holds {}", destination.display())]
+    #[displaydoc("another static PHP prefix materializer holds {destination}")]
     MaterializationBusy {
         /// Destination protected by the held publication lock.
         destination: PathBuf,
     },
     /// The persistent publication lock has an unsafe file shape or identity.
-    #[error("unsafe static PHP materialization lock: {}", path.display())]
+    #[displaydoc("unsafe static PHP materialization lock: {path}")]
     UnsafeMaterializationLock {
         /// Rejected lock path.
         path: PathBuf,
     },
     /// The destination has no safe parent directory.
-    #[error("invalid static PHP prefix destination: {}", path.display())]
+    #[displaydoc("invalid static PHP prefix destination: {path}")]
     InvalidDestination {
         /// Rejected destination.
         path: PathBuf,
     },
     /// An input is a symlink, special file, hard link, or unsafe archive alias.
-    #[error("unsafe static PHP input: {}", path.display())]
+    #[displaydoc("unsafe static PHP input: {path}")]
     UnsafeInput {
         /// Rejected path.
         path: PathBuf,
     },
     /// No static archives were produced.
-    #[error("static-php-cli buildroot contains no static archives")]
+    #[displaydoc("static-php-cli buildroot contains no static archives")]
     MissingArchives,
     /// Recipe and platform inputs describe different targets.
-    #[error("unsupported or mismatched static PHP target: {target}")]
+    #[displaydoc("unsupported or mismatched static PHP target: {target}")]
     TargetMismatch {
         /// Rejected target triple.
         target: String,
     },
     /// Platform inputs omit a required content identity.
-    #[error("static PHP platform inputs require nonempty content digests")]
+    #[displaydoc("static PHP platform inputs require nonempty content digests")]
     MissingPlatformIdentity,
     /// A platform input no longer matches its captured content identity.
-    #[error("static PHP platform input changed: {}", path.display())]
+    #[displaydoc("static PHP platform input changed: {path}")]
     PlatformInputMismatch {
         /// Rejected input path.
         path: PathBuf,
     },
     /// A toolchain digest is malformed.
-    #[error("{field} must be a lowercase SHA-256 digest")]
+    #[displaydoc("{field} must be a lowercase SHA-256 digest")]
     InvalidDigest {
         /// Invalid field.
         field: &'static str,
     },
     /// `php-config` is not a safe supported script.
-    #[error("invalid php-config: {detail}")]
+    #[displaydoc("invalid php-config: {detail}")]
     InvalidPhpConfig {
         /// Validation detail.
         detail: String,
     },
     /// A static archive cannot be read.
-    #[error("invalid static archive {}: {detail}", path.display())]
+    #[displaydoc("invalid static archive {path}: {detail}")]
     InvalidArchive {
         /// The archive.
         path: PathBuf,
@@ -2712,13 +2711,13 @@ pub enum StaticPhpCliPrefixError {
         detail: String,
     },
     /// `php-config --libs` contains an unsupported token.
-    #[error("php-config emitted unsupported link token {token:?}")]
+    #[displaydoc("php-config emitted unsupported link token {token:?}")]
     UnsupportedPhpConfigToken {
         /// Rejected token.
         token: String,
     },
     /// The installed PHP version header is malformed.
-    #[error("invalid PHP version header {}: {detail}", path.display())]
+    #[displaydoc("invalid PHP version header {path}: {detail}")]
     InvalidPhpVersion {
         /// Header path.
         path: PathBuf,
@@ -2726,7 +2725,7 @@ pub enum StaticPhpCliPrefixError {
         detail: String,
     },
     /// The installed PHP version differs from the recipe.
-    #[error("static PHP version mismatch: expected {expected}, found {found}")]
+    #[displaydoc("static PHP version mismatch: expected {expected}, found {found}")]
     PhpVersionMismatch {
         /// Recipe version.
         expected: String,
@@ -2734,63 +2733,61 @@ pub enum StaticPhpCliPrefixError {
         found: String,
     },
     /// The lock omits the PHP source artifact.
-    #[error("runtime build lock does not contain php-src")]
+    #[displaydoc("runtime build lock does not contain php-src")]
     MissingPhpSource,
     /// Generated plan validation failed.
-    #[error("generated static PHP link plan is invalid: {0}")]
+    #[displaydoc("generated static PHP link plan is invalid: {0}")]
     InvalidLinkPlan(String),
     /// The staged PHP executable could not be invoked for structural proof.
-    #[error("failed to execute staged PHP runtime probe: {source}")]
+    #[displaydoc("failed to execute staged PHP runtime probe: {source}")]
     RuntimeProbeIo {
         /// Process-spawn or output-read failure.
-        #[source]
         source: io::Error,
     },
     /// The bounded process runner could not complete the staged PHP probe.
-    #[error("staged PHP runtime probe failed: {0}")]
-    RuntimeProbeExecution(#[source] processkit::Error),
+    #[displaydoc("staged PHP runtime probe failed: {0}")]
+    RuntimeProbeExecution(processkit::Error),
     /// The runtime-probe worker thread panicked.
-    #[error("staged PHP runtime probe worker panicked")]
+    #[displaydoc("staged PHP runtime probe worker panicked")]
     RuntimeProbeThreadPanicked,
     /// The runtime probe emitted more bytes than the configured bound.
-    #[error("staged PHP runtime probe exceeded the {limit}-byte output limit")]
+    #[displaydoc("staged PHP runtime probe exceeded the {limit}-byte output limit")]
     RuntimeProbeOutputTooLarge {
         /// Maximum retained output bytes.
         limit: usize,
     },
     /// The staged PHP executable reported a mismatched runtime identity.
-    #[error("invalid staged PHP runtime: {detail}")]
+    #[displaydoc("invalid staged PHP runtime: {detail}")]
     InvalidRuntimeProbe {
         /// Rejected runtime detail.
         detail: String,
     },
     /// The staged PHP executable omitted an extension from the build lock's
     /// static closure or from the core extensions PHP itself registers.
-    #[error("staged PHP runtime omitted required extension {extension:?}")]
+    #[displaydoc("staged PHP runtime omitted required extension {extension:?}")]
     MissingRuntimeExtension {
         /// Missing canonical extension name.
         extension: String,
     },
     /// The staged PHP executable reported an extension that is neither in the
     /// build lock's static closure nor a core extension PHP itself registers.
-    #[error("staged PHP runtime reported unexpected extension {extension:?}")]
+    #[displaydoc("staged PHP runtime reported unexpected extension {extension:?}")]
     UnexpectedRuntimeExtension {
         /// Unexpected canonical extension name.
         extension: String,
     },
     /// The prefix tree could not be opened, read, or synced unchanged.
-    #[error("cannot verify static PHP prefix tree: {0}")]
+    #[displaydoc("cannot verify static PHP prefix tree: {0}")]
     UnverifiedTree(String),
     /// An existing prefix does not match its recorded identity.
-    #[error("static PHP prefix identity does not match {}", path.display())]
+    #[displaydoc("static PHP prefix identity does not match {path}")]
     IdentityMismatch {
         /// Rejected prefix path.
         path: PathBuf,
     },
     /// Publication failed and the exact materialized directory could not be restored.
-    #[error(
-        "static PHP prefix publication failed at {} ({cause}); rollback failed: {rollback}",
-        destination.display()
+    #[displaydoc(
+        "static PHP prefix publication failed at {destination} ({cause}); rollback failed: {rollback}"
     )]
     MaterializationRollbackFailed {
         /// Destination that may require operator inspection.
@@ -2800,6 +2797,38 @@ pub enum StaticPhpCliPrefixError {
         /// Exact rollback failure.
         rollback: String,
     },
+}
+
+impl std::error::Error for StaticPhpCliPrefixError {}
+
+impl From<crate::RuntimeRecipeError> for StaticPhpCliPrefixError {
+    fn from(error: crate::RuntimeRecipeError) -> Self {
+        Self::Recipe(error)
+    }
+}
+
+impl From<RuntimeBuildLockRecipeError> for StaticPhpCliPrefixError {
+    fn from(error: RuntimeBuildLockRecipeError) -> Self {
+        Self::BuildLockRecipe(error)
+    }
+}
+
+impl From<RuntimeBuildLockJsonError> for StaticPhpCliPrefixError {
+    fn from(error: RuntimeBuildLockJsonError) -> Self {
+        Self::BuildLockJson(error)
+    }
+}
+
+impl From<crate::RuntimeRecipeJsonError> for StaticPhpCliPrefixError {
+    fn from(error: crate::RuntimeRecipeJsonError) -> Self {
+        Self::RecipeJson(error)
+    }
+}
+
+impl From<serde_json::Error> for StaticPhpCliPrefixError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
 }
 
 impl From<RuntimeProbeError> for StaticPhpCliPrefixError {

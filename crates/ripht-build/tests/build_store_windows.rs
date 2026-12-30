@@ -356,7 +356,7 @@ fn a_generation_whose_name_already_exists_is_never_overwritten() {
     let probe = store(&fixture.path().join("probe"));
     let id: BuildId = probe.install(&source).unwrap().build_id;
     let root = fixture.path().join("builds");
-    let occupied = root.join("generations").join(id.as_str());
+    let occupied = root.join("by-id").join(id.as_str());
     fs::create_dir_all(&occupied).unwrap();
     fs::write(occupied.join("squatter.txt"), "squatter").unwrap();
     let store = store(&root);
@@ -444,7 +444,7 @@ fn process_fixture() {
                     .access_mode(DELETE)
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(root.join("generations").join(id.as_str()));
+                    .open(root.join("by-id").join(id.as_str()));
                 reply(if opened.is_ok() { "opened" } else { "refused" });
             }
             "exit" => {
@@ -612,11 +612,7 @@ fn a_retired_generation_whose_worker_still_runs_is_removed_once_it_exits() {
     assert_eq!(first.removed, std::slice::from_ref(&id));
     assert_eq!(first.leftovers, [leftover(CleanLeftoverOutcome::Leased)]);
     assert!(!store.build_path(&id).exists());
-    assert!(
-        root.join("generations")
-            .join(format!(".retired-{id}-0"))
-            .is_dir()
-    );
+    assert!(root.join("by-id").join(format!(".retired-{id}-0")).is_dir());
 
     assert_eq!(
         gc(&store).leftovers,
@@ -628,5 +624,5 @@ fn a_retired_generation_whose_worker_still_runs_is_removed_once_it_exits() {
         gc(&store).leftovers,
         [leftover(CleanLeftoverOutcome::Removed)]
     );
-    assert_eq!(fs::read_dir(root.join("generations")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(root.join("by-id")).unwrap().count(), 0);
 }

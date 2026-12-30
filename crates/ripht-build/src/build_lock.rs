@@ -22,7 +22,7 @@ use crate::recipe::SchemaJsonObject;
 use crate::{PackageSourcePolicy, RuntimeRecipe, RuntimeRecipeJsonError};
 
 /// Schema version written into serialized [`RuntimeBuildLock`] JSON.
-pub const RUNTIME_BUILD_LOCK_SCHEMA_VERSION: u32 = 4;
+pub const RUNTIME_BUILD_LOCK_SCHEMA_VERSION: u32 = 5;
 
 /// Whether a resolved build artifact came from source code or a prebuilt binary.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -32,6 +32,8 @@ pub enum ResolvedArtifactKind {
     Source,
     /// Reused from a prebuilt binary package.
     Binary,
+    /// Used by static-php-cli while building the runtime.
+    Tool,
 }
 
 /// Whether a resolved artifact on disk is a single file or a directory tree.
@@ -54,6 +56,8 @@ pub struct ResolvedArtifact {
     location: String,
     sha256: String,
     replay_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_commit: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +69,7 @@ struct ResolvedArtifactWire {
     location: String,
     sha256: String,
     replay_sha256: Option<String>,
+    source_commit: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for ResolvedArtifact {
@@ -80,6 +85,7 @@ impl<'de> Deserialize<'de> for ResolvedArtifact {
             wire.location,
             wire.sha256,
             wire.replay_sha256,
+            wire.source_commit,
         )
         .map_err(de::Error::custom)
     }
@@ -100,6 +106,7 @@ impl ResolvedArtifact {
             location,
             sha256,
             None,
+            None,
         )
     }
 
@@ -119,6 +126,7 @@ impl ResolvedArtifact {
             location,
             sha256,
             Some(replay_sha256.into()),
+            None,
         )
     }
 
@@ -129,6 +137,7 @@ impl ResolvedArtifact {
         location: impl Into<String>,
         sha256: impl Into<String>,
         replay_sha256: Option<String>,
+        source_commit: Option<String>,
     ) -> Result<Self, RuntimeBuildLockError> {
         let artifact = Self {
             name: name.into(),
@@ -137,6 +146,7 @@ impl ResolvedArtifact {
             location: location.into(),
             sha256: sha256.into(),
             replay_sha256,
+            source_commit,
         };
         artifact.validate()?;
         Ok(artifact)
@@ -162,7 +172,32 @@ impl ResolvedArtifact {
         &self.sha256
     }
 
+    /// The Git commit static-php-cli recorded for a cloned source.
+    pub fn source_commit(&self) -> Option<&str> {
+        self.source_commit.as_deref()
+    }
+
+    pub(crate) fn with_source_commit(
+        mut self,
+        commit: &str,
+    ) -> Result<Self, RuntimeBuildLockError> {
+        self.source_commit = Some(commit.to_owned());
+        self.validate()?;
+        Ok(self)
+    }
+
     fn validate(&self) -> Result<(), RuntimeBuildLockError> {
+        if let Some(commit) = &self.source_commit
+            && (self.representation != ResolvedArtifactRepresentation::Directory
+                || commit.len() != 40
+                || !commit
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        {
+            return Err(RuntimeBuildLockError::InvalidSourceCommit {
+                name: self.name.clone(),
+            });
+        }
         validate_name(&self.name)?;
         validate_location(&self.location)?;
         validate_sha256("artifacts[].sha256", &self.sha256)?;
@@ -190,13 +225,38 @@ impl ResolvedArtifact {
 /// Records the SHA-256 of the recipe, the exact build tool (`ProviderPin`), the
 /// full set of compiled static PHP extensions (`BuiltExtensions`), and every
 /// downloaded source or binary [`ResolvedArtifact`] sorted by name.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeBuildLock {
     schema_version: u32,
     recipe_sha256: String,
     provider: ProviderPin,
-    resolved_extensions: BuiltExtensions,
+    built_extensions: BuiltExtensions,
     artifacts: Vec<ResolvedArtifact>,
+}
+
+// The field name is part of the digest stored in the runtime profile and link plan.
+fn extensions_field(schema: u32) -> &'static str {
+    if schema == 4 {
+        "resolved_extensions"
+    } else {
+        "built_extensions"
+    }
+}
+
+impl Serialize for RuntimeBuildLock {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("RuntimeBuildLock", 5)?;
+        state.serialize_field("schema_version", &self.schema_version)?;
+        state.serialize_field("recipe_sha256", &self.recipe_sha256)?;
+        state.serialize_field("provider", &self.provider)?;
+        state.serialize_field(
+            extensions_field(self.schema_version),
+            &self.built_extensions,
+        )?;
+        state.serialize_field("artifacts", &self.artifacts)?;
+        state.end()
+    }
 }
 
 #[derive(Deserialize)]
@@ -205,7 +265,7 @@ struct RuntimeBuildLockWire {
     schema_version: u32,
     recipe_sha256: String,
     provider: ProviderPin,
-    resolved_extensions: BuiltExtensions,
+    built_extensions: BuiltExtensions,
     artifacts: Vec<ResolvedArtifact>,
 }
 
@@ -233,6 +293,7 @@ struct ResolvedArtifactJsonWire {
     location: String,
     sha256: String,
     replay_sha256: Option<String>,
+    source_commit: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for RuntimeBuildLock {
@@ -241,6 +302,14 @@ impl<'de> Deserialize<'de> for RuntimeBuildLock {
         D: Deserializer<'de>,
     {
         let wire = RuntimeBuildLockWire::deserialize(deserializer)?;
+        if wire.schema_version != RUNTIME_BUILD_LOCK_SCHEMA_VERSION {
+            return Err(de::Error::custom(
+                RuntimeBuildLockError::UnsupportedSchemaVersion {
+                    expected: RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
+                    found: wire.schema_version,
+                },
+            ));
+        }
         Self::from_wire(wire).map_err(de::Error::custom)
     }
 }
@@ -251,7 +320,7 @@ impl RuntimeBuildLock {
     pub fn new(
         recipe: &RuntimeRecipe,
         provider: ProviderPin,
-        resolved_extensions: BuiltExtensions,
+        built_extensions: BuiltExtensions,
         mut artifacts: Vec<ResolvedArtifact>,
     ) -> Result<Self, RuntimeBuildLockCreateError> {
         let recipe_sha256 = recipe
@@ -262,7 +331,7 @@ impl RuntimeBuildLock {
             schema_version: RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
             recipe_sha256,
             provider,
-            resolved_extensions,
+            built_extensions,
             artifacts,
         };
         build_lock
@@ -277,7 +346,12 @@ impl RuntimeBuildLock {
     /// Checks schema version, SHA-256 digests, sorted unique artifacts, and
     /// that every third-party extension's artifact appears in this lock.
     pub fn ensure_valid(&self) -> Result<(), RuntimeBuildLockError> {
-        if self.schema_version != RUNTIME_BUILD_LOCK_SCHEMA_VERSION {
+        if self.schema_version != RUNTIME_BUILD_LOCK_SCHEMA_VERSION
+            && (self.schema_version != 4
+                || self.artifacts.iter().any(|artifact| {
+                    artifact.kind == ResolvedArtifactKind::Tool || artifact.source_commit.is_some()
+                }))
+        {
             return Err(RuntimeBuildLockError::UnsupportedSchemaVersion {
                 expected: RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
                 found: self.schema_version,
@@ -300,9 +374,9 @@ impl RuntimeBuildLock {
                 return Err(RuntimeBuildLockError::ArtifactsNotSorted);
             }
         }
-        for extension in &self.resolved_extensions {
+        for extension in &self.built_extensions {
             if let Some(reference) = extension.artifact()
-                && !self.artifacts.iter().any(|artifact| {
+                && !self.runtime_artifacts().any(|artifact| {
                     artifact.sha256 == reference.sha256()
                         && artifact.location == reference.location()
                 })
@@ -363,7 +437,7 @@ impl RuntimeBuildLock {
         if profile.thread_model() != recipe.thread_model() {
             return Err(RuntimeBuildLockProfileError::ThreadModelMismatch);
         }
-        if profile.extensions() != &self.resolved_extensions {
+        if profile.extensions() != &self.built_extensions {
             return Err(RuntimeBuildLockProfileError::ExtensionsMismatch);
         }
         if profile.sapi() == RuntimeSapi::Embed
@@ -388,9 +462,21 @@ impl RuntimeBuildLock {
     /// Parses build-lock JSON and rejects unknown fields, wrong schema versions,
     /// or unsorted artifacts.
     pub fn from_json(input: &str) -> Result<Self, RuntimeBuildLockJsonError> {
+        Self::parse_json(input, false)
+    }
+
+    /// Reads a lock from an installed build, including schema 4 stores awaiting
+    /// verification, transaction recovery or cleanup.
+    pub fn from_installed_json(input: &str) -> Result<Self, RuntimeBuildLockJsonError> {
+        Self::parse_json(input, true)
+    }
+
+    fn parse_json(input: &str, installed: bool) -> Result<Self, RuntimeBuildLockJsonError> {
         let mut envelope =
             SchemaJsonObject::from_json(input).map_err(RuntimeBuildLockJsonError::Json)?;
-        if envelope.schema_version != RUNTIME_BUILD_LOCK_SCHEMA_VERSION {
+        if envelope.schema_version != RUNTIME_BUILD_LOCK_SCHEMA_VERSION
+            && !(installed && envelope.schema_version == 4)
+        {
             return Err(RuntimeBuildLockJsonError::Invalid(
                 RuntimeBuildLockError::UnsupportedSchemaVersion {
                     expected: RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
@@ -398,25 +484,20 @@ impl RuntimeBuildLock {
                 },
             ));
         }
+        let field = extensions_field(envelope.schema_version);
         envelope
-            .reject_unknown(&[
-                "recipe_sha256",
-                "provider",
-                "resolved_extensions",
-                "artifacts",
-            ])
+            .reject_unknown(&["recipe_sha256", "provider", field, "artifacts"])
             .map_err(RuntimeBuildLockJsonError::Json)?;
         let recipe_sha256: String =
             parse_required_lock_json(envelope.take("recipe_sha256"), "recipe_sha256")?;
         let provider = required_lock_field(envelope.take("provider"), "provider")?;
-        let resolved_extensions =
-            required_lock_field(envelope.take("resolved_extensions"), "resolved_extensions")?;
+        let built_extensions = required_lock_field(envelope.take(field), field)?;
         let artifacts = required_lock_field(envelope.take("artifacts"), "artifacts")?;
         let provider: ProviderPinJsonWire =
             serde_json::from_str(provider.get()).map_err(RuntimeBuildLockJsonError::Json)?;
         let artifacts: Vec<ResolvedArtifactJsonWire> =
             serde_json::from_str(artifacts.get()).map_err(RuntimeBuildLockJsonError::Json)?;
-        let resolved_extensions: BuiltExtensions = serde_json::from_str(resolved_extensions.get())
+        let built_extensions: BuiltExtensions = serde_json::from_str(built_extensions.get())
             .map_err(RuntimeBuildLockJsonError::Json)?;
         let wire = RuntimeBuildLockWire {
             schema_version: envelope.schema_version,
@@ -432,7 +513,7 @@ impl RuntimeBuildLock {
                 provider.executable_sha256,
             )
             .map_err(RuntimeBuildLockError::Provider)?,
-            resolved_extensions,
+            built_extensions,
             artifacts: artifacts
                 .into_iter()
                 .map(|artifact| {
@@ -443,6 +524,7 @@ impl RuntimeBuildLock {
                         artifact.location,
                         artifact.sha256,
                         artifact.replay_sha256,
+                        artifact.source_commit,
                     )
                 })
                 .collect::<Result<_, _>>()?,
@@ -463,10 +545,16 @@ impl RuntimeBuildLock {
     /// Returns all static PHP extensions compiled into the build, including
     /// transitive extension dependencies.
     pub fn built_extensions(&self) -> &BuiltExtensions {
-        &self.resolved_extensions
+        &self.built_extensions
     }
 
-    /// Returns the resolved source and binary artifacts in sorted name order.
+    pub(crate) fn runtime_artifacts(&self) -> impl Iterator<Item = &ResolvedArtifact> {
+        self.artifacts
+            .iter()
+            .filter(|artifact| artifact.kind != ResolvedArtifactKind::Tool)
+    }
+
+    /// Returns the resolved sources, binaries and tools in sorted name order.
     pub fn artifacts(&self) -> &[ResolvedArtifact] {
         &self.artifacts
     }
@@ -476,7 +564,7 @@ impl RuntimeBuildLock {
             schema_version: wire.schema_version,
             recipe_sha256: wire.recipe_sha256,
             provider: wire.provider,
-            resolved_extensions: wire.resolved_extensions,
+            built_extensions: wire.built_extensions,
             artifacts: wire.artifacts,
         };
         build_lock.ensure_valid()?;
@@ -486,7 +574,7 @@ impl RuntimeBuildLock {
     fn validate_resolution(&self, recipe: &RuntimeRecipe) -> Result<(), RuntimeBuildLockError> {
         for extension in recipe.extensions().iter() {
             if !self
-                .resolved_extensions
+                .built_extensions
                 .iter()
                 .any(|resolved| resolved.name() == extension.name())
             {
@@ -495,7 +583,7 @@ impl RuntimeBuildLock {
                 });
             }
         }
-        for resolved in &self.resolved_extensions {
+        for resolved in &self.built_extensions {
             let requested = recipe
                 .extensions()
                 .iter()
@@ -604,7 +692,7 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), RuntimeBuildL
 pub enum RuntimeBuildLockCreateError {
     /// The recipe could not be hashed.
     #[error("could not compute runtime recipe identity: {0}")]
-    Recipe(#[source] RuntimeRecipeJsonError),
+    Recipe(RuntimeRecipeJsonError),
     /// The lock data or artifacts failed validation.
     #[error(transparent)]
     Lock(RuntimeBuildLockError),
@@ -658,6 +746,12 @@ pub enum RuntimeBuildLockError {
     ExtensionArtifactNotLocked {
         /// Extension whose artifact is missing from the lock.
         extension: String,
+    },
+    /// A Git source needs a directory and a full lowercase commit ID.
+    #[error("invalid source commit for {name:?}")]
+    InvalidSourceCommit {
+        /// The artifact carrying the commit.
+        name: String,
     },
     /// An artifact name contains invalid characters.
     #[error("invalid resolved artifact name {name:?}")]
@@ -736,7 +830,7 @@ pub enum RuntimeBuildLockError {
 pub enum RuntimeBuildLockJsonError {
     /// The input could not be parsed or serialized as JSON.
     #[error("invalid runtime-build-lock JSON: {0}")]
-    Json(#[source] serde_json::Error),
+    Json(serde_json::Error),
     /// The JSON decoded, but its values failed build-lock validation.
     #[error(transparent)]
     Invalid(#[from] RuntimeBuildLockError),
@@ -778,8 +872,8 @@ impl std::fmt::Display for RuntimeBuildLockRecipeError {
 impl Error for RuntimeBuildLockRecipeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Recipe(error) => Some(error),
-            Self::Resolution(error) => Some(error),
+            Self::Recipe(error) => error.source(),
+            Self::Resolution(error) => error.source(),
             Self::DigestMismatch { .. } => None,
         }
     }
@@ -792,10 +886,10 @@ impl Error for RuntimeBuildLockRecipeError {
 pub enum RuntimeBuildLockProfileError {
     /// The lock does not match the supplied recipe.
     #[error("runtime build lock does not match its recipe: {0}")]
-    Recipe(#[source] RuntimeBuildLockRecipeError),
+    Recipe(RuntimeBuildLockRecipeError),
     /// The build lock could not be hashed.
     #[error("could not compute runtime build-lock identity: {0}")]
-    Lock(#[source] RuntimeBuildLockJsonError),
+    Lock(RuntimeBuildLockJsonError),
     /// The runtime profile records a different `build_lock_sha256`.
     #[error("runtime profile records build lock {found}; expected {expected}")]
     DigestMismatch {

@@ -844,7 +844,7 @@ pub enum RuntimeRecipeError {
 pub enum RuntimeRecipeJsonError {
     /// The input could not be parsed or serialized as JSON.
     #[error("invalid runtime-recipe JSON: {0}")]
-    Json(#[source] serde_json::Error),
+    Json(serde_json::Error),
     /// The JSON decoded, but its values failed recipe validation.
     #[error(transparent)]
     Invalid(#[from] RuntimeRecipeError),

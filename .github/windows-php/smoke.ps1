@@ -61,6 +61,14 @@ function Assert-That([bool] $Condition, [string] $Message, $Result) {
 $phpVersion = (Select-String -LiteralPath $CraftFile -Pattern '^php-version:\s*"?([^"\s]+)"?').Matches[0].Groups[1].Value
 $build = Get-Content -LiteralPath (Join-Path $Prefix 'ripht\build.json') -Raw | ConvertFrom-Json
 
+$lock = Get-Content -LiteralPath (Join-Path $Prefix 'ripht\build-lock.json') -Raw | ConvertFrom-Json
+$tools = @($lock.artifacts | Where-Object { $_.kind -eq 'tool' -and $_.sha256 -cmatch '^[a-f0-9]{64}$' })
+foreach ($name in 'jom', 'meson', 'nasm', 'ninja', 'python-win', 'strawberry-perl', 'winflexbison') {
+    Assert-That ($tools.name -contains $name) "the build lock records the SHA-256 of $name" $null
+}
+$plan = Get-Content -LiteralPath (Join-Path $Prefix 'lib\ripht-link-plan.json') -Raw | ConvertFrom-Json
+Assert-That ($plan.directives -contains 'rustc-link-lib=dylib=mswsock') 'the PHP link plan includes mswsock' $null
+
 $version = Invoke-Ripht @('run', '-r', 'echo PHP_VERSION, PHP_OS_FAMILY;')
 Assert-That ($version.Code -eq 0 -and $version.Stdout -ceq "$($phpVersion)Windows") "run -r prints exactly $($phpVersion)Windows and exits 0" $version
 

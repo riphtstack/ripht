@@ -147,23 +147,23 @@ pub enum StaticPhpCliPlatformCommandFailure {
 }
 
 /// Errors returned while hashing the host compiler, macOS SDK, or `compiler-rt`.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum StaticPhpCliPlatformError {
     /// The target has no static PHP construction contract.
-    #[error("static PHP platform collection does not support target {target:?}")]
+    #[displaydoc("static PHP platform collection does not support target {target:?}")]
     UnsupportedTarget {
         /// Rejected target triple.
         target: String,
     },
     /// The supplied tool set does not match the target.
-    #[error("platform tools do not match target {target:?}")]
+    #[displaydoc("platform tools do not match target {target:?}")]
     ToolTargetMismatch {
         /// Target triple requested by the caller.
         target: String,
     },
     /// The command policy is unbounded or invalid.
-    #[error(
+    #[displaydoc(
         "invalid platform execution policy: timeout={timeout:?}, shutdown_grace={shutdown_grace:?}, output_limit_bytes={output_limit_bytes}"
     )]
     InvalidExecutionPolicy {
@@ -175,7 +175,7 @@ pub enum StaticPhpCliPlatformError {
         output_limit_bytes: usize,
     },
     /// A caller-supplied tool path was relative.
-    #[error("{tool} path must be absolute: {path}", path = path.display())]
+    #[displaydoc("{tool} path must be absolute: {path}")]
     ToolPathNotAbsolute {
         /// Tool role.
         tool: &'static str,
@@ -183,18 +183,17 @@ pub enum StaticPhpCliPlatformError {
         path: PathBuf,
     },
     /// A tool or content input could not be inspected.
-    #[error("cannot {operation} {path}: {source}", path = path.display())]
+    #[displaydoc("cannot {operation} {path}: {source}")]
     Io {
         /// Failed operation.
         operation: &'static str,
         /// Path involved in the operation.
         path: PathBuf,
         /// Operating-system failure.
-        #[source]
         source: io::Error,
     },
     /// A tool or identity file was not a private regular file.
-    #[error("unsafe {input} input at {path}", path = path.display())]
+    #[displaydoc("unsafe {input} input at {path}")]
     UnsafeInput {
         /// Input role.
         input: &'static str,
@@ -202,7 +201,7 @@ pub enum StaticPhpCliPlatformError {
         path: PathBuf,
     },
     /// A tool did not have an executable mode bit.
-    #[error("{tool} is not executable: {path}", path = path.display())]
+    #[displaydoc("{tool} is not executable: {path}")]
     ToolNotExecutable {
         /// Tool role.
         tool: &'static str,
@@ -210,7 +209,7 @@ pub enum StaticPhpCliPlatformError {
         path: PathBuf,
     },
     /// A validated file or path changed during collection.
-    #[error("{input} changed during platform collection: {path}", path = path.display())]
+    #[displaydoc("{input} changed during platform collection: {path}")]
     InputChanged {
         /// Input role.
         input: &'static str,
@@ -218,7 +217,7 @@ pub enum StaticPhpCliPlatformError {
         path: PathBuf,
     },
     /// A bounded platform command failed.
-    #[error("{tool} command failed ({failure:?}): {diagnostic}")]
+    #[displaydoc("{tool} command failed ({failure:?}): {diagnostic}")]
     Command {
         /// Tool role.
         tool: &'static str,
@@ -228,7 +227,7 @@ pub enum StaticPhpCliPlatformError {
         diagnostic: String,
     },
     /// Platform-tool output exceeded the configured capture limit.
-    #[error("{tool} output exceeded {limit} bytes")]
+    #[displaydoc("{tool} output exceeded {limit} bytes")]
     OutputTooLarge {
         /// Tool role.
         tool: &'static str,
@@ -236,19 +235,19 @@ pub enum StaticPhpCliPlatformError {
         limit: usize,
     },
     /// Platform-tool output was not one absolute path.
-    #[error("{tool} returned an invalid absolute path")]
+    #[displaydoc("{tool} returned an invalid absolute path")]
     InvalidPathOutput {
         /// Tool role.
         tool: &'static str,
     },
     /// The resolved SDK path was not a directory.
-    #[error("resolved macOS SDK is not a directory: {path}", path = path.display())]
+    #[displaydoc("resolved macOS SDK is not a directory: {path}")]
     InvalidSdkDirectory {
         /// Rejected SDK path.
         path: PathBuf,
     },
     /// The SDK tree exceeded the deterministic identity traversal budget.
-    #[error("macOS SDK identity exceeds its {entries}-entry or {bytes}-byte limit")]
+    #[displaydoc("macOS SDK identity exceeds its {entries}-entry or {bytes}-byte limit")]
     SdkIdentityLimit {
         /// Maximum number of entries.
         entries: usize,
@@ -256,6 +255,8 @@ pub enum StaticPhpCliPlatformError {
         bytes: u64,
     },
 }
+
+impl std::error::Error for StaticPhpCliPlatformError {}
 
 /// Collects the SHA-256 digests of the host C compiler (and, on macOS, the
 /// SDK directory and `libclang_rt.osx.a`) for `target`.

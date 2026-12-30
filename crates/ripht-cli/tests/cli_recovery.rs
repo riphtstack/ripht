@@ -348,7 +348,7 @@ fn cargo_doctor_names_the_settings_that_ask_for_different_php_versions() {
     let prefix = support::build_prefix();
     let store = root.path().join("builds");
     let id = "a".repeat(64);
-    let build = store.join("generations").join(&id);
+    let build = store.join("by-id").join(&id);
     fs::create_dir_all(&build).unwrap();
     std::os::unix::fs::symlink(prefix, build.join("prefix")).unwrap();
     let requested = if PHP_VERSION.starts_with("8.4.") {
@@ -404,6 +404,12 @@ fn a_same_schema_release_upgrade_refreshes_the_installed_worker() {
     let name = BuildName::parse(PHP_VERSION).unwrap();
     builds.name_build(&name, &old).unwrap();
     builds.select_named(&name, &old).unwrap();
+    fs::rename(store.join("by-id"), store.join("generations")).unwrap();
+    fs::write(
+        store.join("selection.toml"),
+        format!("name = \"{name}\"\ngeneration = \"{old}\"\n"),
+    )
+    .unwrap();
 
     let release = root.path().join("release");
     fs::create_dir_all(release.join("bin")).unwrap();

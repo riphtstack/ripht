@@ -1,0 +1,14 @@
+libaom:
+  type: library
+  artifact:
+    source:
+      type: git
+      rev: v3.15.3
+      url: 'https://aomedia.googlesource.com/aom'
+    metadata:
+      license-files: [LICENSE]
+  lang: cpp
+  static-libs@unix:
+    - libaom.a
+  static-libs@windows:
+    - aom.lib

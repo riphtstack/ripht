@@ -259,7 +259,7 @@
       "version": "3.0.0-alpha1+source.47643b0d7cb79e875d82b77706671ea1cdfcc3c4"
     },
     "recipe_sha256": "639dea114a51c8503b2e221f9c1bff01624e4cb56dd5a8553f1a11b10096aaeb",
-    "resolved_extensions": [
+    "built_extensions": [
       {
         "artifact": null,
         "name": "bcmath",
@@ -654,9 +654,9 @@
         "version": "0.18.0"
       }
     ],
-    "schema_version": 4
+    "schema_version": 5
   },
   "identity": {
-    "build_lock_sha256": "9ffb8b6bb6352d444c519a2f0834c66b2d755b7cb55cb127c1ffa08c4e2fd7b0"
+    "build_lock_sha256": "7c6cbc6e81d67e5912d63b26cb32870c34ead83b1f7e5831a1c74f85220135f0"
   }
 }

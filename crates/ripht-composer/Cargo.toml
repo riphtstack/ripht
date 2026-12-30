@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "The composer.phar that Ripht carries, checked and written to a directory on demand"
 license = "MIT AND BSD-3-Clause AND MPL-2.0"
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/ripht-composer"
 keywords = ["php", "composer", "phar", "ripht"]
 categories = ["development-tools"]

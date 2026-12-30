@@ -98,7 +98,7 @@ jobs:
             exit 1
           fi
           build_id=$(jq -er '.data.build_id | select(type == "string" and test("^[0-9a-f]{64}$"))' <<< "$result")
-          echo "RIPHT_RELEASE_BUILD=$store/generations/$build_id" >> "$GITHUB_ENV"
+          echo "RIPHT_RELEASE_BUILD=$store/by-id/$build_id" >> "$GITHUB_ENV"
 
       - name: Package
         run: cargo xtask package-release --binary target/release/ripht --artifact "$RUNNER_TEMP/artifact" --runtime-generation "$RIPHT_RELEASE_BUILD" --rust-notices "$RUNNER_TEMP/rust.txt" --output dist

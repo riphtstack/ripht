@@ -17,19 +17,25 @@ set -euo pipefail
 platform=$1
 pin=$2
 run_id=$(cat .github/prefix-run-id)
-run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.head_sha + " " + .path')
+run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.head_sha + " " + .path + " " + (.conclusion // "unfinished")')
 head_sha=${run%% *}
 workflow=${run#* }
+workflow=${workflow% *}
+if [ "${run##* }" != success ]; then
+  echo "PHP prefix run $run_id did not finish successfully. Name a successful run in .github/prefix-run-id."
+  exit 1
+fi
 if [ "$workflow" != .github/workflows/php-prefix.yml ]; then
   echo "run $run_id is a run of $workflow, not of .github/workflows/php-prefix.yml. Name a PHP prefix run in .github/prefix-run-id."
   exit 1
 fi
-if ! git cat-file -e "$head_sha^{commit}" 2> /dev/null; then
-  echo "PHP prefix run $run_id built $head_sha, a commit this checkout does not hold. Name a run of a commit on this branch in .github/prefix-run-id."
+if ! git merge-base --is-ancestor "$head_sha" HEAD 2> /dev/null; then
+  echo "PHP prefix run $run_id built $head_sha, a commit outside this branch. Name a run of a commit on this branch in .github/prefix-run-id."
   exit 1
 fi
 # The paths the PHP prefix workflow rebuilds on (its on.push.paths).
 staging_inputs=(
+  ".cargo/config.toml"
   ".github/php-prefix/**"
   ".github/workflows/php-prefix.yml"
   ".github/scripts/build-php-prefix.sh"

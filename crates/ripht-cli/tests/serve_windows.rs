@@ -290,7 +290,7 @@ impl Release {
     fn write_use_store(&self) -> BuildId {
         let store = self.home().join("builds");
         let id = BuildId::parse("c".repeat(64)).unwrap();
-        fs::create_dir_all(store.join("generations").join(id.as_str()).join("prefix")).unwrap();
+        fs::create_dir_all(store.join("by-id").join(id.as_str()).join("prefix")).unwrap();
         let name = BuildName::parse(PHP_VERSION).unwrap();
         fs::write(
             store.join(NAMES_FILE),
@@ -410,7 +410,7 @@ fn ripht_use_opens_its_store_after_setup() {
     let generation = release.setup()["data"]["build_id"].clone();
 
     assert_eq!(release.use_default(), serde_json::Value::Null);
-    let cargo_builds = release.home().join("builds").join("generations");
+    let cargo_builds = release.home().join("builds").join("by-id");
     assert!(!cargo_builds.join(generation.as_str().unwrap()).exists());
 }
 

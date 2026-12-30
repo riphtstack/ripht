@@ -38,10 +38,13 @@ listed() {
   printf '%s\n' "$paths"
 }
 
-# The dependencies each Unix package's staging tool resolves to in a checkout.
+# The dependencies each package's staging tool resolves to in a checkout.
 staging_deps() {
-  local target
-  for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+  local target targets=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin)
+  if [ "$2" = windows-php-prefix.yml ]; then
+    targets=(x86_64-pc-windows-msvc)
+  fi
+  for target in "${targets[@]}"; do
     echo "$target"
     # shellcheck disable=SC2119 # unversioned reads the pipe
     CARGO_BUILD_TARGET=$target "$1/.github/scripts/build-php-prefix.sh" --staging-deps | unversioned || return 1
@@ -59,15 +62,16 @@ difference() {
     printf '%s\n' "$changed"
     return
   fi
-  # windows-prefix-artifact.ps1 compares no dependencies, so neither does this.
-  [ "$workflow" = php-prefix.yml ] || return 0
-  [ -f "$work/deps" ] || staging_deps . > "$work/deps" || return 1
-  if [ ! -f "$work/$commit.deps" ]; then
-    mkdir "$work/$commit"
-    git archive "$commit" | tar -x -C "$work/$commit" || return 1
-    staging_deps "$work/$commit" > "$work/$commit.deps" || return 1
+  local current="$work/$workflow.deps" recorded="$work/$commit.$workflow.deps"
+  [ -f "$current" ] || staging_deps . "$workflow" > "$current" || return 1
+  if [ ! -f "$recorded" ]; then
+    if [ ! -d "$work/$commit" ]; then
+      mkdir "$work/$commit"
+      git archive "$commit" | tar -x -C "$work/$commit" || return 1
+    fi
+    staging_deps "$work/$commit" "$workflow" > "$recorded" || return 1
   fi
-  diff "$work/$commit.deps" "$work/deps" | grep '^[<>]' | sort -u || true
+  diff "$recorded" "$current" | grep '^[<>]' | sort -u || true
 }
 
 # compare <title> <workflow> <package prefix> <run id file> <reviewed file> <path>...

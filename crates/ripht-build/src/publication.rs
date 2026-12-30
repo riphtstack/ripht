@@ -1,7 +1,7 @@
 //! Storing, naming, selecting, leasing, and garbage-collecting local PHP builds.
 //!
 //! Ripht keeps installed static PHP builds as immutable, read-only directories
-//! under `<store>/generations/<sha256>/`. Most callers work through
+//! under `<store>/by-id/<sha256>/`. Most callers work through
 //! [`BuildStore`], which sits on top of the low-level crash-safe publisher
 //! ([`BuildPublicationStore`] / [`BuildPublisher`]) in this module.
 //!
@@ -81,9 +81,9 @@ pub use store::{
     KeptBuild,
 };
 
-const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 2;
+const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 3;
 const CURRENT_POINTER: &str = "current";
-const GENERATIONS_DIRECTORY: &str = "generations";
+use ripht_runtime_manifest::builds_by_id;
 const INTENT_FILE: &str = "intent.json";
 const LOCK_FILE: &str = ".publication.lock";
 const PUBLICATION_INTENT_BYTE_LIMIT: u64 = 64 * 1024;
@@ -144,7 +144,7 @@ pub struct BuildPublicationOutcome {
 /// one already in the store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuildPublicationDisposition {
-    /// The staged tree was frozen and moved into `generations/<id>`.
+    /// The staged tree was frozen and moved into `by-id/<id>`.
     Published,
 
     /// An already frozen generation with the exact same [`BuildId`] was reused.
@@ -169,11 +169,11 @@ impl BuildPublicationDisposition {
 pub enum BuildPublicationInputsError {
     /// The build lock failed validation.
     #[error("invalid runtime build lock: {0}")]
-    BuildLock(#[from] RuntimeBuildLockError),
+    BuildLock(RuntimeBuildLockError),
 
     /// The license manifest failed validation.
     #[error("invalid runtime license manifest: {0}")]
-    LicenseManifest(#[from] LicenseManifestError),
+    LicenseManifest(LicenseManifestError),
 
     /// The license manifest records a different `static-php-cli` pin than the build lock.
     #[error("runtime license manifest provider does not match the runtime build lock")]
@@ -193,6 +193,17 @@ pub enum BuildPublicationInputsError {
         artifact: String,
     },
 }
+impl From<RuntimeBuildLockError> for BuildPublicationInputsError {
+    fn from(error: RuntimeBuildLockError) -> Self {
+        Self::BuildLock(error)
+    }
+}
+
+impl From<LicenseManifestError> for BuildPublicationInputsError {
+    fn from(error: LicenseManifestError) -> Self {
+        Self::LicenseManifest(error)
+    }
+}
 
 /// Checks that `build_lock` and `license_manifest` record the same build-tool
 /// pin and the exact same sorted set of artifact names.
@@ -210,8 +221,7 @@ pub fn ensure_build_publication_inputs(
     }
 
     let mut resolved = build_lock
-        .artifacts()
-        .iter()
+        .runtime_artifacts()
         .map(|artifact| artifact.name());
     let mut licensed = license_manifest
         .artifacts()
@@ -252,18 +262,18 @@ pub fn ensure_build_publication_inputs(
 }
 
 /// Storage failures that do not originate in generation validation.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum BuildPublicationStoreError {
     /// Another process holds the publication lock for this store.
-    #[error("another runtime publisher holds the lock for {root}")]
+    #[displaydoc("another runtime publisher holds the lock for {root}")]
     PublisherBusy {
         /// The generation store whose publication lock is held.
         root: PathBuf,
     },
 
     /// A different current generation exists and replacement was not authorized.
-    #[error("PHP build {current} is already current in {root}")]
+    #[displaydoc("PHP build {current} is already current in {root}")]
     CurrentBuildExists {
         /// The generation store whose current pointer cannot be replaced.
         root: PathBuf,
@@ -273,7 +283,7 @@ pub enum BuildPublicationStoreError {
     },
 
     /// A managed path has a type or target that publication never creates.
-    #[error("unsafe runtime publication path {path}: {reason}")]
+    #[displaydoc("unsafe runtime publication path {path}: {reason}")]
     UnsafePath {
         /// The path that fails the publication layout contract.
         path: PathBuf,
@@ -283,7 +293,7 @@ pub enum BuildPublicationStoreError {
     },
 
     /// A transaction cannot be resumed without guessing at the intended state.
-    #[error("runtime publication transaction {path} was retained: {reason}")]
+    #[displaydoc("runtime publication transaction {path} was retained: {reason}")]
     TransactionRetained {
         /// The retained transaction directory.
         path: PathBuf,
@@ -293,11 +303,11 @@ pub enum BuildPublicationStoreError {
     },
 
     /// PHP build switching needs relative symbolic links.
-    #[error("PHP build publication requires Unix symbolic-link support")]
+    #[displaydoc("PHP build publication requires Unix symbolic-link support")]
     UnsupportedPlatform,
 
     /// A filesystem operation failed.
-    #[error("failed to {operation} {path}: {source}")]
+    #[displaydoc("failed to {operation} {path}: {source}")]
     Io {
         /// The filesystem operation that failed.
         operation: &'static str,
@@ -306,10 +316,11 @@ pub enum BuildPublicationStoreError {
         path: PathBuf,
 
         /// The operating-system error.
-        #[source]
         source: io::Error,
     },
 }
+
+impl std::error::Error for BuildPublicationStoreError {}
 
 impl BuildPublicationStoreError {
     /// Every stable error code returned by this type.
@@ -329,13 +340,21 @@ impl BuildPublicationStoreError {
 }
 
 /// A publication failure, preserving the caller's validation error type.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 enum BuildPublicationError<E> {
-    #[error(transparent)]
-    Store(#[from] BuildPublicationStoreError),
+    #[displaydoc("{0}")]
+    Store(BuildPublicationStoreError),
 
-    #[error("PHP build validation failed for {path}: {source}")]
+    #[displaydoc("PHP build validation failed for {path}: {source}")]
     Validation { path: PathBuf, source: E },
+}
+
+impl<E: std::error::Error> std::error::Error for BuildPublicationError<E> {}
+
+impl<E> From<BuildPublicationStoreError> for BuildPublicationError<E> {
+    fn from(error: BuildPublicationStoreError) -> Self {
+        Self::Store(error)
+    }
 }
 
 /// A build store opened for transactional publication.
@@ -423,7 +442,7 @@ impl BuildPublicationStore {
         V: FnMut(&Path) -> Result<BuildId, E>,
     {
         let lock = PublicationLock::acquire(&self.root, &self.directory, lock_wait)?;
-        ensure_managed_directory(&self.root, &self.directory, GENERATIONS_DIRECTORY)?;
+        ensure_managed_directory(&self.root, &self.directory, builds_by_id(&self.root))?;
         ensure_managed_directory(&self.root, &self.directory, STAGING_DIRECTORY)?;
         ensure_managed_directory(&self.root, &self.directory, TRANSACTIONS_DIRECTORY)?;
 
@@ -458,7 +477,7 @@ impl BuildPublicationStore {
 /// While this value is alive, no other writer can publish or switch generations
 /// in the same store. Use [`Self::create_stage`] to allocate a staging
 /// directory and [`Self::publish`] or [`Self::publish_without_activation`] to
-/// freeze and move it into `generations/`.
+/// freeze and move it into `by-id/`.
 struct BuildPublisher<V> {
     directory: Dir,
     root: PathBuf,
@@ -631,7 +650,7 @@ where
         stage: BuildStage,
         mode: BuildActivationMode,
     ) -> Result<BuildPublicationOutcome, BuildPublicationError<E>> {
-        self.publish_inner(stage, Some(mode))
+        self.publish_inner(stage, Some(mode), false)
     }
 
     /// Validates and durably publishes a runtime stage without touching `current`.
@@ -643,14 +662,16 @@ where
     fn publish_without_activation(
         &mut self,
         stage: BuildStage,
+        repair: bool,
     ) -> Result<BuildPublicationOutcome, BuildPublicationError<E>> {
-        self.publish_inner(stage, None)
+        self.publish_inner(stage, None, repair)
     }
 
     fn publish_inner(
         &mut self,
         mut stage: BuildStage,
         mode: Option<BuildActivationMode>,
+        repair: bool,
     ) -> Result<BuildPublicationOutcome, BuildPublicationError<E>> {
         self.verify_lock_binding()?;
         self.verify_stage_ownership(&stage)?;
@@ -682,28 +703,38 @@ where
         }
 
         let generation_path = self.build_path(&generation);
-        let generation_exists = path_exists(&generation_path)?;
-        let disposition = if generation_exists {
-            ensure_directory(
-                &generation_path,
-                "generation must be a non-symlink directory",
-            )?;
+        let mut generation_exists = path_exists(&generation_path)?;
+        if generation_exists {
+            ensure_directory(&generation_path, "PHP build must be a directory")?;
             validate_tree_shape(&generation_path)?;
-
-            let mut actual = self.validate(&generation_path)?;
-
-            if actual == generation && validate_tree_frozen(&generation_path).is_err() {
-                actual = self.freeze_generation(&generation)?;
+            match self.validate(&generation_path) {
+                Ok(actual) if actual == generation => {
+                    if validate_tree_frozen(&generation_path).is_err()
+                        && self.freeze_generation(&generation)? != generation
+                    {
+                        return Err(unsafe_path(
+                            &generation_path,
+                            "PHP build changed while making it read-only",
+                        )
+                        .into());
+                    }
+                }
+                Ok(_) | Err(BuildPublicationError::Validation { .. }) if repair => {
+                    self.verify_lock_binding()?;
+                    gc::retire_damaged_build(&self.root, &self.directory, &generation)?;
+                    generation_exists = false;
+                }
+                Ok(_) => {
+                    return Err(unsafe_path(
+                        &generation_path,
+                        "PHP build content does not match its build ID",
+                    )
+                    .into());
+                }
+                Err(error) => return Err(error),
             }
-
-            if actual != generation {
-                return Err(unsafe_path(
-                    &generation_path,
-                    "PHP build content does not match its build ID",
-                )
-                .into());
-            }
-
+        }
+        let disposition = if generation_exists {
             BuildPublicationDisposition::Reused
         } else {
             // A later command may publish this stage after a power loss, so its
@@ -724,7 +755,7 @@ where
         let mut transaction = self.begin_transaction()?;
         let intent = PublicationIntent {
             schema_version: PUBLICATION_INTENT_SCHEMA_VERSION,
-            generation: generation.as_str().to_owned(),
+            build_id: generation.as_str().to_owned(),
             previous: previous.as_ref().map(|value| value.as_str().to_owned()),
             replace_current: mode == Some(BuildActivationMode::ReplaceCurrent),
             activate: mode.is_some(),
@@ -801,7 +832,7 @@ where
         let mut transaction = self.begin_transaction()?;
         let intent = PublicationIntent {
             schema_version: PUBLICATION_INTENT_SCHEMA_VERSION,
-            generation: generation.as_str().to_owned(),
+            build_id: generation.as_str().to_owned(),
             previous: previous.generation().map(|value| value.as_str().to_owned()),
             replace_current: true,
             activate: true,
@@ -858,7 +889,7 @@ where
                     }
                 };
 
-            let generation = BuildId::parse(intent.generation.clone()).map_err(|error| {
+            let generation = BuildId::parse(intent.build_id.clone()).map_err(|error| {
                 BuildPublicationStoreError::TransactionRetained {
                     path: transaction.path.clone(),
                     reason: error.to_string(),
@@ -889,7 +920,7 @@ where
         transaction.verify_binding()?;
         intent_binding.verify(&transaction.directory)?;
 
-        let generation = BuildId::parse(intent.generation.clone()).map_err(|error| {
+        let generation = BuildId::parse(intent.build_id.clone()).map_err(|error| {
             BuildPublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
                 reason: error.to_string(),
@@ -921,10 +952,10 @@ where
             .into());
         }
 
-        let generations = self.root.join(GENERATIONS_DIRECTORY);
+        let generations = self.root.join(builds_by_id(&self.root));
         let generations_directory = open_child_directory(
             &self.directory,
-            GENERATIONS_DIRECTORY.as_ref(),
+            builds_by_id(&self.root).as_ref(),
             &generations,
         )?;
         let generation_path = self.build_path(&generation);
@@ -984,15 +1015,15 @@ where
         Ok(())
     }
 
-    /// Makes `generations/<id>` read-only and returns the identity of its content.
+    /// Makes `by-id/<id>` read-only and returns the identity of its content.
     fn freeze_generation(
         &mut self,
         generation: &BuildId,
     ) -> Result<BuildId, BuildPublicationError<E>> {
         let generations = open_child_directory(
             &self.directory,
-            GENERATIONS_DIRECTORY.as_ref(),
-            &self.root.join(GENERATIONS_DIRECTORY),
+            builds_by_id(&self.root).as_ref(),
+            &self.root.join(builds_by_id(&self.root)),
         )?;
         let path = self.build_path(generation);
 
@@ -1067,10 +1098,10 @@ where
             .read_link(CURRENT_POINTER)
             .map_err(|source| unsafe_path(&current, source.to_string()))?;
         let generation = parse_current_target(&current, &target)?;
-        let generations_path = self.root.join(GENERATIONS_DIRECTORY);
+        let generations_path = self.root.join(builds_by_id(&self.root));
         let generations = open_child_directory(
             &self.directory,
-            GENERATIONS_DIRECTORY.as_ref(),
+            builds_by_id(&self.root).as_ref(),
             &generations_path,
         )?;
         let generation_path = self.build_path(&generation);
@@ -1143,7 +1174,7 @@ where
             &transaction.directory,
             CURRENT_POINTER.as_ref(),
             &pending,
-            &Path::new(GENERATIONS_DIRECTORY).join(generation.as_str()),
+            &Path::new(builds_by_id(&self.root)).join(generation.as_str()),
         )?;
         sync_cap_directory(&transaction.directory, transaction.path())?;
 
@@ -1200,7 +1231,7 @@ where
 
     fn build_path(&self, generation: &BuildId) -> PathBuf {
         self.root
-            .join(GENERATIONS_DIRECTORY)
+            .join(builds_by_id(&self.root))
             .join(generation.as_str())
     }
 
@@ -1335,14 +1366,14 @@ impl Drop for BuildStage {
 
 /// The durable record of one publication or selection.
 ///
-/// `activate` is `false` for a publication that leaves `current` untouched. An
-/// intent of any schema but [`PUBLICATION_INTENT_SCHEMA_VERSION`] is refused as a
-/// retained transaction.
+/// `activate` is `false` for a publication that leaves `current` untouched.
+/// Recovery accepts schema 2 with `generation` and schema 3 with `build_id`.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PublicationIntent {
     schema_version: u32,
-    generation: String,
+    #[serde(alias = "generation")]
+    build_id: String,
     previous: Option<String>,
     replace_current: bool,
     activate: bool,
@@ -1368,7 +1399,7 @@ impl CurrentPointer {
     }
 }
 
-/// Reads `current` as a symbolic link to `generations/<sha256>`.
+/// Reads `current` as a symbolic link to `by-id/<sha256>`.
 ///
 /// A missing pointer is [`CurrentPointer::Absent`]; a pointer that is not such a
 /// link is [`CurrentPointer::Unusable`]. The named generation is not opened.
@@ -1606,7 +1637,7 @@ fn read_intent(
         }
     })?;
 
-    if intent.schema_version != PUBLICATION_INTENT_SCHEMA_VERSION {
+    if !matches!(intent.schema_version, 2 | PUBLICATION_INTENT_SCHEMA_VERSION) {
         return Err(unsafe_path(path, "unsupported publication intent schema"));
     }
 
@@ -1645,10 +1676,13 @@ fn parse_current_target(
 ) -> Result<BuildId, BuildPublicationStoreError> {
     let components = target.components().collect::<Vec<_>>();
 
-    if components.len() != 2 || components[0] != Component::Normal(GENERATIONS_DIRECTORY.as_ref()) {
+    if components.len() != 2
+        || components[0]
+            != Component::Normal(builds_by_id(pointer.parent().expect("store pointer")).as_ref())
+    {
         return Err(unsafe_path(
             pointer,
-            "current pointer must target generations/<sha256>",
+            "current pointer must target by-id/<sha256>",
         ));
     }
 
@@ -1697,14 +1731,14 @@ impl CurrentGenerationBinding {
         )
     }
 
-    /// Another program may add a file to `generations/` at any moment.
+    /// Another program may add a file to `by-id/` at any moment.
     fn verify_generations(&self, root: &Dir) -> Result<(), BuildPublicationStoreError> {
         verify_opened_directory(
             root,
-            GENERATIONS_DIRECTORY.as_ref(),
+            self.generations_path.file_name().expect("store directory"),
             &self.generations_path,
             &self.generations,
-            "generations directory",
+            "by-id directory",
         )
     }
 

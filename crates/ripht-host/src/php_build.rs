@@ -198,7 +198,7 @@ impl PhpBuild {
     ///
     /// The generation is leased before it is validated, so it cannot be retired
     /// between the two. `current` must be a relative link to
-    /// `generations/<64 lowercase hex characters>`, and that directory must be a
+    /// `by-id/<64 lowercase hex characters>`, and that directory must be a
     /// frozen, read-only tree; any other shape is refused. The returned bundle
     /// and its clones keep the lease.
     pub fn current(store: impl AsRef<Path>) -> Result<Self, PhpBuildError> {
@@ -485,9 +485,12 @@ fn validate_generation_manifests(
 ) -> Result<RuntimeBuildLock, PhpBuildError> {
     let recipe = RuntimeRecipe::from_json(&read_manifest(root, directory, RUNTIME_RECIPE_FILE)?)
         .map_err(PhpBuildError::Recipe)?;
-    let build_lock =
-        RuntimeBuildLock::from_json(&read_manifest(root, directory, RUNTIME_BUILD_LOCK_FILE)?)
-            .map_err(PhpBuildError::BuildLock)?;
+    let build_lock = RuntimeBuildLock::from_installed_json(&read_manifest(
+        root,
+        directory,
+        RUNTIME_BUILD_LOCK_FILE,
+    )?)
+    .map_err(PhpBuildError::BuildLock)?;
     let licenses =
         RuntimeLicenseManifest::from_json(&read_manifest(root, directory, RUNTIME_LICENSES_FILE)?)
             .map_err(PhpBuildError::Licenses)?;

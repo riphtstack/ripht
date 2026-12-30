@@ -62,7 +62,10 @@ pub fn import_craft(
 
     // static-php-cli builds names such as `password-argon2` into another
     // extension, so PHP never reports them as loaded.
-    if let Some(name) = names.iter().find(|name| name.contains('-')) {
+    if let Some(name) = names
+        .iter()
+        .find(|name| name.contains('-') && !name.starts_with("ext-"))
+    {
         return Err(CraftImportError::UnsupportedExtension { name: name.clone() });
     }
 
@@ -317,6 +320,15 @@ download-options:
     }
 
     #[test]
+    fn a_composer_extension_gets_the_php_spelling() {
+        let error = import("php-version: 8.5.14\nextensions: [ext-curl]").unwrap_err();
+        assert!(
+            error.to_string().contains("omit the 'ext-' prefix"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn an_extension_ripht_cannot_build_is_named() {
         let error = import("php-version: 8.5.14\nextensions: [curl, password-argon2]").unwrap_err();
 
@@ -326,6 +338,7 @@ download-options:
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn skips_build_options_for_php_defaults() {
         let imported = import("php-version: 8.5.14\nextensions: [iconv]").unwrap();
@@ -618,23 +631,23 @@ mod render {
     }
 
     /// Failure while rendering a `craft.yml` or staging its source overrides.
-    #[derive(Debug, Error)]
+    #[derive(Debug, displaydoc::Display)]
     #[non_exhaustive]
     pub enum CraftRenderError {
         /// A required source archive was not supplied.
-        #[error("source override {name:?} has no staged archive")]
+        #[displaydoc("source override {name:?} has no staged archive")]
         MissingSourceArchive {
             /// Missing artifact name.
             name: String,
         },
         /// An archive was supplied for an artifact the recipe does not override.
-        #[error("source archive {name:?} is not declared by the recipe")]
+        #[displaydoc("source archive {name:?} is not declared by the recipe")]
         UnexpectedSourceArchive {
             /// Unexpected artifact name.
             name: String,
         },
         /// A source URL omits a provider-supported archive suffix.
-        #[error("source override {name:?} has an unsupported archive format: {location}")]
+        #[displaydoc("source override {name:?} has an unsupported archive format: {location}")]
         UnsupportedSourceArchiveFormat {
             /// Artifact name.
             name: String,
@@ -642,7 +655,7 @@ mod render {
             location: String,
         },
         /// A source archive path is a symlink or non-file.
-        #[error("source override {name:?} must be a regular non-symlink file: {path}")]
+        #[displaydoc("source override {name:?} must be a regular non-symlink file: {path}")]
         UnsafeSourceArchive {
             /// Artifact name.
             name: String,
@@ -650,7 +663,7 @@ mod render {
             path: PathBuf,
         },
         /// A source archive changed while it was being copied.
-        #[error("source override {name:?} changed during validation: {path}")]
+        #[displaydoc("source override {name:?} changed during validation: {path}")]
         SourceArchiveChanged {
             /// Artifact name.
             name: String,
@@ -658,7 +671,9 @@ mod render {
             path: PathBuf,
         },
         /// A source archive does not match its recipe digest.
-        #[error("source override {name:?} digest mismatch: expected {expected}, found {found}")]
+        #[displaydoc(
+            "source override {name:?} digest mismatch: expected {expected}, found {found}"
+        )]
         SourceArchiveDigestMismatch {
             /// Artifact name.
             name: String,
@@ -668,23 +683,24 @@ mod render {
             found: String,
         },
         /// A source archive staging operation failed.
-        #[error("failed to {operation} at {path}: {source}")]
+        #[displaydoc("failed to {operation} at {path}: {source}")]
         SourceIo {
             /// Operation that failed.
             operation: &'static str,
             /// Path being accessed.
             path: PathBuf,
             /// Filesystem error.
-            #[source]
             source: io::Error,
         },
         /// A staged source path cannot be represented as a provider URL.
-        #[error("staged source path is not UTF-8: {path}")]
+        #[displaydoc("staged source path is not UTF-8: {path}")]
         NonUtf8SourcePath {
             /// Rejected path.
             path: PathBuf,
         },
     }
+
+    impl std::error::Error for CraftRenderError {}
 }
 #[cfg(unix)]
 pub use render::{CraftRenderError, render_craft};

@@ -5,9 +5,7 @@ declare(strict_types=1);
 /**
  * Refuses an overlay that has drifted from the static-php-cli checkout it overlays.
  *
- * Each overlay entry must equal its core entry with `libiconv` dropped from the Unix
- * dependencies (and `ext-iconv` configured `--with-iconv`), and the core libxml2 build class must
- * be the one `src/libxml2.php` was written against.
+ * The overlay pins libaom, uses system iconv and checks the core build classes.
  *
  * Usage: php check.php <static-php-cli checkout>
  */
@@ -20,7 +18,10 @@ use function array_filter, array_keys, array_values, fwrite, glob, hash_file, im
 
 const OVERLAID = ['ext-iconv', 'libxml2', 'postgresql', 'xz'];
 const UNIX_DEPENDS = ['depends', 'depends@unix', 'depends@linux', 'depends@macos'];
-const CORE_LIBXML2_SHA256 = '2154c5ac54cd061a182146b69273fd956caabb4999a61aca3bbe153bc1c131b7';
+const CORE_BUILD_CLASSES = [
+    'libxml2' => '2154c5ac54cd061a182146b69273fd956caabb4999a61aca3bbe153bc1c131b7',
+    'sqlite' => '67cc595c8ca2b35b56c52c6323f6bf63c9bda2f41287f71d567de5003e43f976',
+];
 
 /** @return array<string, array<string, mixed>> every core package entry, in the order static-php-cli loads them */
 function coreEntries(string $spc): array
@@ -80,9 +81,17 @@ foreach ($overlay as $name => $entry) {
         $problems[] = "pkg/system-iconv.yml {$name} is not the core entry without libiconv; copy it from the checkout again";
     }
 }
-$libxml2 = "{$spc}/src/Package/Library/libxml2.php";
-if (hash_file('sha256', $libxml2) !== CORE_LIBXML2_SHA256) {
-    $problems[] = "{$libxml2} changed; port its Linux build to src/libxml2.php and record its sha256";
+$libaom = Yaml::parseFile(__DIR__ . '/pkg/libaom.yml');
+$expected = $core['libaom'];
+$expected['artifact']['source']['rev'] = 'v3.15.3';
+if ($libaom !== ['libaom' => $expected]) {
+    $problems[] = 'Check the libaom release and package definition in pkg/libaom.yml.';
+}
+foreach (CORE_BUILD_CLASSES as $library => $digest) {
+    $file = "{$spc}/src/Package/Library/{$library}.php";
+    if (hash_file('sha256', $file) !== $digest) {
+        $problems[] = "Review the build in {$file} against src/{$library}.php and record its SHA-256.";
+    }
 }
 
 if ($problems !== []) {

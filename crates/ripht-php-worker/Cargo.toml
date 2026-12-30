@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "PHP request/response projection and worker loop for Ripht. Internal to Ripht, with no stability promise."
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords = ["php", "worker", "sapi", "ripht"]
 categories = ["web-programming"]
 readme = "README.md"

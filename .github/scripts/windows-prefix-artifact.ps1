@@ -35,6 +35,7 @@ if ($LASTEXITCODE -ne 0) { throw "run $run built $($info.headSha), which is not 
 
 # Everything the Windows prefix job reads to build and stage a prefix.
 $inputs = @(
+    '.cargo/config.toml',
     '.github/windows-php',
     '.github/workflows/windows-php-prefix.yml',
     'crates/ripht-build/src',
@@ -62,6 +63,13 @@ if ($LASTEXITCODE -ne 0) {
 $branch = ($Php -split '\.')[0..1] -join '.'
 gh run download $run --repo $env:GITHUB_REPOSITORY --name "windows-php-prefix-$branch" --dir $Destination
 if ($LASTEXITCODE -ne 0) { throw "run $run has no windows-php-prefix-$branch artifact" }
+
+$record = Join-Path $Destination 'ripht-prefix.deps'
+$recorded = Get-Content -LiteralPath $record
+$resolved = .github/windows-php/staging-deps.ps1
+if (Compare-Object -CaseSensitive $recorded $resolved) {
+    throw "the Windows PHP staging dependencies differ from run $run; name a newer run in .github/windows-prefix-run-id"
+}
 
 $header = Join-Path $Destination 'include/php/main/php_version.h'
 $version = (Select-String -LiteralPath $header -Pattern '^#define PHP_VERSION "([^"]+)"').Matches[0].Groups[1].Value

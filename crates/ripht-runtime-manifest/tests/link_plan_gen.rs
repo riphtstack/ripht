@@ -214,7 +214,7 @@ fn windows_generation_maps_spc_config_libs_onto_a_valid_plan() {
     expected.extend(
         [
             "kernel32", "ole32", "user32", "advapi32", "shell32", "ws2_32", "dnsapi", "psapi",
-            "bcrypt", "pathcch", "secur32", "crypt32", "gdi32", "userenv",
+            "bcrypt", "pathcch", "secur32", "crypt32", "gdi32", "userenv", "mswsock",
         ]
         .map(|library| format!("rustc-link-lib=dylib={library}")),
     );

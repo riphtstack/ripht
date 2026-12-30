@@ -107,7 +107,7 @@ impl Project {
             .expect("the build's name");
         fs::canonicalize(&store)
             .expect("the store")
-            .join("generations")
+            .join("by-id")
             .join(id.as_str())
             .join(support::WORKER)
     }

@@ -1,6 +1,6 @@
 //! Unix generation leases using a shared `flock` on the generation directory.
 //!
-//! Holding a shared `flock` on `generations/<id>` keeps [`BuildStore::clean`](super::store::BuildStore::clean)
+//! Holding a shared `flock` on `by-id/<id>` keeps [`BuildStore::clean`](super::store::BuildStore::clean)
 //! from retiring an in-use PHP build while allowing multiple workers to share
 //! the same generation. Because the lock is attached to the directory's inode
 //! rather than a separate lock file, it survives in-place renames and needs no
@@ -11,10 +11,10 @@
 //! To avoid racing a concurrent switch or garbage collection, each attempt:
 //!
 //! 1. reads the target generation ID,
-//! 2. opens `generations/<id>` without following symlinks,
+//! 2. opens `by-id/<id>` without following symlinks,
 //! 3. calls `try_lock_shared` (retrying on `WouldBlock` if `clean` holds it),
 //! 4. re-reads the target generation ID and verifies it did not change,
-//! 5. checks that `generations/<id>` still refers to the locked inode,
+//! 5. checks that `by-id/<id>` still refers to the locked inode,
 //! 6. verifies the generation tree (or worker executable) is frozen read-only.
 
 use std::ffi::OsStr;
@@ -35,8 +35,8 @@ use super::filesystem::{self, FilesystemKind};
 use super::reader::{self, classify_generation};
 use super::store::{BuildLease, BuildState, BuildStoreError};
 use super::{
-    BuildId, BuildPublicationStoreError, CurrentPointer, GENERATIONS_DIRECTORY,
-    PHP_LINKS_DIRECTORY, io_error, open_child_directory, read_current_pointer, unsafe_path,
+    BuildId, BuildPublicationStoreError, CurrentPointer, PHP_LINKS_DIRECTORY, builds_by_id,
+    io_error, open_child_directory, read_current_pointer, unsafe_path,
 };
 
 const LEASE_ATTEMPTS: usize = 64;
@@ -106,15 +106,14 @@ pub(super) fn acquire_from<E>(
     check: LeaseCheck,
     observe: &mut dyn FnMut(LeaseStep),
 ) -> Result<BuildLease, BuildStoreError<E>> {
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let generations_path = root.join(builds_by_id(root));
 
     for _ in 0..LEASE_ATTEMPTS {
         let generation = read_generation(root_dir, root)?;
         let name = generation.as_str();
         let path = generations_path.join(name);
         let generations =
-            match open_child_directory(root_dir, GENERATIONS_DIRECTORY.as_ref(), &generations_path)
-            {
+            match open_child_directory(root_dir, builds_by_id(root).as_ref(), &generations_path) {
                 Ok(generations) => generations,
                 Err(error) if is_not_found(&error) => {
                     return Err(BuildStoreError::BuildMissing {
@@ -193,9 +192,9 @@ pub(super) fn adopt_worker<E>(
     let Some(root_dir) = reader::open_root(root)? else {
         return Ok(None);
     };
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let generations_path = root.join(builds_by_id(root));
     let Some(generations) =
-        reader::open_optional_child(&root_dir, GENERATIONS_DIRECTORY, &generations_path)?
+        reader::open_optional_child(&root_dir, builds_by_id(root), &generations_path)?
     else {
         return Ok(None);
     };
@@ -238,7 +237,7 @@ pub(super) fn php_entry(lease: &BuildLease) -> Result<PathBuf, BuildPublicationS
     let generation = link_directory(&php, name, &generation_path)?;
     let entry = generation_path.join("php");
     let target = Path::new("../..")
-        .join(GENERATIONS_DIRECTORY)
+        .join(builds_by_id(root))
         .join(name)
         .join(WORKER_FILE);
 
@@ -320,7 +319,7 @@ pub(super) enum SharedLock {
     Vanished,
 }
 
-/// Takes a shared lock on `generations/<name>` for a read that must not race a
+/// Takes a shared lock on `by-id/<name>` for a read that must not race a
 /// collector's deletion.
 pub(super) fn lock_shared(
     generations: &Dir,
@@ -377,7 +376,7 @@ fn read_current_generation<E>(root_dir: &Dir, root: &Path) -> Result<BuildId, Bu
     }
 }
 
-/// Whether `generations/<name>` is still the directory that `lock` holds.
+/// Whether `by-id/<name>` is still the directory that `lock` holds.
 fn locks_entry(
     generations: &Dir,
     name: &OsStr,
@@ -408,7 +407,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
 
         for name in names {
-            fs::create_dir_all(directory.path().join("generations").join(name)).unwrap();
+            fs::create_dir_all(directory.path().join("by-id").join(name)).unwrap();
         }
 
         let root = Dir::open_ambient_dir(directory.path(), cap_std::ambient_authority()).unwrap();
@@ -419,7 +418,7 @@ mod tests {
     #[test]
     fn shared_locks_coexist_and_conflict_with_an_exclusive_try_lock() {
         let (directory, _) = set_up_store(&["a"]);
-        let path = directory.path().join("generations/a");
+        let path = directory.path().join("by-id/a");
         let first = File::open(&path).unwrap();
         let second = File::open(&path).unwrap();
         let third = File::open(&path).unwrap();
@@ -438,8 +437,8 @@ mod tests {
     #[test]
     fn a_lock_survives_an_in_place_rename() {
         let (directory, _) = set_up_store(&["a"]);
-        let path = directory.path().join("generations/a");
-        let renamed = directory.path().join("generations/.retired-a-0");
+        let path = directory.path().join("by-id/a");
+        let renamed = directory.path().join("by-id/.retired-a-0");
         let held = File::open(&path).unwrap();
 
         held.try_lock_shared().unwrap();

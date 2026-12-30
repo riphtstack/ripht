@@ -30,9 +30,8 @@ use super::lease::{self, is_not_found};
 use super::reader::{classify_generation, open_optional_child, open_root};
 use super::store::{BuildLease, BuildName, BuildSelection, BuildState, BuildStoreError};
 use super::{
-    BuildId, BuildPublicationStoreError, BuildPublisher, GENERATIONS_DIRECTORY, LockWait,
-    PublicationLock, io_error, open_child_directory, rename_file, sync_cap_directory, unsafe_path,
-    verify_new_file,
+    BuildId, BuildPublicationStoreError, BuildPublisher, LockWait, PublicationLock, builds_by_id,
+    io_error, open_child_directory, rename_file, sync_cap_directory, unsafe_path, verify_new_file,
 };
 #[cfg(unix)]
 use crate::directory_sync;
@@ -94,7 +93,7 @@ pub(super) fn register<E>(
     }
     ensure_ready(root, &writer.directory, id)?;
     let prefix = root
-        .join(GENERATIONS_DIRECTORY)
+        .join(builds_by_id(root))
         .join(id.as_str())
         .join("prefix");
     ensure_name_matches_version(name, &prefix)?;
@@ -124,7 +123,7 @@ pub(super) fn replace<E>(
     }
     ensure_ready(root, &writer.directory, replacement)?;
     let prefix = root
-        .join(GENERATIONS_DIRECTORY)
+        .join(builds_by_id(root))
         .join(replacement.as_str())
         .join("prefix");
     ensure_name_matches_version(name, &prefix)?;
@@ -291,9 +290,8 @@ fn build_not_found<E>(name: &BuildName) -> BuildStoreError<E> {
 }
 
 fn ensure_ready<E>(root: &Path, directory: &Dir, id: &BuildId) -> Result<(), BuildStoreError<E>> {
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
-    let Some(generations) =
-        open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
+    let generations_path = root.join(builds_by_id(root));
+    let Some(generations) = open_optional_child(directory, builds_by_id(root), &generations_path)?
     else {
         return Err(BuildStoreError::BuildMissing {
             build_id: id.clone(),
@@ -321,9 +319,8 @@ fn lock_for_removal<E>(
     directory: &Dir,
     id: &BuildId,
 ) -> Result<Option<File>, BuildStoreError<E>> {
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
-    let Some(generations) =
-        open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
+    let generations_path = root.join(builds_by_id(root));
+    let Some(generations) = open_optional_child(directory, builds_by_id(root), &generations_path)?
     else {
         return Ok(None);
     };
@@ -345,7 +342,7 @@ fn lock_for_removal<E>(
     }
 }
 
-/// Holds `generations/<id>` for deletion, which Windows refuses while a lease
+/// Holds `by-id/<id>` for deletion, which Windows refuses while a lease
 /// or another program holds the directory.
 #[cfg(windows)]
 fn lock_for_removal<E>(
@@ -353,9 +350,8 @@ fn lock_for_removal<E>(
     directory: &Dir,
     id: &BuildId,
 ) -> Result<Option<File>, BuildStoreError<E>> {
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
-    let Some(generations) =
-        open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
+    let generations_path = root.join(builds_by_id(root));
+    let Some(generations) = open_optional_child(directory, builds_by_id(root), &generations_path)?
     else {
         return Ok(None);
     };
@@ -560,7 +556,7 @@ mod tests {
 
     fn record(name: &str, id: char) -> String {
         let generation = id.to_string().repeat(64);
-        format!("name = \"{name}\"\ngeneration = \"{generation}\"\n")
+        format!("name = \"{name}\"\nbuild_id = \"{generation}\"\n")
     }
 
     #[test]

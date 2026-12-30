@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Versioned wire contract shared by Ripht hosts and PHP workers. Internal to Ripht, with no stability promise."
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords = ["php", "protocol", "worker", "ripht"]
 categories = ["network-programming"]
 

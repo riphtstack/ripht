@@ -10,20 +10,17 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ripht::advanced::build::{
-    BuildLease, BuildPublicationOutcome, BuildPublicationStoreError, BuildStore, BuildStoreError,
-    BuildVerification, BuildVerificationMode,
-};
+use ripht::advanced::build::{BuildLease, BuildPublicationOutcome, BuildStore, BuildStoreError};
 use ripht::advanced::execution::php_path;
 use ripht::{Config, PhpBuild, PhpBuildError};
-use ripht_runtime_manifest::{BuildId, BuildName};
+use ripht_runtime_manifest::BuildName;
 use sha2::{Digest, Sha256};
 
 use crate::locations::{home_problem, served_store_path_if_available};
 use crate::made_by::MadeBy;
 use crate::problem::{CliProblemCode, Problem};
 use crate::render_problem;
-use crate::waiting::{STORE_LOCK, announce_store_wait};
+use crate::waiting::announce_store_wait;
 
 pub(crate) type StoreError = BuildStoreError<PhpBuildError>;
 pub(crate) type Validator = fn(&Path) -> Result<(), PhpBuildError>;
@@ -113,14 +110,12 @@ pub(crate) fn install_named(
     name: &BuildName,
 ) -> Result<BuildPublicationOutcome, Box<StoreError>> {
     // A build without a name is one `ripht clean` removes, so both go in together.
-    let installed = repairing(store, || {
-        store.install_named(source, name).map_err(Box::new)
-    });
+    let installed = store.install_release(source, Some(name)).map_err(Box::new);
     match installed {
         Err(error) if matches!(*error, BuildStoreError::BuildNameTaken { .. }) => {}
         installed => return installed,
     }
-    let outcome = repairing(store, || store.install(source).map_err(Box::new))?;
+    let outcome = store.install_release(source, None).map_err(Box::new)?;
     match store.name_build(name, &outcome.build_id) {
         Err(BuildStoreError::BuildNameTaken { .. }) => {}
         named => return named.map(|()| outcome).map_err(Box::new),
@@ -135,93 +130,6 @@ pub(crate) fn install_named(
         .ok_or_else(|| BuildStoreError::BuildNameTaken { name: name.clone() })?;
     store.replace_name(name, &older, &outcome.build_id)?;
     Ok(outcome)
-}
-
-/// Runs `install`, and runs it again once a damaged copy of the same build is
-/// out of its way.
-pub(crate) fn repairing<T>(
-    store: &BuildStore<Validator>,
-    install: impl Fn() -> Result<T, Box<StoreError>>,
-) -> Result<T, Box<StoreError>> {
-    let outcome = install();
-    let Some(damaged) = outcome
-        .as_ref()
-        .err()
-        .and_then(|error| damaged_build(store, error))
-    else {
-        return outcome;
-    };
-    set_aside(store, &damaged)?;
-    install()
-}
-
-/// The installed build whose files stopped an installation: the store installs
-/// a build under the digest of its files, so only the same build gets there.
-fn damaged_build(store: &BuildStore<Validator>, error: &StoreError) -> Option<BuildId> {
-    let (StoreError::Validation { path, .. }
-    | StoreError::Identity { path, .. }
-    | StoreError::Storage(
-        BuildPublicationStoreError::UnsafePath { path, .. }
-        | BuildPublicationStoreError::Io { path, .. },
-    )) = error
-    else {
-        return None;
-    };
-    let build = path.strip_prefix(store.root().join("generations")).ok()?;
-    BuildId::parse(build.iter().next()?.to_str()?).ok()
-}
-
-/// Renames the damaged build `id` to the name of a build that `ripht clean`
-/// has retired, so that command deletes it once no program uses it.
-fn set_aside(store: &BuildStore<Validator>, id: &BuildId) -> Result<(), Box<StoreError>> {
-    let failed = |operation, path: &Path, source| {
-        Box::new(StoreError::Storage(BuildPublicationStoreError::Io {
-            operation,
-            path: path.to_path_buf(),
-            source,
-        }))
-    };
-    let lock_path = store.root().join(STORE_LOCK);
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| failed("open publication lock", &lock_path, error))?;
-    lock.lock()
-        .map_err(|error| failed("lock publication store", &lock_path, error))?;
-    // Another command may have repaired the build, or set it aside, before this one got the lock.
-    let is_repaired = store
-        .list(BuildVerificationMode::Full)?
-        .builds
-        .iter()
-        .any(|build| build.id == *id && build.verification == Some(BuildVerification::Verified));
-    let path = store.build_path(id);
-    if is_repaired || fs::symlink_metadata(&path).is_err() {
-        return Ok(());
-    }
-    let retired = (0..)
-        .map(|sequence| path.with_file_name(format!(".retired-{id}-{sequence}")))
-        .find(|retired| fs::symlink_metadata(retired).is_err())
-        .expect("an unused name");
-    // Only the user who installed the build may do this, and the rename fails when it was needed.
-    #[cfg(unix)]
-    let _ = make_writable(&path);
-    fs::rename(&path, &retired).map_err(|error| failed("set aside damaged build", &path, error))
-}
-
-/// Lets the owner write to `directory`: macOS 15 renames no directory without it.
-#[cfg(unix)]
-fn make_writable(directory: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let metadata = fs::symlink_metadata(directory)?;
-    // A symlink passes the new permissions on to its target.
-    if !metadata.is_dir() {
-        return Ok(());
-    }
-    let mut permissions = metadata.permissions();
-    permissions.set_mode(permissions.mode() | 0o200);
-    fs::set_permissions(directory, permissions)
 }
 
 pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>> {
@@ -294,32 +202,4 @@ fn failure(error: &io::Error) -> Box<Problem> {
 
 fn unusable_store(error: &StoreError) -> Box<Problem> {
     Box::new(Problem::store(error).with_code(CliProblemCode::BundledPhpFailed))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_damaged_build_that_another_command_set_aside_is_installed_again() {
-        let root = tempfile::tempdir().unwrap();
-        let accept: Validator = |_| Ok(());
-        let store = BuildStore::open(root.path(), accept).unwrap();
-        File::create(root.path().join(STORE_LOCK)).unwrap();
-        let set_aside = store.build_path(&BuildId::parse("a".repeat(64)).unwrap());
-        let results = std::cell::RefCell::new(vec![
-            Ok("installed"),
-            Err(Box::new(StoreError::Storage(
-                BuildPublicationStoreError::Io {
-                    operation: "read build",
-                    path: set_aside,
-                    source: io::ErrorKind::InvalidData.into(),
-                },
-            ))),
-        ]);
-
-        let installed = repairing(&store, || results.borrow_mut().pop().unwrap());
-
-        assert_eq!(installed.unwrap(), "installed");
-    }
 }

@@ -72,8 +72,8 @@ fn write_intent(
     fs::write(
         transaction.join("intent.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": 2,
-            "generation": generation,
+            "schema_version": 3,
+            "build_id": generation,
             "previous": previous,
             "replace_current": replace_current,
             "activate": true,
@@ -104,13 +104,27 @@ fn clean_publication_activates_one_content_addressed_generation() {
     assert_eq!(outcome.disposition, BuildPublicationDisposition::Published);
     assert_eq!(
         current_target(&root.path),
-        PathBuf::from("generations").join(ALPHA),
+        PathBuf::from("by-id").join(ALPHA),
     );
-    assert!(root.path.join("generations").join(ALPHA).is_dir());
+    assert!(root.path.join("by-id").join(ALPHA).is_dir());
     assert_eq!(
         publisher.current_generation().unwrap().unwrap().as_str(),
         ALPHA
     );
+}
+
+#[test]
+fn a_writable_file_prevents_reusing_the_current_build() {
+    let root = Scratch::new("writable-file");
+    let mut publisher = publisher(&root.path);
+    let stage = publisher.create_stage().unwrap();
+    write_generation(stage.path(), ALPHA);
+    publisher
+        .publish(stage, BuildActivationMode::Initialize)
+        .unwrap();
+    let archive = root.path.join("current/prefix/lib/libphp.a");
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(publisher.current_generation().is_err());
 }
 
 #[test]
@@ -148,10 +162,10 @@ fn reuse_is_idempotent_and_replacement_requires_explicit_authority() {
 
     assert_eq!(published.build_id.as_str(), BETA);
     assert_eq!(published.previous.unwrap().as_str(), ALPHA);
-    assert!(root.path.join("generations").join(ALPHA).is_dir());
+    assert!(root.path.join("by-id").join(ALPHA).is_dir());
     assert_eq!(
         current_target(&root.path),
-        PathBuf::from("generations").join(BETA),
+        PathBuf::from("by-id").join(BETA),
     );
 }
 
@@ -258,7 +272,7 @@ fn invalid_or_symlinked_staging_never_reaches_a_generation() {
 
     assert!(!root.path.join("current").exists());
     assert!(
-        fs::read_dir(root.path.join("generations"))
+        fs::read_dir(root.path.join("by-id"))
             .unwrap()
             .next()
             .is_none()
@@ -281,7 +295,7 @@ fn recovery_publishes_a_valid_transaction_stage() {
         ALPHA
     );
     assert!(!transaction.exists());
-    assert!(root.path.join("generations").join(ALPHA).is_dir());
+    assert!(root.path.join("by-id").join(ALPHA).is_dir());
 }
 
 #[test]
@@ -291,7 +305,7 @@ fn recovery_activates_a_generation_renamed_before_interruption() {
     let transaction = root.path.join("transactions/.txn-interrupted");
 
     write_intent(&transaction, ALPHA, None, false);
-    write_generation(&root.path.join("generations").join(ALPHA), ALPHA);
+    write_generation(&root.path.join("by-id").join(ALPHA), ALPHA);
 
     let mut recovered = publisher(&root.path);
 
@@ -315,7 +329,7 @@ fn recovery_completes_an_authorized_current_switch() {
 
     let transaction = root.path.join("transactions/.txn-interrupted");
     write_intent(&transaction, BETA, Some(ALPHA), true);
-    write_generation(&root.path.join("generations").join(BETA), BETA);
+    write_generation(&root.path.join("by-id").join(BETA), BETA);
 
     let mut recovered = publisher(&root.path);
 
@@ -360,7 +374,7 @@ fn symlinked_store_and_managed_paths_are_refused() {
 
     let root = parent.path.join("store");
     fs::create_dir_all(root.join("outside-generations")).unwrap();
-    std::os::unix::fs::symlink(root.join("outside-generations"), root.join("generations")).unwrap();
+    std::os::unix::fs::symlink(root.join("outside-generations"), root.join("by-id")).unwrap();
     assert!(matches!(
         acquire(&root, read_build_id).unwrap_err(),
         BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
@@ -397,7 +411,7 @@ fn current_generation_cannot_gain_a_symlink_after_publication() {
 
     let library = root
         .path
-        .join("generations")
+        .join("by-id")
         .join(ALPHA)
         .join("prefix/lib/libphp.a");
     fs::set_permissions(library.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -455,7 +469,7 @@ fn current_generation_directory_replacement_during_validation_is_refused() {
         .unwrap();
     drop(initial);
 
-    let generations = root.path.join("generations");
+    let generations = root.path.join("by-id");
     let generation = generations.join(ALPHA);
     let displaced = generations.join("displaced-generation");
     let replacement = generations.join("replacement-generation");
@@ -625,8 +639,8 @@ fn replaced_lock_and_intent_paths_are_refused() {
     fs::write(
         &outside_intent,
         serde_json::to_vec(&serde_json::json!({
-            "schema_version": 2,
-            "generation": ALPHA,
+            "schema_version": 3,
+            "build_id": ALPHA,
             "previous": null,
             "replace_current": false,
             "activate": true,
@@ -747,5 +761,5 @@ fn orphan_stage_is_removed_and_never_activated() {
 
     assert!(!orphan.exists());
     assert_eq!(recovered.current_generation().unwrap(), None);
-    assert!(!root.path.join("generations").join(ALPHA).exists());
+    assert!(!root.path.join("by-id").join(ALPHA).exists());
 }

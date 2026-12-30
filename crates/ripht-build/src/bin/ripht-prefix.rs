@@ -151,7 +151,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ripht-prefix: {error}");
+            eprintln!("ripht-prefix: {}", ripht_build::build_diagnostic(&*error));
             ExitCode::FAILURE
         }
     }

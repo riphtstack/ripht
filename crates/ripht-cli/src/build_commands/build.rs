@@ -460,7 +460,7 @@ impl Session {
                 CliProblemCode::PhpBuildFailed,
                 format!("Ripht could not {operation}. See '{}'.", log.display()),
             )
-            .debug(error),
+            .debug(ripht_build::build_diagnostic(error)),
         )
     }
 
@@ -482,7 +482,8 @@ impl Session {
                 CliProblemCode::PhpBuildFailed,
                 format!("{error} Build log: '{}'.", log.display()),
             ),
-            _ => Problem::reported(CliProblemCode::PhpBuildFailed, message).debug(error),
+            _ => Problem::reported(CliProblemCode::PhpBuildFailed, message)
+                .debug(ripht_build::build_diagnostic(&error)),
         };
         self.problem(Some(crate::problem::ProblemPhase::Build), problem)
     }
@@ -561,17 +562,24 @@ fn source_problem(
     build_arguments: &[String],
     found: Option<&str>,
 ) -> Problem {
+    if let static_php_cli::SourceError::Git { checkout, source } = error {
+        let problem = Problem::reported(
+            CliProblemCode::SpcSourceInvalid,
+            format!(
+                "Git couldn't read the static-php-cli checkout at '{}'.",
+                checkout.display()
+            ),
+        );
+        return match source.stderr().map(str::trim) {
+            Some(text) if !text.is_empty() => problem.external(Source::Git, text),
+            _ => problem.external(Source::Git, source),
+        };
+    }
     let message = match found {
         Some(version) => format!("{error} It reports static-php-cli {}.", printable(version)),
         None => error.to_string(),
     };
     let mut problem = Problem::reported(CliProblemCode::SpcSourceInvalid, message);
-    if let static_php_cli::SourceError::Git { source, .. } = error {
-        problem = match source.stderr().map(str::trim) {
-            Some(text) if !text.is_empty() => problem.external(Source::Git, text),
-            _ => problem.external(Source::Git, source),
-        };
-    }
     if let Some(next) = error.next_command(STATIC_PHP_CLI_REPOSITORY, build_arguments) {
         problem = problem.next(next);
     }
@@ -762,7 +770,7 @@ mod tests {
     }
 
     fn assert_holds_only_the_first_build(store: &BuildStore<Validator>) {
-        for (directory, expected) in [("generations", 1), ("staging", 0), ("transactions", 0)] {
+        for (directory, expected) in [("by-id", 1), ("staging", 0), ("transactions", 0)] {
             assert_eq!(
                 entries(&store.root().join(directory)),
                 expected,

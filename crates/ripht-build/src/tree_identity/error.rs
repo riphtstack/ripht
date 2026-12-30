@@ -4,8 +4,6 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use thiserror::Error;
-
 /// Reason a file or archive path was rejected during tree scanning or extraction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -145,30 +143,29 @@ impl fmt::Display for UnarchivableReason {
 
 /// Errors returned while scanning, hashing, archiving, or extracting a
 /// directory tree.
-#[derive(Debug, Error)]
+#[derive(Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum TreeIdentityError {
     /// A filesystem operation failed.
-    #[error("failed to {operation} {path}: {source}")]
+    #[displaydoc("failed to {operation} {path}: {source}")]
     Io {
         /// The operation that failed.
         operation: &'static str,
         /// The path the operation named.
         path: PathBuf,
         /// The underlying error.
-        #[source]
         source: io::Error,
     },
 
     /// The scan or extraction root is not a plain directory.
-    #[error("{path} is not a plain directory")]
+    #[displaydoc("{path} is not a plain directory")]
     UnsafeRoot {
         /// The refused root.
         path: PathBuf,
     },
 
     /// An entry is neither a regular file nor a directory.
-    #[error("unsupported {kind} at {path:?}")]
+    #[displaydoc("unsupported {kind} at {path:?}")]
     UnsupportedEntry {
         /// The entry path.
         path: String,
@@ -177,7 +174,7 @@ pub enum TreeIdentityError {
     },
 
     /// A path or path component is refused.
-    #[error("invalid path {path:?}: {reason}")]
+    #[displaydoc("invalid path {path:?}: {reason}")]
     InvalidPath {
         /// The refused path.
         path: String,
@@ -186,7 +183,7 @@ pub enum TreeIdentityError {
     },
 
     /// Two paths differ only by ASCII case.
-    #[error("path {path:?} differs from {existing:?} only by case")]
+    #[displaydoc("path {path:?} differs from {existing:?} only by case")]
     CaseCollision {
         /// The later path.
         path: String,
@@ -195,28 +192,28 @@ pub enum TreeIdentityError {
     },
 
     /// The same path is listed twice.
-    #[error("duplicate entry {path:?}")]
+    #[displaydoc("duplicate entry {path:?}")]
     DuplicateEntry {
         /// The repeated path.
         path: String,
     },
 
     /// An entry's parent directory is not listed before it.
-    #[error("entry {path:?} has no listed parent directory")]
+    #[displaydoc("entry {path:?} has no listed parent directory")]
     MissingParent {
         /// The entry path.
         path: String,
     },
 
     /// A directory archive entry declares content.
-    #[error("directory entry {path:?} carries content")]
+    #[displaydoc("directory entry {path:?} carries content")]
     DirectoryWithContent {
         /// The directory path.
         path: String,
     },
 
     /// An input exceeds a configured bound.
-    #[error("{limit} limit of {maximum} exceeded at {path:?}")]
+    #[displaydoc("{limit} limit of {maximum} exceeded at {path:?}")]
     LimitExceeded {
         /// The bound that was exceeded.
         limit: TreeLimit,
@@ -227,14 +224,14 @@ pub enum TreeIdentityError {
     },
 
     /// A file changed between the scan and the read.
-    #[error("{path:?} changed while it was read")]
+    #[displaydoc("{path:?} changed while it was read")]
     ChangedDuringRead {
         /// The file path.
         path: String,
     },
 
     /// A valid tree cannot be represented as a ustar archive.
-    #[error("cannot archive {path:?}: {reason}")]
+    #[displaydoc("cannot archive {path:?}: {reason}")]
     Unarchivable {
         /// The entry path.
         path: String,
@@ -243,37 +240,37 @@ pub enum TreeIdentityError {
     },
 
     /// The archive stream is unreadable or malformed.
-    #[error("cannot read archive: {0}")]
-    ArchiveRead(#[source] io::Error),
+    #[displaydoc("cannot read archive: {0}")]
+    ArchiveRead(io::Error),
 
     /// The archive output stream refused a write.
-    #[error("cannot write archive: {0}")]
-    ArchiveWrite(#[source] io::Error),
+    #[displaydoc("cannot write archive: {0}")]
+    ArchiveWrite(io::Error),
 
     /// The archive ends inside an entry's content.
-    #[error("archive ends inside the content of {path:?}")]
+    #[displaydoc("archive ends inside the content of {path:?}")]
     TruncatedEntry {
         /// The entry path.
         path: String,
     },
 
     /// The archive lacks the two zero blocks that end it.
-    #[error("archive has no end-of-archive marker")]
+    #[displaydoc("archive has no end-of-archive marker")]
     MissingTerminator,
 
     /// The archive has non-zero or excessive data after its end marker.
-    #[error("archive has data after its end-of-archive marker")]
+    #[displaydoc("archive has data after its end-of-archive marker")]
     TrailingData,
 
     /// The extraction destination already contains entries.
-    #[error("extraction destination {path} is not empty")]
+    #[displaydoc("extraction destination {path} is not empty")]
     DestinationNotEmpty {
         /// The destination directory.
         path: PathBuf,
     },
 
     /// The extracted tree does not have the expected canonical digest.
-    #[error("tree digest mismatch: expected {expected}, found {actual}")]
+    #[displaydoc("tree digest mismatch: expected {expected}, found {actual}")]
     DigestMismatch {
         /// The digest the caller required.
         expected: String,
@@ -282,7 +279,9 @@ pub enum TreeIdentityError {
     },
 
     /// The tree changed between its digest pass and its archive pass.
-    #[error("tree changed while it was archived: digest was {expected}, archived tree is {actual}")]
+    #[displaydoc(
+        "tree changed while it was archived: digest was {expected}, archived tree is {actual}"
+    )]
     TreeChanged {
         /// The digest taken before archiving.
         expected: String,
@@ -291,14 +290,14 @@ pub enum TreeIdentityError {
     },
 
     /// The archive's first entry is not the required leading member.
-    #[error("archive does not start with the member {name:?}")]
+    #[displaydoc("archive does not start with the member {name:?}")]
     LeadingMemberMissing {
         /// The required member name.
         name: String,
     },
 
     /// The leading member declares more content than the caller allows.
-    #[error("leading member {name:?} is larger than {maximum} bytes")]
+    #[displaydoc("leading member {name:?} is larger than {maximum} bytes")]
     LeadingMemberTooLarge {
         /// The member name.
         name: String,
@@ -307,14 +306,14 @@ pub enum TreeIdentityError {
     },
 
     /// A tree entry uses the path reserved for the archive's leading member.
-    #[error("path {path:?} is reserved for the archive's leading member")]
+    #[displaydoc("path {path:?} is reserved for the archive's leading member")]
     ReservedPath {
         /// The reserved path.
         path: String,
     },
 
     /// Extraction failed and its partial output could not be removed.
-    #[error("{cause}; removing partial output also failed: {cleanup}")]
+    #[displaydoc("{cause}; removing partial output also failed: {cleanup}")]
     CleanupFailed {
         /// The extraction failure.
         cause: Box<TreeIdentityError>,
@@ -322,6 +321,8 @@ pub enum TreeIdentityError {
         cleanup: io::Error,
     },
 }
+
+impl std::error::Error for TreeIdentityError {}
 
 impl TreeIdentityError {
     pub(super) fn io(operation: &'static str, path: impl Into<PathBuf>, source: io::Error) -> Self {

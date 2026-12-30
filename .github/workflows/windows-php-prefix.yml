@@ -229,6 +229,7 @@ jobs:
             --prefix (Join-Path $env:RUNNER_TEMP 'windows-php-prefix') > $stage
           if ($LASTEXITCODE -ne 0) { throw "ripht-prefix stage-windows exited $LASTEXITCODE" }
           Get-Content -LiteralPath $stage
+          .github/windows-php/staging-deps.ps1 > (Join-Path $env:RUNNER_TEMP 'windows-php-prefix\ripht-prefix.deps')
 
       # ICU comes from static-php-cli's prebuilt icu-static-windows-x64.zip, which must link the
       # same static C runtime (/MT, LIBCMT) as every other library in the prefix.
@@ -254,7 +255,7 @@ jobs:
           }
           if (-not $static) { throw 'no ICU library names LIBCMT' }
 
-      # provider-licenses\ is static-php-cli's export for exactly the build lock's artifacts, which
+      # provider-licenses\ is static-php-cli's export for the build lock's runtime artifacts, which
       # a runtime generation reads; licenses\ is that export plus php-src's own, for the NOTICE.
       - name: Export licenses
         shell: pwsh
@@ -262,7 +263,7 @@ jobs:
         run: |
           $prefix = Join-Path $env:RUNNER_TEMP 'windows-php-prefix'
           $stage = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'stage.json') | ConvertFrom-Json
-          $artifacts = @($stage.build_lock.artifacts | ForEach-Object { $_.name }) -join ','
+          $artifacts = @($stage.build_lock.artifacts | Where-Object kind -ne tool | ForEach-Object { $_.name }) -join ','
           .\bin\spc.ps1 dump-license $artifacts --dump-dir (Join-Path $prefix 'provider-licenses') --no-interaction
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath (Join-Path $prefix 'provider-licenses') -Destination (Join-Path $prefix 'licenses') -Recurse

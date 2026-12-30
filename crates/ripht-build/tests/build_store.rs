@@ -173,27 +173,15 @@ fn collection_preserves_the_generations_recorded_in_names_and_selection() {
     .unwrap();
     fs::write(
         store.root().join("selection.toml"),
-        format!("name = \"stable\"\ngeneration = \"{selected}\"\n"),
+        format!("name = \"stable\"\nbuild_id = \"{selected}\"\n"),
     )
     .unwrap();
 
     let report = store.clean(BuildCleanMode::default()).unwrap();
 
     assert_eq!(report.removed, [unused]);
-    assert!(
-        store
-            .root()
-            .join("generations")
-            .join(named.as_str())
-            .is_dir()
-    );
-    assert!(
-        store
-            .root()
-            .join("generations")
-            .join(selected.as_str())
-            .is_dir()
-    );
+    assert!(store.root().join("by-id").join(named.as_str()).is_dir());
+    assert!(store.root().join("by-id").join(selected.as_str()).is_dir());
 }
 
 #[test]
@@ -375,13 +363,7 @@ fn a_damaged_name_registry_prevents_collection() {
 
     let error = result.unwrap_err();
     assert!(error.to_string().contains("names.toml"), "{error}");
-    assert!(
-        store
-            .root()
-            .join("generations")
-            .join(named.as_str())
-            .is_dir()
-    );
+    assert!(store.root().join("by-id").join(named.as_str()).is_dir());
 }
 
 /// The canonical tree digest, computed from its specification independently of the
@@ -431,9 +413,9 @@ fn collect_entries(root: &Path, prefix: &str, out: &mut Vec<(String, u8, bool, V
     }
 }
 
-/// A frozen `generations/<name>` directory holding a valid runtime tree.
+/// A frozen `by-id/<name>` directory holding a valid runtime tree.
 fn fabricate(root: &Path, name: &str, label: &str) -> PathBuf {
-    let path = root.join("generations").join(name);
+    let path = root.join("by-id").join(name);
 
     write_build(&path, label);
     make_tree_read_only(&path).unwrap();
@@ -543,11 +525,11 @@ fn the_store_computes_the_canonical_digest_and_uses_it_as_the_generation_id() {
     assert_eq!(outcome.previous, None);
     assert_eq!(
         current_target(&root),
-        PathBuf::from("generations").join(outcome.build_id.as_str())
+        PathBuf::from("by-id").join(outcome.build_id.as_str())
     );
 
     let executable = root
-        .join("generations")
+        .join("by-id")
         .join(outcome.build_id.as_str())
         .join("worker");
 
@@ -595,6 +577,45 @@ fn a_writable_directory_with_other_content_is_not_reused() {
         BuildStoreError::Storage(BuildPublicationStoreError::UnsafePath { path: refused, reason })
             if refused.ends_with(path.file_name().unwrap()) && reason.contains("content")
     ));
+}
+
+#[test]
+fn installing_a_release_repairs_only_its_own_damaged_copy() {
+    let scratch = TestDirectory::new("release-repair");
+    let store = store(&scratch.path().join("store"));
+    let source = source(&scratch, "cedar");
+    let installed = install_unselected(&store, &source);
+    let path = store.build_path(&installed);
+    make_tree_writable(&path).unwrap();
+    fs::remove_file(path.join("worker")).unwrap();
+    assert!(store.install(&source).is_err());
+    let restored = store.install_release(&source, None).unwrap();
+    assert_eq!(restored.build_id, installed);
+    assert_eq!(
+        fs::read(path.join("worker")).unwrap(),
+        fs::read(source.join("worker")).unwrap()
+    );
+}
+
+#[test]
+fn a_store_with_a_generation_record_keeps_its_default_and_custom_build() {
+    let scratch = TestDirectory::new("custom-selection");
+    let root = scratch.path().join("store");
+    let builds = store(&root);
+    let id = install_unselected(&builds, &source(&scratch, "cedar"));
+    fs::rename(root.join("by-id"), root.join("generations")).unwrap();
+    fs::write(
+        root.join("selection.toml"),
+        format!("name = \"cedar\"\ngeneration = \"{id}\"\n"),
+    )
+    .unwrap();
+
+    let upgraded = store(&root);
+    assert_eq!(upgraded.default_build().unwrap().unwrap().build_id, id);
+    assert_eq!(upgraded.lease_default().unwrap().unwrap().build_id(), &id);
+    install_unselected(&upgraded, &source(&scratch, "pine"));
+    assert!(upgraded.build_path(&id).is_dir());
+    assert!(!root.join("by-id").exists());
 }
 
 #[test]
@@ -666,7 +687,7 @@ fn install_without_activation_leaves_current_alone_until_select() {
     assert_eq!(outcome.disposition, BuildSelectDisposition::Switched);
     assert_eq!(
         current_target(&root),
-        PathBuf::from("generations").join(installed.as_str())
+        PathBuf::from("by-id").join(installed.as_str())
     );
     assert_eq!(
         store.select(&selector(&installed)).unwrap().disposition,
@@ -702,7 +723,7 @@ fn a_stray_file_that_appears_during_an_activation_is_ignored() {
     let current = install_current(&store(&root), &source(&scratch, "cedar"));
     let store = BuildStore::open(&root, |path: &Path| {
         if path.ends_with(current.as_str()) {
-            fs::write(root.join("generations/.DS_Store"), "stray")?;
+            fs::write(root.join("by-id/.DS_Store"), "stray")?;
         }
         ensure_valid_build(path)
     })
@@ -803,8 +824,8 @@ fn reading_never_creates_recovers_or_deletes_anything() {
         &live,
         ".txn-unfinished",
         serde_json::json!({
-            "schema_version": 2,
-            "generation": "a".repeat(64),
+            "schema_version": 3,
+            "build_id": "a".repeat(64),
             "previous": null,
             "replace_current": false,
             "activate": false,
@@ -898,8 +919,8 @@ fn a_select_only_transaction_resumes_after_a_crash() {
         &root,
         ".txn-select",
         serde_json::json!({
-            "schema_version": 2,
-            "generation": second.as_str(),
+            "schema_version": 3,
+            "build_id": second.as_str(),
             "previous": first.as_str(),
             "replace_current": true,
             "activate": true,
@@ -908,7 +929,7 @@ fn a_select_only_transaction_resumes_after_a_crash() {
 
     assert_eq!(
         current_target(&root),
-        PathBuf::from("generations").join(first.as_str())
+        PathBuf::from("by-id").join(first.as_str())
     );
 
     let outcome = store.select(&selector(&second)).unwrap();
@@ -918,7 +939,7 @@ fn a_select_only_transaction_resumes_after_a_crash() {
     assert!(!transaction.exists());
     assert_eq!(
         current_target(&root),
-        PathBuf::from("generations").join(second.as_str())
+        PathBuf::from("by-id").join(second.as_str())
     );
 }
 
@@ -937,8 +958,8 @@ fn a_non_activating_transaction_publishes_without_touching_current() {
         &root,
         ".txn-install",
         serde_json::json!({
-            "schema_version": 2,
-            "generation": interrupted.as_str(),
+            "schema_version": 3,
+            "build_id": interrupted.as_str(),
             "previous": null,
             "replace_current": false,
             "activate": false,
@@ -951,7 +972,7 @@ fn a_non_activating_transaction_publishes_without_touching_current() {
     assert!(!transaction.exists());
     assert_eq!(
         current_target(&root),
-        PathBuf::from("generations").join(first.as_str())
+        PathBuf::from("by-id").join(first.as_str())
     );
     assert!(listing_ids(&store).contains(&interrupted.as_str().to_owned()));
     assert_eq!(
@@ -974,8 +995,8 @@ fn a_non_activating_transaction_that_declares_a_switch_is_retained() {
         &root,
         ".txn-inconsistent",
         serde_json::json!({
-            "schema_version": 2,
-            "generation": generation.as_str(),
+            "schema_version": 3,
+            "build_id": generation.as_str(),
             "previous": null,
             "replace_current": true,
             "activate": false,
@@ -1074,7 +1095,7 @@ fn an_entry_the_store_did_not_create_is_skipped_and_named() {
     let current = install_current(&store, &source(&scratch, "current"));
     let mut strays = Vec::new();
     for (directory, prefix) in [
-        ("generations", ".retired-"),
+        ("by-id", ".retired-"),
         ("staging", ".stage-"),
         ("transactions", ".txn-"),
     ] {
@@ -1170,8 +1191,8 @@ fn a_stale_or_inconsistent_intent_is_refused_without_bricking_the_read_path() {
         (
             "unknown-schema",
             serde_json::json!({
-                "schema_version": 3,
-                "generation": "a".repeat(64),
+                "schema_version": 4,
+                "build_id": "a".repeat(64),
                 "previous": null,
                 "replace_current": false,
                 "activate": true,
@@ -1180,8 +1201,8 @@ fn a_stale_or_inconsistent_intent_is_refused_without_bricking_the_read_path() {
         (
             "without-activate",
             serde_json::json!({
-                "schema_version": 2,
-                "generation": "a".repeat(64),
+                "schema_version": 3,
+                "build_id": "a".repeat(64),
                 "previous": null,
                 "replace_current": false,
             }),
@@ -1231,7 +1252,7 @@ fn a_tampered_generation_is_reported_and_refused() {
     let bad = install_unselected(&store, &source(&scratch, "bad"));
 
     tamper(
-        &root.join("generations").join(bad.as_str()),
+        &root.join("by-id").join(bad.as_str()),
         "prefix/lib/libphp.a",
         "swapped bytes",
     );
@@ -1245,7 +1266,7 @@ fn a_tampered_generation_is_reported_and_refused() {
         Some(BuildVerification::IdentityMismatch { actual }) => {
             assert_eq!(
                 actual.as_str(),
-                canonical_digest(&root.join("generations").join(bad.as_str()))
+                canonical_digest(&root.join("by-id").join(bad.as_str()))
             );
         }
         other => panic!("{other:?}"),
@@ -1259,7 +1280,7 @@ fn a_tampered_generation_is_reported_and_refused() {
     );
     assert_eq!(
         current_target(&root),
-        PathBuf::from("generations").join(good.as_str())
+        PathBuf::from("by-id").join(good.as_str())
     );
 }
 
@@ -1289,7 +1310,7 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
     let root = scratch.path().join("store");
     let store = store(&root);
     let name = "e".repeat(64);
-    let path = root.join("generations").join(&name);
+    let path = root.join("by-id").join(&name);
 
     fs::create_dir_all(path.join("prefix")).unwrap();
     fs::write(path.join("prefix/other"), b"no archive").unwrap();
@@ -1378,7 +1399,7 @@ fn a_dry_run_leaves_out_an_unfrozen_generation_a_publisher_may_be_finishing() {
     expected.sort();
 
     assert_eq!(retired, expected);
-    assert!(root.join("generations").join(current.as_str()).is_dir());
+    assert!(root.join("by-id").join(current.as_str()).is_dir());
 }
 
 #[test]
@@ -1398,8 +1419,8 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
     std::os::unix::fs::symlink("/etc/hosts", damaged_path.join("link")).unwrap();
 
     fabricate(&root, &ready, "ready");
-    fs::create_dir(root.join("generations/.retired-ffff-0")).unwrap();
-    fs::create_dir(root.join("generations/not-an-id")).unwrap();
+    fs::create_dir(root.join("by-id/.retired-ffff-0")).unwrap();
+    fs::create_dir(root.join("by-id/not-an-id")).unwrap();
 
     let listing = store.list(BuildVerificationMode::Structural).unwrap();
     let state_of = |name: &str| {
@@ -1416,7 +1437,7 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
         Some(BuildState::Damaged { .. })
     ));
     assert_eq!(state_of(&ready), Some(BuildState::Ready));
-    assert_eq!(listing.unrecognized, ["generations/not-an-id"]);
+    assert_eq!(listing.unrecognized, ["by-id/not-an-id"]);
     assert_eq!(listing.builds.len(), 3);
 
     for name in [&publishing, &damaged] {
@@ -1438,7 +1459,7 @@ fn a_tampered_current_is_recovered_through_lenient_select() {
     let healthy = install_unselected(&store, &source(&scratch, "healthy"));
 
     tamper(
-        &root.join("generations").join(broken.as_str()),
+        &root.join("by-id").join(broken.as_str()),
         "prefix/lib/libphp.a",
         "tampered",
     );
@@ -1467,7 +1488,7 @@ fn a_tampered_current_is_recovered_through_lenient_select() {
     assert_eq!(outcome.previous, CurrentBuild::Selected(broken));
     assert_eq!(
         current_target(&root),
-        PathBuf::from("generations").join(healthy.as_str())
+        PathBuf::from("by-id").join(healthy.as_str())
     );
     store
         .install_and_activate(
@@ -1500,11 +1521,8 @@ fn an_unusable_current_is_replaced_by_select_and_refuses_gc() {
                     .unwrap();
             }
             _ => {
-                std::os::unix::fs::symlink(
-                    format!("generations/{healthy}/prefix"),
-                    root.join("current"),
-                )
-                .unwrap();
+                std::os::unix::fs::symlink(format!("by-id/{healthy}/prefix"), root.join("current"))
+                    .unwrap();
             }
         }
 
@@ -1540,7 +1558,7 @@ fn an_unusable_current_is_replaced_by_select_and_refuses_gc() {
         ));
         assert_eq!(
             current_target(&root),
-            PathBuf::from("generations").join(healthy.as_str()),
+            PathBuf::from("by-id").join(healthy.as_str()),
             "{label}"
         );
     }
@@ -1553,7 +1571,7 @@ fn gc_runs_around_a_damaged_current_and_never_removes_it() {
     let store = store(&root);
     let broken = install_current(&store, &source(&scratch, "broken"));
     let spare = install_unselected(&store, &source(&scratch, "spare"));
-    let broken_path = root.join("generations").join(broken.as_str());
+    let broken_path = root.join("by-id").join(broken.as_str());
 
     make_tree_writable(&broken_path).unwrap();
     fs::remove_file(broken_path.join("prefix/lib/libphp.a")).unwrap();
@@ -1582,7 +1600,7 @@ fn a_lease_blocks_collection_of_a_formerly_current_generation_until_it_drops() {
     let lease = store.lease_current().unwrap();
 
     assert_eq!(lease.build_id(), &first);
-    assert_eq!(lease.path(), root.join("generations").join(first.as_str()));
+    assert_eq!(lease.path(), root.join("by-id").join(first.as_str()));
 
     let second = install_current(&store, &source(&scratch, "second"));
     let report = store.clean(BuildCleanMode::default()).unwrap();
@@ -1609,7 +1627,7 @@ fn a_lease_blocks_collection_of_a_formerly_current_generation_until_it_drops() {
 
     assert_eq!(report.removed, std::slice::from_ref(&first));
     assert_eq!(listing_ids(&store), [second.as_str()]);
-    assert!(!root.join("generations").join(first.as_str()).exists());
+    assert!(!root.join("by-id").join(first.as_str()).exists());
 }
 
 #[test]
@@ -1644,7 +1662,7 @@ fn a_lease_needs_no_write_access_to_the_generations_directory() {
     let store = store(&root);
 
     install_current(&store, &source(&scratch, "quiet"));
-    fs::set_permissions(root.join("generations"), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(root.join("by-id"), fs::Permissions::from_mode(0o555)).unwrap();
 
     let lease = store.lease_current().unwrap();
     let listing = store.list(BuildVerificationMode::Full).unwrap();
@@ -1692,10 +1710,10 @@ fn gc_keeps_leased_and_current_generations_and_a_dry_run_changes_nothing() {
 
     remaining.sort();
 
-    assert_eq!(directory_names(&root.join("generations")), remaining);
+    assert_eq!(directory_names(&root.join("by-id")), remaining);
     assert_eq!(
         current_target(&root),
-        PathBuf::from("generations").join(current.as_str())
+        PathBuf::from("by-id").join(current.as_str())
     );
     drop(lease);
 }
@@ -1712,8 +1730,8 @@ fn a_retained_transaction_blocks_collection() {
         &root,
         ".txn-retained",
         serde_json::json!({
-            "schema_version": 2,
-            "generation": "9".repeat(64),
+            "schema_version": 3,
+            "build_id": "9".repeat(64),
             "previous": null,
             "replace_current": true,
             "activate": true,
@@ -1739,7 +1757,7 @@ fn a_retained_transaction_blocks_collection() {
 
     expected.sort();
 
-    assert_eq!(directory_names(&root.join("generations")), expected);
+    assert_eq!(directory_names(&root.join("by-id")), expected);
 }
 
 /// Sets up a store whose first generation was current, then replaced.
@@ -1832,7 +1850,7 @@ fn retire(build: &Path, retired: &Path) {
 fn an_interrupted_retirement_is_finished_by_the_next_collection() {
     for state in ["renamed", "thawed", "partly-deleted"] {
         let (scratch, root, store, stale, current) = store_with_one_stale_build(state);
-        let generations = root.join("generations");
+        let generations = root.join("by-id");
         let retired = generations.join(format!(".retired-{stale}-0"));
 
         retire(&store.build_path(&stale), &retired);
@@ -1891,7 +1909,7 @@ fn an_interrupted_retirement_is_finished_by_the_next_collection() {
 #[test]
 fn a_lease_taken_before_a_rename_still_protects_the_renamed_directory() {
     let (_scratch, root, store, stale, current) = store_with_one_stale_build("leftover-leased");
-    let generations = root.join("generations");
+    let generations = root.join("by-id");
     let retired = generations.join(format!(".retired-{current}-0"));
     let lease = store.lease_current().unwrap();
 
@@ -2083,7 +2101,7 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
     }));
     assert_eq!(listing.pending_transactions, 0);
     assert!(
-        directory_names(&root.join("generations"))
+        directory_names(&root.join("by-id"))
             .iter()
             .all(|name| !name.starts_with(".retired-"))
     );

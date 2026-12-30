@@ -77,11 +77,11 @@ pub enum RuntimeProbeError {
     /// The probe process could not be started.
     #[cfg(windows)]
     #[error("failed to execute staged PHP runtime probe: {0}")]
-    Start(#[source] std::io::Error),
+    Start(std::io::Error),
     /// The process runner failed to finish running the probe.
     #[cfg(windows)]
     #[error("staged PHP runtime probe failed: {0}")]
-    Execution(#[source] processkit::Error),
+    Execution(processkit::Error),
     /// The probe printed more output than the configured byte limit.
     #[cfg(windows)]
     #[error("staged PHP runtime probe exceeded the {limit}-byte output limit")]

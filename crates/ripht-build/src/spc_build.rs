@@ -152,13 +152,13 @@ impl StaticPhpCliSourceBuild<'_> {
         .inspect_err(|error| {
             let _ = writeln!(
                 &log,
-                "[ripht] Couldn't prepare the PHP build for linking. {error}"
+                "[ripht] Couldn't prepare the PHP build for linking. {}",
+                crate::build_diagnostic(error)
             );
         })?;
         let artifacts = staged
             .build_lock
-            .artifacts()
-            .iter()
+            .runtime_artifacts()
             .map(|artifact| artifact.name())
             .collect::<Vec<_>>()
             .join(",");
@@ -258,7 +258,7 @@ async fn ensure_overlay(
     command: &Command,
     workspace: &Path,
 ) -> Result<(), StaticPhpCliSourceBuildError> {
-    for name in ["ext-iconv", "libxml2", "xz", "postgresql"] {
+    for name in ["libaom", "ext-iconv", "libxml2", "xz", "postgresql"] {
         let output = checked_output(
             command
                 .clone()
@@ -281,20 +281,22 @@ async fn ensure_overlay(
             return Err(StaticPhpCliSourceBuildError::Overlay(name.to_owned()));
         }
     }
-    let stage_file = workspace.join("libxml2-stages.json");
-    checked_output(
-        command
-            .clone()
-            .args(["dev:dump-stages", "libxml2"])
-            .arg(&stage_file)
-            .arg("--no-interaction"),
-        "check the system-iconv libxml2 build",
-    )
-    .await?;
-    let stages: Value = serde_json::from_slice(&fs::read(stage_file)?)
-        .map_err(|_| StaticPhpCliSourceBuildError::Overlay("libxml2".to_owned()))?;
-    if stages["libxml2"]["stages"]["build"]["class"] != r"Ripht\SpcOverlay\libxml2" {
-        return Err(StaticPhpCliSourceBuildError::Overlay("libxml2".to_owned()));
+    for library in ["libxml2", "sqlite"] {
+        let stage_file = workspace.join(format!("{library}-stages.json"));
+        checked_output(
+            command
+                .clone()
+                .args(["dev:dump-stages", library])
+                .arg(&stage_file)
+                .arg("--no-interaction"),
+            "check the PHP build classes",
+        )
+        .await?;
+        let stages: Value = serde_json::from_slice(&fs::read(stage_file)?)
+            .map_err(|_| StaticPhpCliSourceBuildError::Overlay(library.to_owned()))?;
+        if stages[library]["stages"]["build"]["class"] != format!(r"Ripht\SpcOverlay\{library}") {
+            return Err(StaticPhpCliSourceBuildError::Overlay(library.to_owned()));
+        }
     }
     Ok(())
 }

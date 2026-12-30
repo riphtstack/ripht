@@ -321,7 +321,7 @@ fn a_lock_refuses_an_extension_artifact_it_does_not_hold() {
     let lock = lock_from(&output);
 
     let mut forged: Value = serde_json::from_str(&lock.to_json().unwrap()).unwrap();
-    forged["resolved_extensions"][1]["artifact"]["sha256"] = json!("f".repeat(64));
+    forged["built_extensions"][1]["artifact"]["sha256"] = json!("f".repeat(64));
     assert!(matches!(
         RuntimeBuildLock::from_json(&forged.to_string()).unwrap_err(),
         RuntimeBuildLockJsonError::Invalid(RuntimeBuildLockError::ExtensionArtifactNotLocked {
@@ -433,7 +433,7 @@ fn a_profile_must_record_exactly_the_locked_closure() {
 
 #[test]
 fn stale_schema_versions_are_refused_with_a_typed_error() {
-    assert_eq!(RUNTIME_BUILD_LOCK_SCHEMA_VERSION, 4);
+    assert_eq!(RUNTIME_BUILD_LOCK_SCHEMA_VERSION, 5);
     assert_eq!(RUNTIME_PROFILE_SCHEMA_VERSION, 5);
 
     let workspace = tempdir().unwrap();
@@ -442,12 +442,12 @@ fn stale_schema_versions_are_refused_with_a_typed_error() {
     let stale_lock =
         lock.to_json()
             .unwrap()
-            .replacen("\"schema_version\": 4", "\"schema_version\": 3", 1);
+            .replacen("\"schema_version\": 5", "\"schema_version\": 4", 1);
     assert!(matches!(
         RuntimeBuildLock::from_json(&stale_lock).unwrap_err(),
         RuntimeBuildLockJsonError::Invalid(RuntimeBuildLockError::UnsupportedSchemaVersion {
-            expected: 4,
-            found: 3,
+            expected: 5,
+            found: 4,
         })
     ));
 
