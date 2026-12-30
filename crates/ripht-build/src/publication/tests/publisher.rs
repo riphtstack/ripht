@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::Scratch;
+use super::{Scratch, rename_build};
 use crate::publication::{
     Acquisition, BuildActivationMode, BuildId, BuildPublicationDisposition, BuildPublicationError,
     BuildPublicationStore, BuildPublicationStoreError, BuildPublisher, LockWait,
@@ -466,8 +466,8 @@ fn current_generation_directory_replacement_during_validation_is_refused() {
     let move_original_to = displaced.clone();
     let move_replacement_from = replacement.clone();
     let validator = move |path: &Path| {
-        fs::rename(&replace_generation, &move_original_to)?;
-        fs::rename(&move_replacement_from, &replace_generation)?;
+        rename_build(&replace_generation, &move_original_to)?;
+        rename_build(&move_replacement_from, &replace_generation)?;
 
         read_build_id(path)
     };

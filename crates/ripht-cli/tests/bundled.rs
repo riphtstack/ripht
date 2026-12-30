@@ -463,6 +463,28 @@ fn use_replaces_a_damaged_build_of_this_release() {
 }
 
 #[test]
+fn use_leaves_the_target_of_a_linked_build_alone() {
+    let release = Release::new(true);
+    let runtime = release.root.path().join("runtime");
+    let id = release.install_default(PHP_VERSION, &runtime);
+    let build = release.store().build_path(&id);
+    let target = release.root.path().join("elsewhere");
+    set_writable(&build, true);
+    fs::remove_dir_all(&build).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o500)).unwrap();
+    std::os::unix::fs::symlink(&target, &build).unwrap();
+
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    let output = release.run(&["use", &branch.to_string(), "--global"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(fs::symlink_metadata(&build).unwrap().is_dir());
+    let mode = fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o500);
+}
+
+#[test]
 fn use_keeps_a_damaged_build_that_somebody_made() {
     let release = Release::new(true);
     let own = release.root.path().join("own");

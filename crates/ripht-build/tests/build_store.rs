@@ -1821,6 +1821,13 @@ fn a_php_directory_that_cannot_be_read_stops_a_collection_before_it_removes_buil
     assert!(store.build_path(&stale).is_dir());
 }
 
+/// Renames a build as `clean` does, which first makes its directory writable:
+/// macOS 15 renames no other directory.
+fn retire(build: &Path, retired: &Path) {
+    fs::set_permissions(build, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(build, retired).unwrap();
+}
+
 #[test]
 fn an_interrupted_retirement_is_finished_by_the_next_collection() {
     for state in ["renamed", "thawed", "partly-deleted"] {
@@ -1828,7 +1835,7 @@ fn an_interrupted_retirement_is_finished_by_the_next_collection() {
         let generations = root.join("generations");
         let retired = generations.join(format!(".retired-{stale}-0"));
 
-        fs::rename(generations.join(stale.as_str()), &retired).unwrap();
+        retire(&store.build_path(&stale), &retired);
 
         if state != "renamed" {
             make_tree_writable(&retired).unwrap();
@@ -1888,7 +1895,7 @@ fn a_lease_taken_before_a_rename_still_protects_the_renamed_directory() {
     let retired = generations.join(format!(".retired-{current}-0"));
     let lease = store.lease_current().unwrap();
 
-    fs::rename(generations.join(current.as_str()), &retired).unwrap();
+    retire(&store.build_path(&current), &retired);
 
     let report = store.clean(BuildCleanMode::default()).unwrap();
 

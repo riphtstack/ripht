@@ -68,6 +68,15 @@ impl Drop for Scratch {
     }
 }
 
+/// Renames a read-only build. macOS 15 renames no directory that its owner
+/// cannot write to.
+fn rename_build(from: &Path, to: &Path) -> io::Result<()> {
+    let read_only = fs::metadata(from)?.permissions();
+    fs::set_permissions(from, fs::Permissions::from_mode(0o755))?;
+    fs::rename(from, to)?;
+    fs::set_permissions(to, read_only)
+}
+
 fn thaw(path: &Path) {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return;
@@ -414,9 +423,9 @@ fn a_lease_rejects_a_directory_that_was_renamed_after_it_was_locked() {
     let generations = scratch.root().join("generations");
     let error = lease::acquire::<io::Error>(&scratch.root(), &mut |step| {
         if step == LeaseStep::Locked {
-            fs::rename(
-                generations.join(only.as_str()),
-                generations.join(format!(".retired-{only}-0")),
+            rename_build(
+                &generations.join(only.as_str()),
+                &generations.join(format!(".retired-{only}-0")),
             )
             .unwrap();
         }

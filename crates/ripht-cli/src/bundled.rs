@@ -189,21 +189,39 @@ fn set_aside(store: &BuildStore<Validator>, id: &BuildId) -> Result<(), Box<Stor
         .map_err(|error| failed("open publication lock", &lock_path, error))?;
     lock.lock()
         .map_err(|error| failed("lock publication store", &lock_path, error))?;
-    // Another command may have repaired the build before this one got the lock.
+    // Another command may have repaired the build, or set it aside, before this one got the lock.
     let is_repaired = store
         .list(BuildVerificationMode::Full)?
         .builds
         .iter()
         .any(|build| build.id == *id && build.verification == Some(BuildVerification::Verified));
-    if is_repaired {
+    let path = store.build_path(id);
+    if is_repaired || fs::symlink_metadata(&path).is_err() {
         return Ok(());
     }
-    let path = store.build_path(id);
     let retired = (0..)
         .map(|sequence| path.with_file_name(format!(".retired-{id}-{sequence}")))
         .find(|retired| fs::symlink_metadata(retired).is_err())
         .expect("an unused name");
+    // Only the user who installed the build may do this, and the rename fails when it was needed.
+    #[cfg(unix)]
+    let _ = make_writable(&path);
     fs::rename(&path, &retired).map_err(|error| failed("set aside damaged build", &path, error))
+}
+
+/// Lets the owner write to `directory`: macOS 15 renames no directory without it.
+#[cfg(unix)]
+fn make_writable(directory: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = fs::symlink_metadata(directory)?;
+    // A symlink passes the new permissions on to its target.
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(permissions.mode() | 0o200);
+    fs::set_permissions(directory, permissions)
 }
 
 pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>> {
@@ -276,4 +294,35 @@ fn failure(error: &io::Error) -> Box<Problem> {
 
 fn unusable_store(error: &StoreError) -> Box<Problem> {
     Box::new(Problem::store(error).with_code(CliProblemCode::BundledPhpFailed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_build_that_another_command_set_aside_is_installed_again() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("worker"), "php").unwrap();
+        let accept: Validator = |_| Ok(());
+        let store = BuildStore::open(root.path().join("builds"), accept).unwrap();
+        store.install(&source).unwrap();
+        let set_aside = store.build_path(&BuildId::parse("a".repeat(64)).unwrap());
+        let results = std::cell::RefCell::new(vec![
+            Ok("installed"),
+            Err(Box::new(StoreError::Storage(
+                BuildPublicationStoreError::Io {
+                    operation: "read build",
+                    path: set_aside,
+                    source: io::ErrorKind::InvalidData.into(),
+                },
+            ))),
+        ]);
+
+        let installed = repairing(&store, || results.borrow_mut().pop().unwrap());
+
+        assert_eq!(installed.unwrap(), "installed");
+    }
 }

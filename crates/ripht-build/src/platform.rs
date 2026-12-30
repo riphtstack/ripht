@@ -1747,6 +1747,8 @@ mod tests {
             let sdk = tempfile::tempdir().unwrap();
             sdk_fixture(sdk.path());
             symlink("System", sdk.path().join("Current")).unwrap();
+            // Change times advance in steps of up to 10 ms on Linux.
+            std::thread::sleep(Duration::from_millis(20));
 
             let error = sdk_identity_with_hook(sdk.path(), || mutate(sdk.path())).unwrap_err();
 
@@ -1862,7 +1864,16 @@ mod tests {
         let tool = CapturedBuildTool::capture("compiler", &source).unwrap();
         let staged_directory = tool.inner.directory.path().to_path_buf();
         let displaced_directory = staged_directory.with_extension("displaced");
+        // macOS 15 renames no directory that its owner cannot write to.
+        tool.inner
+            .directory_file
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .unwrap();
         fs::rename(&staged_directory, &displaced_directory).unwrap();
+        tool.inner
+            .directory_file
+            .set_permissions(fs::Permissions::from_mode(0o500))
+            .unwrap();
         fs::create_dir(&staged_directory).unwrap();
         let marker = staged_directory.join("marker");
         fs::write(&marker, b"replacement").unwrap();

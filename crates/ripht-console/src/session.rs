@@ -2076,7 +2076,10 @@ mod tests {
         php.send(&config("inline"));
         php.receive();
         php.send(&nested_spinner("waiting"));
-        thread::sleep(Duration::from_millis(500));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while draws(&log).len() < 5 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         php.close();
         php.receive();
         finished(&outcome).unwrap().unwrap();
