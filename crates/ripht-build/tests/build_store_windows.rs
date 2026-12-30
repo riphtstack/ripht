@@ -467,12 +467,7 @@ fn gc_removes_an_unleased_frozen_generation() {
     assert_eq!(report.removed, std::slice::from_ref(&id));
     assert!(report.kept.is_empty(), "{report:?}");
     assert!(report.leftovers.is_empty(), "{report:?}");
-    assert_eq!(
-        fs::read_dir(fixture.path().join("builds/generations"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_eq!(fs::read_dir(store.root().join("by-id")).unwrap().count(), 0);
     assert!(matches!(
         store.lease_build(&id),
         Err(BuildStoreError::BuildMissing { build_id }) if build_id == id
