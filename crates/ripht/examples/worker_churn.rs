@@ -108,7 +108,8 @@ impl End {
 /// One request as its client saw it.
 struct Outcome {
     id: usize,
-    as_expected: bool,
+    /// The start of a response that is not the expected one.
+    unexpected: Option<String>,
     pid: Option<usize>,
     descriptors: Option<usize>,
     latency: Duration,
@@ -211,6 +212,11 @@ async fn churn(
     })
     .await
     .map_err(|_| "the probes missed their deadline, or the pool never became idle")??;
+    // The server closes a connection shortly after its client has the response.
+    let probed = Instant::now();
+    while host_descriptors()? > host_before && probed.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let host_after = host_descriptors()?;
     let ledger = ledger(&dir.join("ledger.log"), requests)?;
 
@@ -232,7 +238,10 @@ async fn churn(
             .iter()
             .filter(|outcome| End::of(outcome.id) == end)
             .collect();
-        let responses = ended.iter().filter(|outcome| outcome.as_expected).count();
+        let responses = ended
+            .iter()
+            .filter(|outcome| outcome.unexpected.is_none())
+            .count();
         let (_, _, entries) = end.expected();
         let totals: [usize; 3] =
             std::array::from_fn(|kind| ended.iter().map(|outcome| ledger[outcome.id][kind]).sum());
@@ -248,6 +257,14 @@ async fn churn(
                 totals[2]
             ),
         );
+    }
+    for outcome in &outcomes {
+        if let Some(response) = &outcome.unexpected {
+            println!(
+                "     request {} got this after {:.1?}: {response:?}",
+                outcome.id, outcome.latency
+            );
+        }
     }
     println!();
 
@@ -390,7 +407,8 @@ async fn hold(
         (end == End::Disconnect).then_some(fragment),
     )
     .await?;
-    let text = String::from_utf8_lossy(&response).to_lowercase();
+    let response = String::from_utf8_lossy(&response);
+    let text = response.to_lowercase();
     let status = text.get(9..12).and_then(|status| status.parse().ok());
     let header = |name: &str| {
         text.lines()
@@ -400,8 +418,8 @@ async fn hold(
 
     Ok(Outcome {
         id,
-        as_expected: status == Some(expected_status)
-            && String::from_utf8_lossy(&response).contains(fragment),
+        unexpected: (status != Some(expected_status) || !response.contains(fragment))
+            .then(|| response.chars().take(600).collect()),
         pid: header("x-worker-pid:"),
         descriptors: header("x-worker-descriptors:"),
         latency: started.elapsed(),

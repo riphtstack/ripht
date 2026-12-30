@@ -71,6 +71,8 @@ function hold(string $dir, string $id, string $end, string $shard, string $port)
     header("X-Worker-Descriptors: {$descriptors}");
 
     $orders = new PDO("sqlite:{$dir}/orders-{$shard}.sqlite", options: [PDO::ATTR_TIMEOUT => 1]);
+    // Waiting for a busy disk can take longer than the request timeout.
+    $orders->exec('PRAGMA synchronous = OFF');
     $orders->exec('CREATE TABLE IF NOT EXISTS orders (vendor TEXT NOT NULL)');
     $orders->exec('BEGIN IMMEDIATE');
     $orders->exec("INSERT INTO orders VALUES ('Cedar Cable')");
