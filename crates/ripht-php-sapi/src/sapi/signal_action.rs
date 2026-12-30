@@ -11,8 +11,9 @@ use std::sync::OnceLock;
 const HANDLED: [libc::c_int; 4] =
     [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
 
+// The signals a thread blocked before its fork began. It mirrors the signal mask the
+// system keeps for each thread.
 thread_local! {
-    /// The signals the forking thread blocked before.
     static BLOCKED: Cell<Option<libc::sigset_t>> = const { Cell::new(None) };
 }
 
@@ -46,7 +47,8 @@ pub fn signal_action(signal: libc::c_int) -> io::Result<libc::sigaction> {
 /// The OS error when there is no memory left to register this.
 #[doc(hidden)]
 pub fn hold_signals_while_forking() -> io::Result<()> {
-    /// `pthread_atfork` adds to a list of the process and removes nothing.
+    /// What `pthread_atfork` returned. It mirrors the process's one list of fork
+    /// handlers, which nothing is ever removed from.
     static REGISTERED: OnceLock<libc::c_int> = OnceLock::new();
 
     let error = *REGISTERED.get_or_init(|| {
