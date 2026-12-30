@@ -228,7 +228,7 @@ fn expire() {
                 .0;
             continue;
         }
-        let sent = signal(&table, i64::from(pid)) == Ok(Kill::Sent);
+        let sent = !has_ended(&table, pid) && signal(&table, i64::from(pid)) == Ok(Kill::Sent);
         if let Some(task) = table.tasks.get_mut(&pid) {
             task.timed_out = sent
                 && (task.deadline.is_some_and(|at| at <= now)
@@ -1038,6 +1038,26 @@ mod tests {
         let (pid, _stdin) = owned("exit 7");
 
         assert_eq!(reap(pid), Ok(Exit::Exited(7)));
+    }
+
+    /// Its exit code is also the one a killed child reports.
+    #[test]
+    fn a_child_that_exits_before_its_deadline_has_not_timed_out() {
+        let _globals = test_globals();
+        let (pid, _) = owned("exit 1");
+        let key = pid as u32;
+        let bound = Instant::now() + Duration::from_secs(10);
+        while !has_ended(&table(), key) && Instant::now() < bound {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        track(key, Some(Instant::now()), None).expect("ended child");
+        while table().tasks[&key].deadline.is_some() && Instant::now() < bound {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(table().tasks[&key].deadline, None);
+        assert_eq!(reap(pid), Ok(Exit::Exited(1)));
     }
 
     #[test]
