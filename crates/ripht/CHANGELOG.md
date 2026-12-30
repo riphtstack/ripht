@@ -284,9 +284,8 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   returns at once when asked for 0 bytes.
 - On Linux, `ripht_fd_poll` no longer returns early without an event after a
   process that the script forked with `pcntl_fork` has ended.
-- On macOS, a signal that reaches a `pcntl_fork` child of a program that called
-  `EngineProcess::observe_signals` right after the fork ends the child. It could
-  end the program instead, or neither.
+- On macOS, a signal sent right after `pcntl_fork` ends only the child. It could
+  end your program or a worker instead, or neither.
 - `ripht_net_connect` tries every address of a name, and
   `ripht_net_connect_result` names each one and why it failed. Before the
   connection is open it returns `connect_pending`.

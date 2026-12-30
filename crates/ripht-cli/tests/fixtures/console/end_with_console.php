@@ -51,7 +51,7 @@ $waitForStream = static function (): void {
     @stream_select($read, $write, $except, 30);
 };
 $endChild = static function () use ($startChild): void {
-    for ($count = 0; $count < 200; $count++) {
+    for ($count = 0; $count < 1_000; $count++) {
         $childId = $startChild();
         posix_kill($childId, SIGHUP);
         pcntl_waitpid($childId, $status);

@@ -23,6 +23,8 @@ mod compile_transform;
 pub mod config;
 mod executor;
 pub(crate) mod ffi;
+#[cfg(unix)]
+mod fork_signals;
 /// Registering native Rust functions, PHP classes, and startup hooks callable from PHP.
 pub mod native;
 pub(crate) mod native_functions;
@@ -47,7 +49,7 @@ pub(crate) use server_vars::{
 };
 #[cfg(unix)]
 #[doc(hidden)]
-pub use signal_action::{hold_signals_while_forking, signal_action};
+pub use signal_action::signal_action;
 
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
@@ -853,6 +855,9 @@ impl Engine {
     /// [`set_trace_patterns`](Self::set_trace_patterns) before the first
     /// request.
     ///
+    /// On macOS and Linux, signals that arrive while the process forks then wait
+    /// until the fork is complete.
+    ///
     /// # Errors
     ///
     /// Returns [`SapiError::ShutDown`] after [`Engine::shutdown`],
@@ -914,6 +919,13 @@ impl Engine {
                 .unwrap_or_default();
             let resolved = config.resolve()?;
             let resolved = RESOLVED_CONFIG.get_or_init(|| resolved);
+
+            #[cfg(unix)]
+            fork_signals::hold_signals_while_forking().map_err(|error| {
+                SapiError::InitializationFailed(format!(
+                    "signals could not be held back while forking: {error}"
+                ))
+            })?;
 
             let _environment_mask = if isolate_ini {
                 // SAFETY: The unsafe caller guarantees exclusive process

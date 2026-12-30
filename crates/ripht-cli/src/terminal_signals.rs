@@ -20,7 +20,7 @@ use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, sigaction, signal};
 use nix::unistd::{Pid, getpid, write};
-use ripht::advanced::execution::{hold_signals_while_forking, signal_action};
+use ripht::advanced::execution::signal_action;
 use ripht_console::session;
 
 /// How long the open consoles may take to give the terminal back.
@@ -138,7 +138,6 @@ fn watch_signals() {
 
 /// The console's thread blocks every signal, and a thread it starts does too.
 fn start_watcher() -> io::Result<Watcher> {
-    hold_signals_while_forking()?;
     let (mut woken, wake) = io::pipe()?;
     thread::Builder::new()
         .name("ripht-console-signals".to_owned())

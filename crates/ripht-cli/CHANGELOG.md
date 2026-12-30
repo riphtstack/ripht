@@ -208,9 +208,8 @@
 - `SIGTERM` right after `ripht serve` says that it listens ends it with status
   0. It could end with status 1.
 - A second Ctrl-C ends `ripht serve` while it starts a worker.
-- On macOS, a signal that reaches a `pcntl_fork` child of a `ripht run` script
-  right after the fork ends the child. It could end the script instead, or
-  neither.
+- On macOS, a signal sent right after `pcntl_fork` ends only the child. It could
+  end the script or the worker of `ripht serve` instead, or neither.
 - Ctrl-C and `SIGTERM` during the Composer check of `ripht serve`, `ripht
   doctor` and `ripht ext check` also end Composer and the programs in its
   process group, or in its job on Windows. A program that moved to a group or

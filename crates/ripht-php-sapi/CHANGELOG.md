@@ -131,6 +131,8 @@
   instead of ending the process.
 - Messages PHP logs outside a request, such as a startup warning about an
   extension it cannot load, reach stderr.
+- On macOS, a signal sent right after `pcntl_fork` ends only the child. It could
+  end the process that forked instead, or neither.
 - PHP's messages are recorded when stderr is closed, and also those logged after
   a fatal error in a `tracing` subscriber.
 - Decimal integer strings such as `"42"` returned from Rust are integer array
