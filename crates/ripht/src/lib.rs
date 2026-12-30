@@ -725,7 +725,7 @@ pub mod advanced {
 
         #[cfg(unix)]
         #[doc(hidden)]
-        pub use ripht_php_sapi::{hold_signals_while_forking, signal_action};
+        pub use ripht_php_sapi::signal_action;
 
         /// Native PHP function registration through the host's SAPI config.
         #[cfg(feature = "native")]

@@ -253,7 +253,7 @@ pub use sapi::{
 
 #[cfg(unix)]
 #[doc(hidden)]
-pub use sapi::{hold_signals_while_forking, signal_action};
+pub use sapi::signal_action;
 
 pub use execution::{
     AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,
