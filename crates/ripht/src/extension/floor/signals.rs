@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use libc::c_int;
 use ripht_host::process::events::ObservedSignal;
-use ripht_php_sapi::signal_action;
+use ripht_php_sapi::{hold_signals_while_forking, signal_action};
 
 use super::duplex::DuplexEndpoints;
 use super::endpoint::DuplexSocket;
@@ -657,6 +657,7 @@ pub(crate) fn observe(
         }
     };
     let mut setup = SignalSetup::new(write);
+    hold_signals_while_forking().map_err(ObserveError::Setup)?;
     setup.install(libc::SIGINT).map_err(ObserveError::Setup)?;
     setup.install(libc::SIGTERM).map_err(ObserveError::Setup)?;
 

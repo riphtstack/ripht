@@ -303,12 +303,9 @@ mod tests {
     #[test]
     fn a_damaged_build_that_another_command_set_aside_is_installed_again() {
         let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        fs::create_dir(&source).unwrap();
-        fs::write(source.join("worker"), "php").unwrap();
         let accept: Validator = |_| Ok(());
-        let store = BuildStore::open(root.path().join("builds"), accept).unwrap();
-        store.install(&source).unwrap();
+        let store = BuildStore::open(root.path(), accept).unwrap();
+        File::create(root.path().join(STORE_LOCK)).unwrap();
         let set_aside = store.build_path(&BuildId::parse("a".repeat(64)).unwrap());
         let results = std::cell::RefCell::new(vec![
             Ok("installed"),

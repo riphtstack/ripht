@@ -47,7 +47,7 @@ pub(crate) use server_vars::{
 };
 #[cfg(unix)]
 #[doc(hidden)]
-pub use signal_action::signal_action;
+pub use signal_action::{hold_signals_while_forking, signal_action};
 
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
