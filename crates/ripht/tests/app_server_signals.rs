@@ -279,7 +279,11 @@ while (is_file($root . '/run-to-end') && $mine > (int) file_get_contents($root .
         let server = Server::start_in_background(root, terminal, LOG_TO_A_FILE)?;
 
         server.signal_group(libc::SIGHUP)?;
-        thread::sleep(Duration::from_millis(5));
+        // A sleep can take 100 ms longer on macOS, and by then the server reloads.
+        let signaled = Instant::now();
+        while signaled.elapsed() < Duration::from_millis(5) {
+            std::hint::spin_loop();
+        }
         drop(window);
 
         wait_until("the server exits", || Ok(server.is_gone()))?;
