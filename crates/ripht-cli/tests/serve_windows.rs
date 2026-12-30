@@ -766,6 +766,38 @@ fn ctrl_break_drains_the_request_in_flight() {
     );
 }
 
+/// The warning about the unknown variable comes right before the check of the PHP
+/// build. A start that finished its check before Ctrl-Break arrived is repeated.
+#[test]
+fn ctrl_break_ends_a_start_during_its_build_check() {
+    const STARTS: usize = 5;
+
+    if !has_console() {
+        return;
+    }
+    let release = Release::new();
+    release.setup();
+
+    let stopped_during_check = (0..STARTS).any(|_| {
+        let mut server = Server::spawn_with(
+            &release,
+            &release.app(),
+            &[],
+            CREATE_NEW_PROCESS_GROUP,
+            &[("RIPHT_SERVE_WORKER", "4")],
+        );
+        server.wait_until_logged("server.variable_unknown");
+
+        server.ctrl_break();
+
+        let status = server.exit_within(DEADLINE);
+        assert_eq!(status.code(), Some(0), "{}", server.log());
+        !server.log().contains("server.build_checked")
+    });
+
+    assert!(stopped_during_check, "every start finished its check first");
+}
+
 #[test]
 fn a_second_ctrl_c_stops_at_once() {
     let release = Release::new();
@@ -1110,6 +1142,16 @@ impl Server {
     }
 
     fn spawn(release: &Release, app: &Path, options: &[&str], flags: u32) -> Self {
+        Self::spawn_with(release, app, options, flags, &[])
+    }
+
+    fn spawn_with(
+        release: &Release,
+        app: &Path,
+        options: &[&str],
+        flags: u32,
+        env: &[(&str, &str)],
+    ) -> Self {
         let address = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -1128,6 +1170,7 @@ impl Server {
             ])
             .arg(address.to_string())
             .args(options)
+            .envs(env.iter().copied())
             .creation_flags(flags)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1156,6 +1199,14 @@ impl Server {
             );
             thread::sleep(Duration::from_millis(50));
             response = get_within(self.address, "/", Duration::from_secs(2));
+        }
+    }
+
+    fn wait_until_logged(&self, event: &str) {
+        let deadline = Instant::now() + DEADLINE;
+        while !self.log().contains(event) {
+            assert!(Instant::now() < deadline, "no {event}\n{}", self.log());
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
