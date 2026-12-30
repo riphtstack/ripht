@@ -1870,6 +1870,10 @@ mod tests {
             .set_permissions(fs::Permissions::from_mode(0o700))
             .unwrap();
         fs::rename(&staged_directory, &displaced_directory).unwrap();
+        tool.inner
+            .directory_file
+            .set_permissions(fs::Permissions::from_mode(0o500))
+            .unwrap();
         fs::create_dir(&staged_directory).unwrap();
         let marker = staged_directory.join("marker");
         fs::write(&marker, b"replacement").unwrap();
