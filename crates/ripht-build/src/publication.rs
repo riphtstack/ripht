@@ -206,7 +206,7 @@ impl From<LicenseManifestError> for BuildPublicationInputsError {
 }
 
 /// Checks that `build_lock` and `license_manifest` record the same build-tool
-/// pin and the exact same sorted set of artifact names.
+/// pin and the same sorted set of runtime artifact names.
 ///
 /// Run this before validating the runtime profile and notice files on disk.
 pub fn ensure_build_publication_inputs(

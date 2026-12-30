@@ -1315,7 +1315,7 @@ fn validate_platform_directives(target_os: &str, directives: &[String]) -> Resul
 ///
 /// On macOS this ensures [`MACOS_REQUIRED_LINK_DIRECTIVES`] are present once
 /// each. On Windows this ensures [`WINDOWS_REQUIRED_LINK_DIRECTIVES`] plus
-/// additional system libraries (`secur32`, `crypt32`, `gdi32`, `userenv`)
+/// the system libraries in `WINDOWS_GENERATED_LINK_DIRECTIVES`
 /// omitted by `spc spc-config --libs` are present once each. Callers
 /// validating an existing plan must never mutate directives after
 /// reading them.
