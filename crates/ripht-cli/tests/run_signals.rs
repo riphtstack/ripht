@@ -678,6 +678,40 @@ fn a_pcntl_fork_child_signal_does_not_force_the_parent() {
     );
 }
 
+/// The signal reaches many of these children before the system has finished starting them.
+#[test]
+fn a_signal_right_after_a_fork_ends_only_the_child() {
+    let application = application(
+        r#"<?php
+            $survived = 0;
+            for ($round = 0; $round < 1_000; $round++) {
+                $pid = pcntl_fork();
+                // posix_kill(-1) would reach every process of the user.
+                $pid >= 0 || exit(1);
+                if ($pid === 0) {
+                    usleep(100_000);
+                    exit(0);
+                }
+                posix_kill($pid, $round % 2 === 0 ? SIGTERM : SIGINT);
+                pcntl_waitpid($pid, $status);
+                $survived += (int) !pcntl_wifsignaled($status);
+            }
+            echo "survived: $survived";
+        "#,
+    );
+    let output = ripht_run(application.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("ripht run runs");
+
+    assert_eq!(
+        (output.status.code(), text(&output.stdout).as_str()),
+        (Some(0), "survived: 0"),
+        "stderr {}",
+        text(&output.stderr)
+    );
+}
+
 // Consume the subscription acknowledgement before the test sends a signal.
 const OPEN_SIGNAL_ENDPOINT: &str = r#"<?php
     declare(strict_types=1);

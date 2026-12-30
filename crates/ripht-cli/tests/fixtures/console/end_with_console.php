@@ -51,10 +51,12 @@ $waitForStream = static function (): void {
     @stream_select($read, $write, $except, 30);
 };
 $endChild = static function () use ($startChild): void {
-    $childId = $startChild();
-    posix_kill($childId, SIGHUP);
-    pcntl_waitpid($childId, $status);
-    pcntl_wtermsig($status) === SIGHUP || exit(5);
+    for ($count = 0; $count < 200; $count++) {
+        $childId = $startChild();
+        posix_kill($childId, SIGHUP);
+        pcntl_waitpid($childId, $status);
+        pcntl_wtermsig($status) === SIGHUP || exit(5);
+    }
 };
 $waitForChildren = static function () use ($startChild): void {
     touch('stop');
