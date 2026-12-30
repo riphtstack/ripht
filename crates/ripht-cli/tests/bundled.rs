@@ -462,11 +462,8 @@ fn use_replaces_a_damaged_build_of_this_release() {
     assert_eq!(kept, [build]);
 }
 
-#[cfg(unix)]
 #[test]
 fn use_leaves_the_target_of_a_linked_build_alone() {
-    use std::os::unix::fs::PermissionsExt;
-
     let release = Release::new(true);
     let runtime = release.root.path().join("runtime");
     let id = release.install_default(PHP_VERSION, &runtime);
