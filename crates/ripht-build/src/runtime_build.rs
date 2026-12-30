@@ -291,7 +291,7 @@ pub enum BuildTreeError {
     /// with one link, or is larger than a build lock can be.
     #[cfg(windows)]
     #[displaydoc(
-        "PHP prefix file {path} is not a regular file of at most {MAX_PROVENANCE_BYTES} bytes"
+        "PHP prefix file {path} is not a regular file of at most {MAX_PROVENANCE_BYTES:} bytes"
     )]
     PrefixFileUnsafe {
         /// The refused file.

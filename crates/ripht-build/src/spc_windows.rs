@@ -117,7 +117,7 @@ pub fn record_static_php_cli_windows_provenance(
 #[non_exhaustive]
 pub enum StaticPhpCliWindowsProvenanceError {
     /// The recipe targets something other than 64-bit Windows MSVC.
-    #[displaydoc("a Windows PHP prefix targets {WINDOWS_TARGET}, not {triple}")]
+    #[displaydoc("a Windows PHP prefix targets {WINDOWS_TARGET:}, not {triple}")]
     UnsupportedTarget {
         /// The recipe's target.
         triple: String,

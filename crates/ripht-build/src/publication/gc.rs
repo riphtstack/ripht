@@ -668,19 +668,24 @@ pub(super) fn retire_damaged_build(
     let retired = next_retired_name(&builds, &path, id)?;
     let build = path.join(id.as_str());
     let name = OsStr::new(id.as_str());
-    let entry = open_child_directory(&builds, name, &build)?;
-    // macOS requires write access to rename a directory.
-    #[cfg(unix)]
-    {
-        let file = directory_sync::readable_directory(&entry)
-            .map_err(|error| io_error("open damaged build", &build, error))?;
-        let permissions = file
-            .metadata()
-            .map_err(|error| io_error("inspect damaged build", &build, error))?
-            .permissions();
-        let _ = file.set_permissions(fs::Permissions::from_mode(permissions.mode() | 0o200));
+    let metadata = builds
+        .symlink_metadata(name)
+        .map_err(|error| io_error("inspect damaged build", &build, error))?;
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        let entry = open_child_directory(&builds, name, &build)?;
+        // macOS requires write access to rename a directory.
+        #[cfg(unix)]
+        {
+            let file = directory_sync::readable_directory(&entry)
+                .map_err(|error| io_error("open damaged build", &build, error))?;
+            let permissions = file
+                .metadata()
+                .map_err(|error| io_error("inspect damaged build", &build, error))?
+                .permissions();
+            let _ = file.set_permissions(fs::Permissions::from_mode(permissions.mode() | 0o200));
+        }
+        verify_opened_directory(&builds, name, &build, &entry, "damaged build")?;
     }
-    verify_opened_directory(&builds, name, &build, &entry, "damaged build")?;
     builds
         .rename(name, &builds, &retired)
         .map_err(|error| io_error("set aside damaged build", &build, error))?;

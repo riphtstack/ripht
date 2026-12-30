@@ -705,9 +705,7 @@ where
         let generation_path = self.build_path(&generation);
         let mut generation_exists = path_exists(&generation_path)?;
         if generation_exists {
-            ensure_directory(&generation_path, "PHP build must be a directory")?;
-            validate_tree_shape(&generation_path)?;
-            match self.validate(&generation_path) {
+            match self.validate_existing_build(&generation_path) {
                 Ok(actual) if actual == generation => {
                     if validate_tree_frozen(&generation_path).is_err()
                         && self.freeze_generation(&generation)? != generation
@@ -719,7 +717,11 @@ where
                         .into());
                     }
                 }
-                Ok(_) | Err(BuildPublicationError::Validation { .. }) if repair => {
+                Ok(_)
+                | Err(BuildPublicationError::Validation { .. })
+                | Err(BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath {
+                    ..
+                })) if repair => {
                     self.verify_lock_binding()?;
                     gc::retire_damaged_build(&self.root, &self.directory, &generation)?;
                     generation_exists = false;
@@ -1140,6 +1142,15 @@ where
         }
 
         Ok(Some(generation))
+    }
+
+    fn validate_existing_build(
+        &mut self,
+        path: &Path,
+    ) -> Result<BuildId, BuildPublicationError<E>> {
+        ensure_directory(path, "PHP build must be a directory")?;
+        validate_tree_shape(path)?;
+        self.validate(path)
     }
 
     fn validate(&mut self, path: &Path) -> Result<BuildId, BuildPublicationError<E>> {
