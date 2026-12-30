@@ -190,8 +190,9 @@ static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
 
 /// How long a wait outlasts the run's time: long enough that PHP's timer has fired, so
 /// PHP raises its error when the native returns, and that the host responded to the client
-/// itself, and far shorter than the hard timeout that ends the process.
-const TIMER_MARGIN: Duration = Duration::from_millis(50);
+/// itself, and far shorter than the hard timeout that ends the process. macOS fires the
+/// timers of a background process about 100 ms late.
+const TIMER_MARGIN: Duration = Duration::from_millis(200);
 
 /// How long a wait in this run may take: until `max_execution_time` ran out or until
 /// the deadline the host set, whichever comes first. PHP cannot interrupt a native

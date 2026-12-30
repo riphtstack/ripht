@@ -10,6 +10,12 @@
 - `ripht::command::run_if_named_php` runs PHP when your program is started under
   the name `php`. Call it first in `main`.
 
+### Fixed
+
+- On macOS, PHP raises its `max_execution_time` error as soon as a wait such as
+  `ripht_fd_poll(null)` returns in a background program too. It could come up to
+  0.1 seconds later, after more of the script had run.
+
 ## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
