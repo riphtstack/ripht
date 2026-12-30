@@ -71,9 +71,30 @@ impl TempDirectory {
     }
 
     /// Removes the directory, with read-only trees in it.
+    #[cfg(unix)]
     pub fn remove(&self) -> io::Result<()> {
         make_tree_writable(&self.0)?;
         fs::remove_dir_all(&self.0)
+    }
+
+    /// Removes the directory, with read-only trees in it. Tries for up to 5 seconds
+    /// while another process has something in it open.
+    #[cfg(windows)]
+    pub fn remove(&self) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match make_tree_writable(&self.0).and_then(|()| fs::remove_dir_all(&self.0)) {
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed())
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
+            }
+        }
     }
 }
 
