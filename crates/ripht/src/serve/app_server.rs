@@ -1847,9 +1847,15 @@ mod start_error_tests {
 /// Rolling workers when watched files change.
 #[cfg(feature = "watch")]
 mod reload {
+    #[cfg(target_os = "macos")]
+    use std::collections::BTreeMap;
     use std::collections::BTreeSet;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc as std_mpsc;
+    #[cfg(target_os = "macos")]
+    use std::time::SystemTime;
     use std::time::{Duration, Instant};
 
     use ripht_host::watch::{
@@ -1871,8 +1877,7 @@ mod reload {
     }
 
     struct Running {
-        /// What the watcher watches.
-        paths: Vec<PathBuf>,
+        changes: Changes,
         events: mpsc::UnboundedReceiver<Event>,
         /// Dropping it ends the thread that owns the watcher.
         watcher: std_mpsc::Sender<()>,
@@ -1895,13 +1900,13 @@ mod reload {
                 .into_iter()
                 .map(|path| ripht_php_sapi::php_path(&root.join(path)).into_owned())
                 .collect();
-            let watched = paths.clone();
+            let changes = Changes::new(&paths);
             let (events_tx, events) = mpsc::unbounded_channel();
             let (watcher, stop) = std_mpsc::channel();
             let (registered_tx, registered) = std_mpsc::channel();
             std::thread::Builder::new()
                 .name("ripht-reload-watch".to_owned())
-                .spawn(move || own_watcher(watched, events_tx, &registered_tx, &stop))
+                .spawn(move || own_watcher(paths, events_tx, &registered_tx, &stop))
                 .map_err(ServeError::io)?;
             registered
                 .recv()
@@ -1921,7 +1926,7 @@ mod reload {
 
             Ok(Self {
                 running: Some(Running {
-                    paths,
+                    changes,
                     events,
                     watcher,
                     request,
@@ -1940,7 +1945,7 @@ mod reload {
 
     impl Running {
         async fn roll_on_change(mut self, control: HostControl) {
-            let mut changes = Changes::new();
+            let mut changes = self.changes;
             let mut starts = Starts::new();
             let stopped = control.wait();
             tokio::pin!(stopped);
@@ -1950,7 +1955,7 @@ mod reload {
                 tokio::select! {
                     _ = &mut stopped => break,
                     event = self.events.recv() => match event {
-                        Some(Ok(event)) => changes.record(event, &self.paths),
+                        Some(Ok(event)) => changes.record(event),
                         Some(Err(error)) => tracing::warn!(
                             target: "ripht::server",
                             event = "server.reload_watch_failed",
@@ -1960,8 +1965,7 @@ mod reload {
                         None => break,
                     },
                     () = sleep_until(due), if due.is_some() => {
-                        let changed = !changes.batcher.is_empty();
-                        if changed && !starts.need_reload(changes.began, changes.finish()) {
+                        if !changes.batcher.is_empty() && !changes.finish(&mut starts) {
                             continue;
                         }
                         let began = Instant::now();
@@ -1986,18 +1990,52 @@ mod reload {
         batcher: Batcher,
         began: Instant,
         created: BTreeSet<PathBuf>,
+        #[cfg(target_os = "macos")]
+        registered: SystemTime,
+        #[cfg(target_os = "macos")]
+        roots: BTreeMap<PathBuf, (u64, u64)>,
     }
 
     impl Changes {
-        fn new() -> Self {
+        fn new(watched: &[PathBuf]) -> Self {
+            #[cfg(not(target_os = "macos"))]
+            let _ = watched;
+            #[cfg(target_os = "macos")]
+            let roots = {
+                let mut roots = BTreeMap::new();
+                for path in watched {
+                    if let Ok(metadata) = path.symlink_metadata()
+                        && metadata.is_dir()
+                    {
+                        roots.insert(path.clone(), (metadata.dev(), metadata.ino()));
+                    }
+                }
+                roots
+            };
             Self {
                 batcher: Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH),
                 began: Instant::now(),
                 created: BTreeSet::new(),
+                #[cfg(target_os = "macos")]
+                registered: SystemTime::now(),
+                #[cfg(target_os = "macos")]
+                roots,
             }
         }
 
-        fn record(&mut self, event: FilesystemEvent, watched: &[PathBuf]) {
+        // FSEvents can report an existing directory's creation after its children change.
+        #[cfg(target_os = "macos")]
+        fn predates_watch(&self, path: &Path, created: bool) -> bool {
+            let Ok(metadata) = path.symlink_metadata() else {
+                return false;
+            };
+            if metadata.is_dir() {
+                return created && self.roots.get(path) == Some(&(metadata.dev(), metadata.ino()));
+            }
+            changed_before(&metadata, self.registered)
+        }
+
+        fn record(&mut self, event: FilesystemEvent) {
             // Linux reports every open, including a request reading a watched file.
             if event.kind == FilesystemEventKind::Accessed && !event.needs_rescan {
                 return;
@@ -2006,28 +2044,56 @@ mod reload {
             if self.batcher.is_empty() {
                 self.began = now;
             }
-            // A watcher that lost events can no longer name the file.
-            let paths = match event.needs_rescan && event.paths.is_empty() {
-                true => watched.to_vec(),
-                false => event.paths,
-            };
-            if event.kind == FilesystemEventKind::Created {
-                self.created.extend(paths.iter().cloned());
+            if event.needs_rescan {
+                self.batcher.request_rescan(now);
+                return;
             }
-            for path in paths {
+            if event.kind == FilesystemEventKind::Created {
+                self.created.extend(event.paths.iter().cloned());
+            }
+            for path in event.paths {
+                // FSEvents can pair a creation from before registration with a new deletion.
+                #[cfg(target_os = "macos")]
+                if event.kind == FilesystemEventKind::Deleted {
+                    self.created.remove(&path);
+                }
                 self.batcher.record(path, ChangeKind::Changed, now);
             }
         }
 
-        /// The changed files, without the temporary ones that came and went.
-        fn finish(&mut self) -> BTreeSet<PathBuf> {
+        /// Whether the finished batch requires a worker reload.
+        fn finish(&mut self, starts: &mut Starts) -> bool {
+            let batch = self.batcher.finish();
             let created = std::mem::take(&mut self.created);
-            let changes = self.batcher.finish().changes.into_iter();
-            changes
-                .map(|change| change.path)
-                .filter(|path| path.exists() || !created.contains(path))
-                .collect()
+            // A lost edit can leave its directory's timestamps unchanged.
+            if batch.needs_rescan {
+                return true;
+            }
+            // A temporary file's rename can arrive in a later batch than its creation.
+            let mut files = BTreeSet::new();
+            for change in batch.changes {
+                let path = change.path;
+                let was_created = created.contains(&path);
+                #[cfg(target_os = "macos")]
+                if self.predates_watch(&path, was_created) {
+                    continue;
+                }
+                if was_created && !path.exists() {
+                    self.created.insert(path);
+                } else {
+                    files.insert(path);
+                }
+            }
+            starts.need_reload(self.began, files)
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn changed_before(metadata: &std::fs::Metadata, before: SystemTime) -> bool {
+        let changed = Duration::new(metadata.ctime() as u64, metadata.ctime_nsec() as u32);
+        before
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .is_ok_and(|time| changed <= time)
     }
 
     /// What changed while the workers started: a file someone saved, which they
@@ -2035,6 +2101,8 @@ mod reload {
     /// second kind would never end.
     struct Starts {
         ended: Instant,
+        #[cfg(target_os = "macos")]
+        ready_at: SystemTime,
         took: Duration,
         /// The files that changed during the last start.
         changed: BTreeSet<PathBuf>,
@@ -2050,6 +2118,8 @@ mod reload {
         fn new() -> Self {
             Self {
                 ended: Instant::now(),
+                #[cfg(target_os = "macos")]
+                ready_at: SystemTime::now(),
                 took: Duration::ZERO,
                 changed: BTreeSet::new(),
                 changed_before: BTreeSet::new(),
@@ -2060,6 +2130,10 @@ mod reload {
 
         fn end(&mut self, began: Instant) {
             self.ended = Instant::now();
+            #[cfg(target_os = "macos")]
+            {
+                self.ready_at = SystemTime::now();
+            }
             self.took = self.ended - began;
             self.recurring.retain(|file| self.changed.contains(file));
             if self
@@ -2072,20 +2146,33 @@ mod reload {
             self.changed_before = std::mem::take(&mut self.changed);
         }
 
+        #[cfg(target_os = "macos")]
+        fn changed_before_ready(&self, path: &Path) -> bool {
+            path.symlink_metadata()
+                .is_ok_and(|metadata| changed_before(&metadata, self.ready_at))
+        }
+
         /// Whether the workers need another start now for `files`, whose first
         /// change was seen at `began`.
         fn need_reload(&mut self, began: Instant, files: BTreeSet<PathBuf>) -> bool {
-            // The watcher reports a change a moment after it happened.
+            if files.is_empty() {
+                return false;
+            }
             let during_start = began <= self.ended + QUIET_WINDOW;
+            // FSEvents can deliver a write well after the workers are ready.
+            #[cfg(target_os = "macos")]
+            let during_start =
+                during_start || files.iter().all(|file| self.changed_before_ready(file));
             let repeated = during_start && files.is_subset(&self.changed_before);
             let recurring = files.is_subset(&self.recurring);
             let waiting = self.quiet_at.is_some();
+            let reported = files.is_subset(&self.changed);
             if during_start {
                 self.changed.extend(files.iter().cloned());
             }
 
             if during_start && recurring && !waiting {
-                if !files.is_empty() {
+                if !reported {
                     let files = named(&files);
                     tracing::warn!(
                         target: "ripht::server",
@@ -2187,35 +2274,171 @@ mod reload {
 
         #[test]
         fn a_read_is_not_a_change_and_a_write_is() {
-            let mut changes = Changes::new();
+            let mut changes = Changes::new(&[]);
 
-            changes.record(changed(FilesystemEventKind::Accessed, "web.php"), &[]);
+            changes.record(changed(FilesystemEventKind::Accessed, "web.php"));
             assert!(changes.batcher.is_empty());
 
-            changes.record(changed(FilesystemEventKind::WriteClosed, "web.php"), &[]);
-            assert_eq!(changes.finish(), files(&["web.php"]));
+            changes.record(changed(FilesystemEventKind::WriteClosed, "web.php"));
+            let mut starts = Starts::new();
+            assert!(changes.finish(&mut starts));
+            assert_eq!(starts.changed, files(&["web.php"]));
         }
 
         #[test]
         fn a_file_that_came_and_went_is_not_a_change_and_a_deleted_one_is() {
-            let mut changes = Changes::new();
+            let mut changes = Changes::new(&[]);
 
-            changes.record(changed(FilesystemEventKind::Created, "cache.tmp"), &[]);
-            changes.record(changed(FilesystemEventKind::Renamed, "cache.tmp"), &[]);
-            changes.record(changed(FilesystemEventKind::Deleted, "web.php"), &[]);
+            changes.record(changed(FilesystemEventKind::Created, "cache.tmp"));
+            changes.record(changed(FilesystemEventKind::Renamed, "cache.tmp"));
+            changes.record(changed(FilesystemEventKind::Deleted, "web.php"));
 
-            assert_eq!(changes.finish(), files(&["web.php"]));
+            let mut starts = Starts::new();
+            assert!(changes.finish(&mut starts));
+            assert_eq!(starts.changed, files(&["web.php"]));
         }
 
         #[test]
-        fn lost_events_change_every_watched_directory() {
-            let mut changes = Changes::new();
-            let mut lost = FilesystemEvent::new(FilesystemEventKind::Other, Vec::new());
-            lost.needs_rescan = true;
+        fn a_temporary_file_can_disappear_before_its_rename_is_reported() {
+            let mut changes = Changes::new(&[]);
+            changes.record(changed(FilesystemEventKind::Created, "cache.tmp"));
+            assert!(!changes.finish(&mut Starts::new()));
+            changes.record(changed(FilesystemEventKind::Renamed, "cache.tmp"));
+            changes.record(changed(FilesystemEventKind::Changed, "cache.tmp"));
+            changes.record(changed(FilesystemEventKind::Renamed, "cache.php"));
+            let mut starts = Starts::new();
+            assert!(changes.finish(&mut starts));
+            assert_eq!(starts.changed, files(&["cache.php"]));
+        }
 
-            changes.record(lost, &[PathBuf::from("routes"), PathBuf::from("config")]);
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_delayed_creation_cannot_hide_a_deletion() {
+            let directory = tempfile::tempdir().unwrap();
+            let routes = directory.path().join("routes.php");
 
-            assert_eq!(changes.finish(), files(&["config", "routes"]));
+            for separate_batches in [true, false] {
+                std::fs::write(&routes, "routes").unwrap();
+                let mut changes = Changes::new(&[directory.path().to_path_buf()]);
+                let mut starts = Starts::new();
+                std::fs::remove_file(&routes).unwrap();
+                changes.record(changed(FilesystemEventKind::Created, &routes));
+                if separate_batches {
+                    assert!(!changes.finish(&mut starts));
+                }
+                changes.record(changed(FilesystemEventKind::Deleted, &routes));
+                changes.record(changed(FilesystemEventKind::Changed, &routes));
+                assert!(changes.finish(&mut starts));
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_late_edit_uses_the_wall_clock_at_readiness() {
+            let directory = tempfile::tempdir().unwrap();
+            let routes = directory.path().join("routes.php");
+            let mut starts = Starts::new();
+            std::fs::write(&routes, "routes").unwrap();
+            starts.ended = Instant::now();
+            assert!(!starts.changed_before_ready(&routes));
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_late_creation_before_registration_does_not_start_workers_again() {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let routes = root.join("routes.php");
+            std::fs::write(&routes, "first").unwrap();
+            let mut changes = Changes::new(&[root.to_path_buf()]);
+            let cache = root.join("cache.php");
+            std::fs::write(&cache, "cache").unwrap();
+            let mut starts = Starts::new();
+
+            for path in [root, routes.as_path()] {
+                changes.record(changed(FilesystemEventKind::Created, path));
+                changes.record(changed(FilesystemEventKind::Changed, path));
+            }
+            assert!(!changes.finish(&mut starts));
+            changes.record(changed(FilesystemEventKind::Changed, &routes));
+            assert!(!changes.finish(&mut starts));
+            changes.record(changed(FilesystemEventKind::Renamed, cache));
+            assert!(changes.finish(&mut starts));
+            starts.end(Instant::now());
+            std::fs::write(&routes, "second").unwrap();
+            changes.record(changed(FilesystemEventKind::Created, &routes));
+            changes.record(changed(FilesystemEventKind::Changed, &routes));
+            assert!(changes.finish(&mut starts));
+            starts.end(Instant::now());
+            std::fs::remove_file(&routes).unwrap();
+            changes.record(changed(FilesystemEventKind::Deleted, routes));
+            changes.began = starts.ended + LONGEST_BATCH;
+            assert!(changes.finish(&mut starts));
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_late_notification_still_identifies_a_write_during_startup() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("cache.php");
+            let cache = BTreeSet::from([path.clone()]);
+            std::fs::write(&path, "cache").unwrap();
+            let mut starts = Starts::new();
+            let late = starts.ended + LONGEST_BATCH;
+            assert!(!starts.need_reload(late, BTreeSet::new()));
+            assert!(starts.need_reload(late, cache.clone()));
+            std::fs::write(&path, "second").unwrap();
+            starts.end(starts.ended);
+            assert!(!starts.need_reload(late, cache.clone()));
+            std::fs::write(&path, "third").unwrap();
+            starts.end(starts.quiet_at.unwrap());
+
+            let log = directory.path().join("reload.log");
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(std::fs::File::create(&log).unwrap())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(!starts.need_reload(late, cache.clone()));
+                assert!(!starts.need_reload(late, cache.clone()));
+            });
+            let warnings = std::fs::read_to_string(log).unwrap();
+            assert_eq!(warnings.matches("reload.file_ignored").count(), 1);
+            assert!(starts.quiet_at.is_none());
+            std::fs::write(&path, "an edit after startup").unwrap();
+            assert!(starts.need_reload(late, cache));
+        }
+
+        #[test]
+        fn every_rescan_reloads_when_a_child_is_edited_in_place() {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let file = root.join("routes.php");
+            std::fs::write(&file, "first").unwrap();
+            let modified = root.metadata().unwrap().modified().unwrap();
+            let mut changes = Changes::new(&[]);
+            let mut starts = Starts::new();
+
+            for (content, mut event) in [
+                (
+                    "one",
+                    FilesystemEvent::new(FilesystemEventKind::Other, Vec::new()),
+                ),
+                ("two", changed(FilesystemEventKind::Changed, root)),
+                ("three", changed(FilesystemEventKind::Accessed, root)),
+            ] {
+                std::fs::write(&file, content).unwrap();
+                assert_eq!(root.metadata().unwrap().modified().unwrap(), modified);
+                #[cfg(target_os = "macos")]
+                assert!(starts.changed_before_ready(root));
+                event.needs_rescan = true;
+                changes.record(event);
+                changes.began = starts.ended + LONGEST_BATCH;
+                assert!(changes.batcher.next_deadline().is_some());
+                assert!(changes.finish(&mut starts));
+                assert!(starts.changed.is_empty());
+                assert!(changes.batcher.is_empty());
+                starts.end(Instant::now());
+            }
         }
 
         #[test]
