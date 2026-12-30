@@ -198,6 +198,10 @@ jobs:
         shell: pwsh
         run: cargo clippy --locked -p ripht --no-default-features --features terminal --all-targets -- -D warnings
 
+      - name: Lint the facade with its default features
+        shell: pwsh
+        run: cargo clippy --locked -p ripht --all-targets -- -D warnings
+
       - name: Check the facade with native functions
         shell: pwsh
         run: cargo check --locked -p ripht --features native
