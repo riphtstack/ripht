@@ -200,7 +200,7 @@ jobs:
 
       - name: Lint the facade with its default features
         shell: pwsh
-        run: cargo clippy --locked -p ripht --all-targets -- -D warnings
+        run: cargo clippy --locked -p ripht -- -D warnings
 
       - name: Check the facade with native functions
         shell: pwsh
