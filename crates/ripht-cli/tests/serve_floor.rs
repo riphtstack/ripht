@@ -1142,7 +1142,8 @@ fn serve_drains_once_when_its_terminal_closes() {
         (200, b"request finished".to_vec())
     );
     assert!(exit_within(&mut server.child, EXIT_BOUND).success());
-    assert_eq!(server.signal(true, 0), -1, "a process outlived ripht serve");
+    let group = libc::pid_t::try_from(server.child.id()).expect("pid fits pid_t");
+    assert!(group_ends(group), "a process outlived ripht serve");
 }
 
 /// People press Ctrl-C and close the window right away.

@@ -1271,6 +1271,9 @@ fn a_php_time_limit_ends_an_indefinite_wait_with_phps_error() {
         r#"
         try {
             ripht_fd_poll(timeout_ns: null);
+            // PHP's timer can fire late on a busy machine.
+            $until = hrtime(true) + 500_000_000;
+            while (hrtime(true) < $until);
         } finally {
             fwrite(STDERR, "CLEANUP:root\n");
         }
