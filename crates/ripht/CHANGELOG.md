@@ -12,9 +12,10 @@
 
 ### Fixed
 
-- On macOS, PHP raises its `max_execution_time` error as soon as a wait such as
-  `ripht_fd_poll(null)` returns in a background program too. It could come up to
-  0.1 seconds later, after more of the script had run.
+- On macOS, a program that runs in the background also gets PHP's
+  `max_execution_time` error as soon as a wait such as `ripht_fd_poll(null)`
+  returns. Before, the error could come up to 0.1 seconds later, after more of
+  the script had run.
 
 ## [0.4.0-beta.14] - 2026-12-29
 
