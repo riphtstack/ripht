@@ -19,6 +19,8 @@ branches are unzipped the same way install.ps1 lays them out. Then:
                              sha256 in ripht-runtime.json; store paths stay under 248
     ripht composer           runs an @php script on the release's PHP and ends with its code
     ripht serve              a sample app answers 200
+    ripht use                installs the prefix zip from a local server, and
+                             ripht doctor --cargo then passes in that project
     NOTICE                   names ripht.exe, runtime/prefix/ and the prefix zip
     the prefix zip           holds php8embed.lib, the headers and the link plan
     iconv                    UTF-8 to ISO-8859-1 and back, and an ISO-8859-1 document
@@ -183,6 +185,38 @@ try {
 }
 Assert-That ($body -ceq "served $Php") "ripht serve answers 200 with the app's output (got '$body')"
 if ($body -cne "served $Php") { Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "serve-$Php.err") -ErrorAction SilentlyContinue | Write-Host }
+
+$branch = ($Php -split '\.')[0..1] -join '.'
+$served = Join-Path $env:RUNNER_TEMP "served-$Php"
+$crate = Join-Path $env:RUNNER_TEMP "crate-$Php"
+New-Item -ItemType Directory -Force -Path $served, (Join-Path $crate 'src') | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $served "v$version") -Target $Dist | Out-Null
+Set-Content -LiteralPath (Join-Path $crate 'Cargo.toml') -Value "[package]`nname = `"cedar-web`"`nversion = `"0.0.0`"`nedition = `"2024`"" -Encoding utf8NoBOM
+Set-Content -LiteralPath (Join-Path $crate 'src\main.rs') -Value 'fn main() {}' -Encoding utf8NoBOM
+Set-Content -LiteralPath (Join-Path $crate 'ripht.toml') -Value '' -Encoding utf8NoBOM
+Set-Content -LiteralPath (Join-Path $riphtHome 'config.toml') -Value "[release]`nbase_url = 'http://127.0.0.1:$port'" -Encoding utf8NoBOM
+$useErr = Join-Path $env:RUNNER_TEMP "use-$Php.err"
+$files = Start-Process -FilePath python -ArgumentList @('-m', 'http.server', $port, '--bind', '127.0.0.1', '--directory', "`"$served`"") -PassThru -NoNewWindow `
+    -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP "files-$Php.out") -RedirectStandardError (Join-Path $env:RUNNER_TEMP "files-$Php.err")
+try {
+    foreach ($attempt in 1..60) {
+        try { Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/v$version/SHA256SUMS" -TimeoutSec 5 | Out-Null; break }
+        catch { Start-Sleep -Milliseconds 500 }
+    }
+    $use = Start-Process -FilePath $riphtExe -ArgumentList @('use', $branch) -WorkingDirectory $crate -PassThru -NoNewWindow `
+        -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP "use-$Php.out") -RedirectStandardError $useErr
+    $null = $use.Handle # Without it, ExitCode stays empty.
+    $ended = $use.WaitForExit(180000)
+    if (-not $ended) { Stop-Process -Id $use.Id -Force }
+} finally {
+    Stop-Process -Id $files.Id -Force
+}
+Assert-That ($ended -and $use.ExitCode -eq 0) "ripht use $branch installs the release's prefix zip ($(Get-Content -Raw -LiteralPath $useErr))"
+Push-Location -LiteralPath $crate
+$doctor = Invoke-Program $riphtExe @('doctor', '--cargo')
+Pop-Location
+Assert-That ($doctor.Code -eq 0) "ripht doctor --cargo passes after ripht use ($($doctor.Text))"
+Remove-Item -LiteralPath (Join-Path $riphtHome 'config.toml')
 Remove-Item Env:RIPHT_HOME
 
 $notice = Get-Content -Raw -LiteralPath (Join-Path $release 'NOTICE')
@@ -196,7 +230,6 @@ foreach ($file in 'lib\php8embed.lib', 'lib\ripht-link-plan.json', 'include\php\
     Assert-That (Test-Path -LiteralPath (Join-Path $prefix $file) -PathType Leaf) "the prefix zip holds $file"
 }
 
-$branch = ($Php -split '\.')[0..1] -join '.'
 & (Join-Path $PSScriptRoot '..\windows-php\smoke.ps1') -Ripht $riphtExe -Prefix $prefix -CraftFile (Join-Path $PSScriptRoot "..\windows-php\craft.windows-$branch.yml")
 Assert-That ($LASTEXITCODE -eq 0) 'smoke.ps1 passes against the installed ripht.exe'
 

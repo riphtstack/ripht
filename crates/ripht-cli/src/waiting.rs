@@ -19,12 +19,19 @@ pub(crate) fn announce_store_wait(store: &Path) {
 }
 
 /// Locks `file`. When another command holds it, `announces` says whether to tell
-/// the user.
+/// the user. Windows waits forever for a lock that `file` already holds, so this
+/// takes it once.
 pub(crate) fn lock(file: &File, announces: bool) -> io::Result<()> {
-    if announces && matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
-        announce();
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => {
+            if announces {
+                announce();
+            }
+            file.lock()
+        }
+        Err(TryLockError::Error(error)) => Err(error),
     }
-    file.lock()
 }
 
 fn announce() {
@@ -38,4 +45,24 @@ fn announce() {
             "Waiting for another Ripht command to finish changing your PHP builds..."
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::lock;
+
+    #[test]
+    fn a_free_lock_is_taken_without_waiting() {
+        let (taken, waiting) = mpsc::channel();
+        thread::spawn(move || {
+            let file = tempfile::tempfile().unwrap();
+            taken.send(lock(&file, true).is_ok()).unwrap();
+        });
+
+        assert_eq!(waiting.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
 }
