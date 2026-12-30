@@ -88,20 +88,17 @@ pub(super) fn classify_generation(
         Err(source) => return Err(io_error("inspect generation directory", path, source)),
     }
 
-    match validate_tree_shape(path) {
-        Ok(()) => {}
-        Err(error) if is_not_found(&error) => return Ok(None),
-        Err(error) => {
-            return Ok(Some(BuildState::Damaged {
-                reason: error.to_string(),
-            }));
-        }
-    }
-
+    // A frozen tree also passes the shape checks. A writable tree can still be damaged.
     match validate_tree_frozen(path) {
         Ok(()) => Ok(Some(BuildState::Ready)),
         Err(error) if is_not_found(&error) => Ok(None),
-        Err(_) => Ok(Some(BuildState::Publishing)),
+        Err(_) => match validate_tree_shape(path) {
+            Ok(()) => Ok(Some(BuildState::Publishing)),
+            Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Ok(Some(BuildState::Damaged {
+                reason: error.to_string(),
+            })),
+        },
     }
 }
 
