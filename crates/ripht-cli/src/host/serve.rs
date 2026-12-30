@@ -187,15 +187,35 @@ fn run_serve(
             unknown_variable_warning(&variable)
         );
     }
+    let mut reload_once_started = false;
+    let check = runtime.spawn_blocking({
+        let config = config.clone();
+        let selected = build.map(|build| (build.store().to_owned(), build.build_id().clone()));
+        move || match selected {
+            Some((store, id)) => load_build(&store, &id, &config),
+            None => load_current_build(
+                &served_store_path(&config).map_err(|error| Box::new(home_problem(&error)))?,
+                &config,
+            ),
+        }
+    });
+    let checked = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            stop = stop_before_ready(&mut signals, &mut reload_once_started) => Err(stop),
+            checked = check => Ok(checked.expect("the check of the PHP build does not panic")),
+        }
+    });
     // The bundle holds the generation's lease, so it must stay in scope until
     // the server has stopped.
-    let bundle = match build {
-        Some(build) => load_build(build.store(), build.build_id(), &config),
-        None => load_current_build(
-            &served_store_path(&config).map_err(|error| Box::new(home_problem(&error)))?,
-            &config,
-        ),
-    }?;
+    let bundle = match checked {
+        Ok(bundle) => bundle?,
+        Err(stop) => {
+            // Dropping the runtime would wait for the check.
+            runtime.shutdown_background();
+            return Ok(Some(stopped_start(stop)));
+        }
+    };
     tracing::info!(
         target: "ripht::server",
         event = "server.build_checked",
@@ -205,7 +225,6 @@ fn run_serve(
         bundle.metadata().php_version()
     );
 
-    let mut reload_once_started = false;
     let composer = match runtime.block_on(composer::check(
         &app,
         &bundle,
